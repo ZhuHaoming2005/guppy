@@ -534,7 +534,7 @@ fn signed_receipt(
         epoch: 1,
         height: 1,
         parent_block_id: BlockId([3; 32]),
-        tx_count: 0,
+        tx_count: 1,
         tx_root,
         state_root: Hash32([4; 32]),
         body_bytes: 4,

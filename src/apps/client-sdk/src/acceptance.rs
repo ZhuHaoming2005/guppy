@@ -7,6 +7,7 @@ use super::{
     ResolvedReceiptSet, TrustedGenesis, ValidatedDecisionEvidenceStructure, native_proof_digest,
     receipt_match_digest,
 };
+use consensus_api::validate_receipt_protocol_context;
 use types::Validate;
 
 /// Independent diagnostic status for protocol-native decision proof bytes.
@@ -249,7 +250,14 @@ impl TrustedReceiptPolicy {
                 invalid_receipts = invalid_receipts.saturating_add(1);
                 continue;
             };
-            if !self.receipt_matches_trust(receipt)
+            if validate_receipt_protocol_context(
+                receipt,
+                evidence.evidence(),
+                self.trust.context(),
+                self.trust.genesis_hash(),
+                self.semantics,
+            )
+            .is_err()
                 || !self.native_policy_accepts(
                     evidence.evidence(),
                     proof_status_by_id
@@ -311,16 +319,6 @@ impl TrustedReceiptPolicy {
             strongest_match_digest: strongest.map(|(digest, _)| *digest),
             native_proofs,
         })
-    }
-
-    fn receipt_matches_trust(&self, receipt: &ReplicaFinalizedReceipt) -> bool {
-        let core = &receipt.match_core;
-        let manifest = &self.trust.context().manifest;
-        core.chain_id == self.trust.context().genesis.chain_id
-            && core.genesis_hash == self.trust.genesis_hash()
-            && core.membership_hash == self.trust.context().genesis.membership_hash
-            && core.protocol_id == manifest.protocol_id
-            && core.epoch == manifest.epoch
     }
 
     fn native_policy_accepts(

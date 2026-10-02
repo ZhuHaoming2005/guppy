@@ -55,7 +55,10 @@ Protocol codecs validate payloads and nested evidence after session authenticati
 Guppy and Goldfish verifier bundles use the shared `MatchingBlockReceiptPolicy`
 for adapter-only slot-block receipts. It binds the validated genesis domain,
 delivery ancestry and Ed25519 signatures, then requires `f+1` distinct matching
-signers. Local confirmation remains distinct from client acceptance.
+signers. The SDK applies the same `validate_receipt_protocol_context` checks
+using the selected bundle's trusted semantics; crypto checks the transaction
+index against the delivered header's transaction count. Local confirmation
+remains distinct from client acceptance.
 
 `RestartStateCodec` is an optional host surface; neither registered protocol
 restores private state after process restart. Human JSON/TOML projection is

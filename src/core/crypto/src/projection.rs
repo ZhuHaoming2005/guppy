@@ -607,7 +607,9 @@ fn validate_receipt_domain(
     if evidence
         .logical_ancestry_headers
         .get(index)
-        .is_none_or(|header| header.state_root != match_core.state_root)
+        .is_none_or(|header| {
+            header.state_root != match_core.state_root || match_core.tx_index >= header.tx_count
+        })
     {
         return Err(CryptoError::ProjectionMismatch);
     }

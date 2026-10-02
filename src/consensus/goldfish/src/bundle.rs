@@ -35,7 +35,12 @@ impl VerifierBundle {
             .validate()
             .map_err(|e| FactoryError::InvalidConfig(e.to_string()))?;
         Ok(Self {
-            client: MatchingBlockReceiptPolicy::new(codec.context.clone(), hash, "Goldfish"),
+            client: MatchingBlockReceiptPolicy::new(
+                codec.context.clone(),
+                hash,
+                descriptor.semantics,
+                "Goldfish",
+            ),
             codec,
             descriptor,
         })

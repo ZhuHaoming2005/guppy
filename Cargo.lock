@@ -804,6 +804,7 @@ dependencies = [
  "borsh",
  "clap",
  "client-sdk",
+ "consensus-goldfish",
  "consensus-guppy",
  "consensus-registry",
  "crypto",

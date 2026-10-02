@@ -5,9 +5,51 @@ use std::{
 
 use crate::{ClientAcceptancePolicy, ClientAcceptanceResult};
 use types::{
-    Committee, ConsensusPositionKind, DecisionEvidenceId, DecisionValue, FinalityReferenceKind,
-    Hash32, ReplicaFinalizedReceipt, ResolvedReceiptSet, Validate,
+    Committee, ConsensusPositionKind, DecisionEvidence, DecisionEvidenceId, DecisionModel,
+    DecisionValue, FinalityReferenceKind, GenesisContext, Hash32, ProtocolSemantics,
+    ReplicaFinalizedReceipt, ResolvedReceiptSet, Validate,
 };
+
+/// Checks trusted domain and declared receipt shape after common cryptographic
+/// validation. Native-proof verification and set-level acceptance remain the
+/// caller's responsibility.
+///
+/// # Errors
+/// Returns an error for a mismatched trusted domain or protocol receipt shape.
+pub fn validate_receipt_protocol_context(
+    receipt: &ReplicaFinalizedReceipt,
+    evidence: &DecisionEvidence,
+    context: &GenesisContext,
+    genesis_hash: Hash32,
+    semantics: ProtocolSemantics,
+) -> Result<(), crypto::CryptoError> {
+    let decision = &evidence.verified_decision_core;
+    if decision.protocol_id != context.manifest.protocol_id
+        || decision.protocol_id != semantics.protocol_id
+        || decision.chain_id != context.genesis.chain_id
+        || decision.genesis_hash != genesis_hash
+        || decision.epoch != context.manifest.epoch
+        || decision.membership_hash != context.genesis.membership_hash
+        || (semantics.adapter_only_finality
+            && (receipt.finality_reference.reference_kind != FinalityReferenceKind::AdapterOnly
+                || receipt.finality_reference.native_proof.is_some()
+                || evidence.native_proof_evidence.is_some()))
+    {
+        return Err(crypto::CryptoError::ProjectionMismatch);
+    }
+    if semantics.capability.decision_model == DecisionModel::SequentialSlotBlock {
+        let DecisionValue::Block(head) = &decision.decision_value else {
+            return Err(crypto::CryptoError::ProjectionMismatch);
+        };
+        if decision.consensus_position.position_kind != ConsensusPositionKind::Slot
+            || decision.consensus_position.instance != 0
+            || decision.consensus_position.index != head.height
+        {
+            return Err(crypto::CryptoError::ProjectionMismatch);
+        }
+    }
+    Ok(())
+}
 
 /// Slot-block clients accept `f+1` matching post-finalization Ed25519 receipts.
 /// This adapter is deliberately distinct from a native consensus proof:
@@ -16,20 +58,24 @@ use types::{
 pub struct MatchingBlockReceiptPolicy {
     context: Arc<types::GenesisContext>,
     genesis_hash: Hash32,
+    semantics: ProtocolSemantics,
     protocol_name: &'static str,
 }
 
 impl MatchingBlockReceiptPolicy {
     #[must_use]
-    /// The caller supplies its validated, catalog-bound genesis context.
+    /// The caller supplies its validated, catalog-bound genesis context and
+    /// the selected registration's trusted protocol semantics.
     pub fn new(
         context: Arc<types::GenesisContext>,
         genesis_hash: Hash32,
+        semantics: ProtocolSemantics,
         protocol_name: &'static str,
     ) -> Self {
         Self {
             context,
             genesis_hash,
+            semantics,
             protocol_name,
         }
     }
@@ -95,31 +141,13 @@ impl MatchingBlockReceiptPolicy {
             .copied()
             .flatten()
             .ok_or(crypto::CryptoError::ProjectionMismatch)?;
-        let evidence = validated.evidence();
-        let decision = &evidence.verified_decision_core;
-        let DecisionValue::Block(head) = &decision.decision_value else {
-            return Err(crypto::CryptoError::ProjectionMismatch);
-        };
-        if receipt.finality_reference.reference_kind != FinalityReferenceKind::AdapterOnly
-            || receipt.finality_reference.native_proof.is_some()
-            || evidence.native_proof_evidence.is_some()
-            || decision.protocol_id != self.context.manifest.protocol_id
-            || decision.chain_id != self.context.genesis.chain_id
-            || decision.genesis_hash != self.genesis_hash
-            || decision.epoch != self.context.manifest.epoch
-            || decision.membership_hash != self.context.genesis.membership_hash
-            || decision.consensus_position.position_kind != ConsensusPositionKind::Slot
-            || decision.consensus_position.instance != 0
-            || decision.consensus_position.index != head.height
-            || receipt
-                .evidence_bundle
-                .delivery_ancestry_index
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| evidence.logical_ancestry_headers.get(index))
-                .is_none_or(|header| receipt.match_core.tx_index >= header.tx_count)
-        {
-            return Err(crypto::CryptoError::ProjectionMismatch);
-        }
+        validate_receipt_protocol_context(
+            receipt,
+            validated.evidence(),
+            &self.context,
+            self.genesis_hash,
+            self.semantics,
+        )?;
         validated.validate_receipt(receipt, &committee.members[member])
     }
 }

@@ -100,69 +100,106 @@ fn adapter_policy_preserves_matching_groups_and_ambiguous_evidence_rejection() {
 }
 
 #[test]
-fn adapter_policy_keeps_protocol_constraints_above_common_receipt_validation() {
+fn sdk_and_bundle_enforce_the_same_trusted_receipt_constraints() {
     use client_sdk::{ClientAcceptanceResult, ResolvedReceiptSet};
 
-    let fixture = NetworkFixture::new();
-    let bundle =
-        consensus_registry::create_verifier_bundle(fixture.trust.context().clone()).unwrap();
-    let policy = bundle.client_acceptance_policy();
-    let committee = &fixture.trust.context().committee;
-    for case in 0..5 {
-        let (mut evidence, mut receipts) = fixture.finalized_receipts();
-        match case {
-            0 => {
-                evidence
-                    .verified_decision_core
-                    .consensus_position
-                    .position_kind = ConsensusPositionKind::Chain;
-                evidence.verified_decision_core.consensus_position.index = 0;
-            }
-            1 => evidence.verified_decision_core.consensus_position.index += 1,
-            4 => evidence.verified_decision_core.protocol_id = ProtocolId(9),
-            _ => {}
-        }
-        let evidence_id = decision_evidence_id(&evidence).unwrap();
-        let decision = &evidence.verified_decision_core;
-        for (receipt, key) in receipts.iter_mut().zip(&fixture.validator_keys) {
-            if case == 2 {
-                receipt.finality_reference.reference_kind = FinalityReferenceKind::Direct;
-            } else if case == 3 {
-                receipt.match_core.tx_index = 1;
-            }
-            let delivery = &mut receipt.evidence_bundle.delivery_core;
-            delivery.consensus_position = decision.consensus_position.clone();
-            delivery.protocol_id = decision.protocol_id;
-            delivery.decision_identity = decision_identity(decision).unwrap();
-            receipt.match_core.protocol_id = decision.protocol_id;
-            receipt.evidence_bundle.decision_evidence_id = evidence_id;
-            let reference = &mut receipt.finality_reference;
-            reference.consensus_position = decision.consensus_position.clone();
-            reference.decision_identity = delivery.decision_identity;
-            reference.delivery_id = delivery_id(delivery).unwrap();
-            reference.decision_evidence_id = evidence_id;
-            let digest = receipt_signature_digest(
-                receipt_match_digest(&receipt.match_core).unwrap(),
-                reference,
-            )
-            .unwrap();
-            receipt.signature = key.sign(digest.as_bytes());
-            let signer = &committee.members[usize::try_from(receipt.signer.0 - 1).unwrap()];
-            crypto::validate_replica_receipt_structure(receipt, &evidence, signer).unwrap();
-        }
-        assert!(
-            matches!(
-                policy.evaluate(
-                    committee,
-                    &ResolvedReceiptSet {
-                        receipts,
-                        decision_evidence_objects: vec![evidence],
-                    }
-                ),
-                ClientAcceptanceResult::Rejected { .. }
-            ),
-            "case {case}"
+    for protocol_id in [
+        consensus_guppy::PROTOCOL_ID,
+        consensus_goldfish::PROTOCOL_ID,
+    ] {
+        let fixture = NetworkFixture::for_protocol(protocol_id);
+        let bundle =
+            consensus_registry::create_verifier_bundle(fixture.trust.context().clone()).unwrap();
+        let policy = bundle.client_acceptance_policy();
+        let sdk = client_sdk::TrustedReceiptPolicy::new(
+            fixture.trust.as_ref().clone(),
+            ClientSafetyMode::Verified,
+            bundle.as_ref(),
+        )
+        .unwrap();
+        let committee = &fixture.trust.context().committee;
+        let (evidence, receipts) = fixture.finalized_receipts();
+        let valid = ResolvedReceiptSet {
+            receipts,
+            decision_evidence_objects: vec![evidence],
+        };
+        assert_eq!(
+            sdk.evaluate_detailed_with_verifier(&valid, Some(bundle.as_ref()))
+                .unwrap()
+                .result,
+            policy.evaluate(committee, &valid),
         );
+        assert!(matches!(
+            policy.evaluate(committee, &valid),
+            ClientAcceptanceResult::Accepted { .. }
+        ));
+        for case in 0..5 {
+            let (mut evidence, mut receipts) = fixture.finalized_receipts();
+            match case {
+                0 => {
+                    evidence
+                        .verified_decision_core
+                        .consensus_position
+                        .position_kind = ConsensusPositionKind::Chain;
+                    evidence.verified_decision_core.consensus_position.index = 0;
+                }
+                1 => evidence.verified_decision_core.consensus_position.index += 1,
+                4 => evidence.verified_decision_core.protocol_id = ProtocolId(9),
+                _ => {}
+            }
+            let evidence_id = decision_evidence_id(&evidence).unwrap();
+            let decision = &evidence.verified_decision_core;
+            for (receipt, key) in receipts.iter_mut().zip(&fixture.validator_keys) {
+                if case == 2 {
+                    receipt.finality_reference.reference_kind = FinalityReferenceKind::Direct;
+                } else if case == 3 {
+                    receipt.match_core.tx_index = 1;
+                }
+                let delivery = &mut receipt.evidence_bundle.delivery_core;
+                delivery.consensus_position = decision.consensus_position.clone();
+                delivery.protocol_id = decision.protocol_id;
+                delivery.decision_identity = decision_identity(decision).unwrap();
+                receipt.match_core.protocol_id = decision.protocol_id;
+                receipt.evidence_bundle.decision_evidence_id = evidence_id;
+                let reference = &mut receipt.finality_reference;
+                reference.consensus_position = decision.consensus_position.clone();
+                reference.decision_identity = delivery.decision_identity;
+                reference.delivery_id = delivery_id(delivery).unwrap();
+                reference.decision_evidence_id = evidence_id;
+                let digest = receipt_signature_digest(
+                    receipt_match_digest(&receipt.match_core).unwrap(),
+                    reference,
+                )
+                .unwrap();
+                receipt.signature = key.sign(digest.as_bytes());
+                let signer = &committee.members[usize::try_from(receipt.signer.0 - 1).unwrap()];
+                let common = crypto::validate_replica_receipt_structure(receipt, &evidence, signer);
+                if case == 3 {
+                    assert!(common.is_err(), "out-of-range transaction index");
+                } else {
+                    common.unwrap();
+                }
+            }
+            let set = ResolvedReceiptSet {
+                receipts,
+                decision_evidence_objects: vec![evidence],
+            };
+            let report = sdk
+                .evaluate_detailed_with_verifier(&set, Some(bundle.as_ref()))
+                .unwrap();
+            assert_eq!(
+                report.valid_receipts, 0,
+                "protocol {protocol_id:?}, case {case}"
+            );
+            assert_eq!(report.invalid_receipts, 2);
+            assert!(
+                matches!(
+                    policy.evaluate(committee, &set),
+                    ClientAcceptanceResult::Rejected { .. }
+                ),
+                "case {case}"
+            );
+        }
     }
 }
 
@@ -174,6 +211,10 @@ struct NetworkFixture {
 
 impl NetworkFixture {
     fn new() -> Self {
+        Self::for_protocol(consensus_guppy::PROTOCOL_ID)
+    }
+
+    fn for_protocol(protocol_id: ProtocolId) -> Self {
         let chain_id = ChainId([0x11; 32]);
         let validator_keys = (1_u8..=4)
             .map(|seed| Ed25519KeyPair::from_seed([seed; 32]).expect("validator key"))
@@ -222,25 +263,40 @@ impl NetworkFixture {
             },
             committee,
             manifest: ConsensusManifest {
-                protocol_id: ProtocolId(7),
+                protocol_id,
                 epoch: TEST_EPOCH,
                 expected_n: 4,
                 fault_bound_f: 1,
                 sleep_bound_s: 0,
                 payload_catalog_hash: Hash32::ZERO,
                 native_proof_catalog_hash: Hash32::ZERO,
-                protocol_config: ProtocolConfig::from_params(&Params {
-                    delta_ms: 500,
-                    confirmation_depth: 4,
-                    schedule_origin_unix_ms: 1,
-                    threshold_public_keys: crypto::generate_threshold_keys(4, 3).unwrap().0,
-                })
-                .expect("Guppy protocol config"),
+                protocol_config: if protocol_id == consensus_guppy::PROTOCOL_ID {
+                    ProtocolConfig::from_params(&Params {
+                        delta_ms: 500,
+                        confirmation_depth: 4,
+                        schedule_origin_unix_ms: 1,
+                        threshold_public_keys: crypto::generate_threshold_keys(4, 3).unwrap().0,
+                    })
+                    .expect("Guppy protocol config")
+                } else {
+                    ProtocolConfig::from_params(&consensus_goldfish::Params {
+                        delta_ms: 500,
+                        confirmation_depth: 16,
+                        schedule_origin_unix_ms: 1,
+                        epsilon_ppm: 100_000,
+                        proposal_probability_ppm: 1_000_000,
+                        vote_probability_ppm: 1_000_000,
+                        min_awake: 3,
+                        analysis_horizon_slots: 10_000,
+                        threshold_public_keys: crypto::generate_threshold_keys(4, 2).unwrap().0,
+                    })
+                    .expect("Goldfish protocol config")
+                },
             },
         };
         let (payload_catalog_hash, native_proof_catalog_hash) =
             consensus_registry::derive_genesis_catalog_hashes(&context)
-                .expect("Guppy catalog hashes");
+                .expect("protocol catalog hashes");
         context.manifest.payload_catalog_hash = payload_catalog_hash;
         context.manifest.native_proof_catalog_hash = native_proof_catalog_hash;
         context.genesis.protocol_manifest_hash =
@@ -294,7 +350,7 @@ impl NetworkFixture {
         let decision = domain::VerifiedDecisionCore {
             chain_id: self.trust.context().genesis.chain_id,
             genesis_hash: self.trust.genesis_hash(),
-            protocol_id: ProtocolId(7),
+            protocol_id: self.trust.context().manifest.protocol_id,
             epoch: TEST_EPOCH,
             membership_hash: self.trust.context().genesis.membership_hash,
             consensus_position: position.clone(),
@@ -314,7 +370,7 @@ impl NetworkFixture {
         let delivery = DeliveryCore {
             chain_id: self.trust.context().genesis.chain_id,
             genesis_hash: self.trust.genesis_hash(),
-            protocol_id: ProtocolId(7),
+            protocol_id: self.trust.context().manifest.protocol_id,
             epoch: TEST_EPOCH,
             membership_hash: self.trust.context().genesis.membership_hash,
             consensus_position: position.clone(),
@@ -354,7 +410,7 @@ impl NetworkFixture {
                     execution_result_code: 0,
                     execution_result_digest: Hash32([0x44; 32]),
                     state_root,
-                    protocol_id: ProtocolId(7),
+                    protocol_id: self.trust.context().manifest.protocol_id,
                     epoch: TEST_EPOCH,
                 };
                 let signature_digest = receipt_signature_digest(

@@ -26,8 +26,9 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+consensus-goldfish = { path = "../../../consensus/goldfish", default-features = false }
 consensus-guppy = { path = "../../../consensus/guppy", default-features = false }
-consensus-registry = { path = "../../../consensus/registry", default-features = false, features = ["verifier-only-guppy"] }
+consensus-registry = { path = "../../../consensus/registry", default-features = false, features = ["all-verifiers"] }
 axum.workspace = true
 crypto = { path = "../../../core/crypto" }
 tempfile.workspace = true

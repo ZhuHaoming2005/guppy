@@ -439,7 +439,7 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
         epoch: 0,
         height: 1,
         parent_block_id: BlockId([3; 32]),
-        tx_count: 0,
+        tx_count: 1,
         tx_root: common.2,
         state_root: Hash32([4; 32]),
         body_bytes,
@@ -565,7 +565,8 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
         match_digest
     );
 
-    let mutations: [fn(&mut ReplicaFinalizedReceipt); 10] = [
+    let mutations: [fn(&mut ReplicaFinalizedReceipt); 11] = [
+        |receipt| receipt.match_core.tx_index = 1,
         |receipt| {
             receipt.finality_reference.decision_evidence_id.0[0] ^= 1;
             receipt.evidence_bundle.decision_evidence_id =
