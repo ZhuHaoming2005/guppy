@@ -245,10 +245,18 @@ impl AbsoluteTimingGate {
             .boot_wall
             .checked_add(elapsed)
             .context("wall/monotonic expected time overflow")?;
+        let drift = absolute_time_difference(current_wall, expected_wall);
         ensure!(
-            absolute_time_difference(current_wall, expected_wall)
-                <= Duration::from_millis(self.contract.max_clock_error_ms),
-            "wall/monotonic drift exceeds the manifest clock-error bound"
+            drift <= Duration::from_millis(self.contract.max_clock_error_ms),
+            "wall/monotonic drift exceeds the manifest clock-error bound: direction={}, drift_ns={}, bound_ms={}, elapsed_ns={}",
+            if current_wall >= expected_wall {
+                "ahead"
+            } else {
+                "behind"
+            },
+            drift.as_nanos(),
+            self.contract.max_clock_error_ms,
+            elapsed.as_nanos(),
         );
         Ok(())
     }
@@ -567,14 +575,23 @@ mod tests {
             gate.validate_wall_monotonic_at(wall, monotonic)
                 .expect("inclusive bound");
         }
-        assert!(
-            gate.validate_wall_monotonic_at(expected_wall + Duration::from_millis(4), monotonic,)
-                .is_err()
-        );
-        assert!(
-            gate.validate_wall_monotonic_at(expected_wall - Duration::from_millis(4), monotonic,)
-                .is_err()
-        );
+        for (wall, direction) in [
+            (expected_wall + Duration::from_millis(4), "ahead"),
+            (expected_wall - Duration::from_millis(4), "behind"),
+        ] {
+            let error = gate
+                .validate_wall_monotonic_at(wall, monotonic)
+                .unwrap_err();
+            let message = error.to_string();
+            for field in [
+                format!("direction={direction}"),
+                "drift_ns=4000000".to_owned(),
+                "bound_ms=3".to_owned(),
+                "elapsed_ns=1000000000".to_owned(),
+            ] {
+                assert!(message.contains(&field), "{message}");
+            }
+        }
     }
 }
 
