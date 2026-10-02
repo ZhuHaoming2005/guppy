@@ -264,6 +264,61 @@ async fn hint(host: &HostHandle, marker: u8) {
 }
 
 #[tokio::test]
+async fn prepared_sidecar_cache_checks_generation_parent_and_retained_budget() {
+    let genesis = retained_genesis();
+    let (_directory, coordinator) = coordinator_for(&genesis);
+    let block = empty_chain(&genesis, 1).pop().unwrap();
+    assert!(
+        coordinator
+            .cache_sidecar(
+                STARTUP_GENERATION,
+                runtime_transport::ProtocolContentSidecar {
+                    object_ref: regular_block_ref(block.block_id()),
+                    canonical_bytes: block.canonical_block_bytes().into(),
+                }
+            )
+            .await
+    );
+    let cached = coordinator
+        .cached_prepared_block(STARTUP_GENERATION, block.block_id())
+        .unwrap();
+    assert!(
+        coordinator
+            .cached_prepared_block(STARTUP_GENERATION + 1, block.block_id())
+            .is_none()
+    );
+    let parent = ParentState {
+        block_id: coordinator.genesis_block_id,
+        height: 0,
+        state: StateSnapshot::from_accounts(&genesis.genesis.initial_accounts).unwrap(),
+    };
+    assert_eq!(
+        coordinator
+            .consensus_verifier
+            .execute_prepared_block(&parent, &cached.block)
+            .unwrap()
+            .block_id(),
+        block.block_id()
+    );
+    let wrong_parent = ParentState {
+        height: 1,
+        ..parent
+    };
+    assert!(
+        coordinator
+            .consensus_verifier
+            .execute_prepared_block(&wrong_parent, &cached.block)
+            .is_err()
+    );
+    let retained = coordinator.read_cache_budget.used();
+    assert!(retained >= cached.block.retained_cache_bytes());
+    *coordinator.prepared_block.lock().unwrap() = None;
+    assert_eq!(coordinator.read_cache_budget.used(), retained);
+    drop(cached);
+    assert_eq!(coordinator.read_cache_budget.used(), 0);
+}
+
+#[tokio::test]
 async fn sleeping_retained_engine_worker_failure_is_fatal() {
     let genesis = retained_genesis();
     let (_directory, coordinator) = coordinator_for(&genesis);

@@ -49,11 +49,21 @@ pub fn encode_frame(
     phase: ConnectionPhase,
     limits: FrameLimits,
 ) -> Result<Vec<u8>, TransportError> {
+    validated_frame_len(frame, phase, limits)?;
+    Ok(frame.encode_to_vec())
+}
+
+pub(crate) fn validated_frame_len(
+    frame: &ConnectionFrame,
+    phase: ConnectionPhase,
+    limits: FrameLimits,
+) -> Result<usize, TransportError> {
     frame.validate(phase, limits.wire)?;
-    if frame.encoded_len() > limits.max_frame_bytes {
+    let length = frame.encoded_len();
+    if length == 0 || length > limits.max_frame_bytes {
         return Err(TransportError::Limit("connection frame bytes"));
     }
-    Ok(frame.encode_to_vec())
+    Ok(length)
 }
 
 /// Decodes one complete protobuf message with a pre-allocation byte bound and

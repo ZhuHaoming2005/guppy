@@ -45,6 +45,18 @@ struct StorageInner {
     collection_error: Option<String>,
 }
 
+impl StorageInner {
+    fn next_cache_age(&mut self) -> u64 {
+        if self.clock == u64::MAX {
+            self.cache.clear();
+            self.cache_order.clear();
+            self.clock = 0;
+        }
+        self.clock += 1;
+        self.clock
+    }
+}
+
 /// Disposable public execution data. The ledger remains the restart authority.
 /// SQLite pages and the resident node cache have independent hard bounds.
 pub struct StateStorage {
@@ -158,18 +170,23 @@ impl StateStorage {
         Ok(storage)
     }
 
-    pub(super) fn load(&self, descriptor: NodeDescriptor) -> Result<Arc<PatriciaNode>, StateError> {
+    pub(super) fn load(
+        self: &Arc<Self>,
+        descriptor: NodeDescriptor,
+    ) -> Result<Arc<PatriciaNode>, StateError> {
+        self.load_with(descriptor, || {})
+    }
+
+    fn load_with(
+        self: &Arc<Self>,
+        descriptor: NodeDescriptor,
+        after_read: impl FnOnce(),
+    ) -> Result<Arc<PatriciaNode>, StateError> {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner.clock == u64::MAX {
-            inner.cache.clear();
-            inner.cache_order.clear();
-            inner.clock = 0;
-        }
-        inner.clock += 1;
-        let age = inner.clock;
+        let age = inner.next_cache_age();
         if let Some((old_age, node)) = inner.cache.remove(&descriptor.key) {
             check_descriptor(&node, descriptor)?;
             inner.cache_order.remove(&old_age);
@@ -185,6 +202,24 @@ impl StateStorage {
                 |row| row.get(0),
             )
             .map_err(storage_error)?;
+        // Pin this node while decoding outside the database/cache lock. A
+        // collector already in progress must also discover the transient root.
+        if inner.collecting {
+            inner
+                .connection
+                .execute(
+                    "INSERT OR IGNORE INTO live_nodes(key) VALUES(?1)",
+                    [descriptor.key.as_bytes().as_slice()],
+                )
+                .map_err(storage_error)?;
+        }
+        *inner.roots.entry(descriptor.key).or_default() += 1;
+        let _lease = RootLease {
+            storage: Arc::clone(self),
+            key: descriptor.key,
+        };
+        drop(inner);
+        after_read();
         if crypto::domain_hash("runtime/state-node", &bytes)? != descriptor.key {
             return Err(storage_error("state node content commitment mismatch"));
         }
@@ -210,6 +245,19 @@ impl StateStorage {
             )?,
         };
         check_descriptor(&node, descriptor)?;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let age = inner.next_cache_age();
+        if let Some((old_age, cached)) = inner.cache.remove(&descriptor.key) {
+            inner.cache_order.remove(&old_age);
+            inner.cache_order.insert(age, descriptor.key);
+            inner
+                .cache
+                .insert(descriptor.key, (age, Arc::clone(&cached)));
+            return Ok(cached);
+        }
         if inner.cache.len() == inner.max_cache_nodes
             && let Some((_, key)) = inner.cache_order.pop_first()
         {
@@ -355,6 +403,37 @@ fn storage_error(error: impl std::fmt::Display) -> StateError {
 mod tests {
     use super::*;
     use crate::StateSnapshot;
+
+    #[test]
+    fn decoding_releases_the_cache_lock_and_pins_the_node_through_collection() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateStorage::temporary(directory.path(), 2, 1_048_576).unwrap();
+        let (live, _live_lease) = persist_leaf(&storage, 1);
+        let cached = storage.load(live).unwrap();
+        let (loading, lease) = persist_leaf(&storage, 2);
+        let (paused, pause) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::sync_channel(1);
+        let reader = Arc::clone(&storage);
+        let thread = std::thread::spawn(move || {
+            reader.load_with(loading, || {
+                paused.send(()).unwrap();
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            })
+        });
+        pause
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &storage.load(live).unwrap()));
+        drop(lease);
+        storage.collect().unwrap();
+        release.send(()).unwrap();
+        check_descriptor(&thread.join().unwrap().unwrap(), loading).unwrap();
+        storage.collect().unwrap();
+        assert!(storage.load(loading).is_err());
+        assert!(Arc::ptr_eq(&cached, &storage.load(live).unwrap()));
+    }
 
     #[test]
     fn automatic_collection_does_not_block_persist_on_the_collector() {

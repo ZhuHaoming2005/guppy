@@ -24,6 +24,52 @@ fn localhost() -> SocketAddr {
 }
 
 #[test]
+fn reusable_frame_buffer_keeps_wire_bytes_and_bounds() {
+    let limits = FrameLimits {
+        max_frame_bytes: 1_024,
+        wire: wire::WireAllocationLimits {
+            max_protocol_payload_bytes: 128,
+            max_transaction_batch_bytes: 128,
+            max_transaction_result_batch_bytes: 128,
+            max_sync_chunk_bytes: 128,
+        },
+    };
+    let frame = ConnectionFrame {
+        body: Some(wire::ConnectionBody::Handshake(wire::HandshakeFrame {
+            step: Some(1),
+            core_borsh: vec![1],
+            signature: vec![2; 64],
+        })),
+    };
+    let phase = ConnectionPhase::Handshaking;
+    let encoded = crate::encode_frame(&frame, phase, limits).unwrap();
+    let mut buffer = Vec::new();
+    encode_prefixed_frame(&frame, phase, limits, &mut buffer).unwrap();
+    assert_eq!(
+        &buffer[..4],
+        &u32::try_from(encoded.len()).unwrap().to_be_bytes()
+    );
+    assert_eq!(&buffer[4..], encoded);
+    let allocation = buffer.as_ptr();
+    encode_prefixed_frame(&frame, phase, limits, &mut buffer).unwrap();
+    assert_eq!(buffer.as_ptr(), allocation);
+    assert!(buffer.capacity() <= limits.max_frame_bytes + 4);
+    assert!(
+        encode_prefixed_frame(
+            &frame,
+            phase,
+            FrameLimits {
+                max_frame_bytes: encoded.len() - 1,
+                ..limits
+            },
+            &mut buffer
+        )
+        .is_err()
+    );
+    assert_eq!(&buffer[4..], encoded);
+}
+
+#[test]
 fn pem_and_frame_bounds_fail_closed_during_configuration() {
     let pki = generate_localhost_mtls_pki(1).expect("ephemeral TLS identity");
     let valid = identity(&pki, 0);

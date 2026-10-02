@@ -26,7 +26,7 @@ use super::{ParentReplayCapture, ParentReplayResult, block_value};
 
 mod admission;
 mod checkpoint;
-mod content;
+pub(super) mod content;
 mod content_leases;
 mod delivery;
 mod projection;

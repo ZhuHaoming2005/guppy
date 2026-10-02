@@ -156,6 +156,17 @@ impl TransactionVerifier {
         execution::prepare_block_content(self.config, claimed_block_id, block, &self.verifier)
     }
 
+    /// Executes cached content while rechecking its domain, parent and state root.
+    /// # Errors
+    /// Returns a configuration, parent, execution or state-root error.
+    pub fn execute_prepared_block(
+        &self,
+        parent: &ParentState,
+        prepared: &execution::PreparedBlock,
+    ) -> Result<ExecutedBlock, ExecutionError> {
+        execution::execute_prepared_block(self.config, parent, prepared)
+    }
+
     #[must_use]
     #[cfg(test)]
     pub(crate) fn workers(&self) -> usize {

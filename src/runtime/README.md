@@ -30,6 +30,13 @@ Finalization commits verified public protocol objects to the object table in
 the same transaction as the contiguous ledger batch. Finality records retain
 decision evidence and the finality bundle; earlier public-node attachments are
 stored separately, avoiding their duplication during receipt decoding.
+On-demand receipts reuse one block's validated finality evidence, while every
+lookup still reads the current compact ledger projection and signs its receipt.
+Sidecars retain one prepared block to avoid decoding and preparing it again for
+validation; execution still checks the captured parent and resulting state root.
+Both optional caches share a byte budget derived from the genesis content bounds.
+TLS writers reuse a bounded encoding buffer and flush each complete frame before
+reporting send completion.
 
 Action spool queues break a dependency cycle: a host turn may need every
 broadcast slot before publishing, while worker completion needs another host
@@ -42,6 +49,9 @@ iterators pin reachable nodes against collection. The index is disposable public
 data, separate from engine restart projections; failed writes leave earlier
 roots readable. Admission rechecks the finalized cursor after reading an immutable
 version outside the coordinator.
+Admission queries finalized transaction IDs after capturing this version, then
+rechecks the cursor before installation. State-index misses pin their nodes and
+release the database/cache lock before hashing and decoding them.
 
 ## Snapshots and installation
 

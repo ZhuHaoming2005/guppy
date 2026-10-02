@@ -7,7 +7,53 @@ use super::{
 use anyhow::Context;
 use types::Validate;
 
+pub(in crate::runtime::coordinator) struct CachedPreparedBlock {
+    pub(in crate::runtime::coordinator) block: execution::PreparedBlock,
+    lifecycle_generation: u64,
+    _permit: super::super::BytePermit,
+}
+
 impl CoordinatorHandle {
+    pub(in crate::runtime::coordinator) fn cached_prepared_block(
+        &self,
+        lifecycle_generation: u64,
+        block_id: BlockId,
+    ) -> Option<Arc<CachedPreparedBlock>> {
+        self.prepared_block
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|cached| {
+                cached.lifecycle_generation == lifecycle_generation
+                    && cached.block.block_id() == block_id
+            })
+            .cloned()
+    }
+
+    pub(in crate::runtime::coordinator) fn remember_prepared_block(
+        &self,
+        lifecycle_generation: u64,
+        block: execution::PreparedBlock,
+    ) {
+        let charge = block
+            .retained_cache_bytes()
+            .saturating_add(std::mem::size_of::<CachedPreparedBlock>())
+            .saturating_add(2 * std::mem::size_of::<usize>());
+        let mut cached = self
+            .prepared_block
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // ponytail: one recent block; use a bounded LRU if concurrent proposals churn it.
+        *cached = None;
+        if let Some(permit) = self.read_cache_budget.try_acquire(charge) {
+            *cached = Some(Arc::new(CachedPreparedBlock {
+                block,
+                lifecycle_generation,
+                _permit: permit,
+            }));
+        }
+    }
+
     pub(in crate::runtime) async fn cached_block_content(
         &self,
         lifecycle_generation: u64,
@@ -104,12 +150,17 @@ impl CoordinatorHandle {
             else {
                 return false;
             };
-            this.call(true, |reply| CoordinatorCommand::CacheBlockContent {
-                lifecycle_generation,
-                prepared,
-                reply,
-            })
-            .unwrap_or(false)
+            let accepted = this
+                .call(true, |reply| CoordinatorCommand::CacheBlockContent {
+                    lifecycle_generation,
+                    prepared: prepared.clone(),
+                    reply,
+                })
+                .unwrap_or(false);
+            if accepted {
+                this.remember_prepared_block(lifecycle_generation, prepared);
+            }
+            accepted
         })
         .await
         .unwrap_or(false)

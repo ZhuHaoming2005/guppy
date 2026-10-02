@@ -17,7 +17,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use types::Hash32;
 use wire::{ConnectionFrame, ConnectionPhase};
 
-use crate::{FrameLimits, TransportError, decode_frame, encode_frame};
+use crate::{FrameLimits, TransportError, decode_frame, validated_frame_len};
+use prost::Message;
 
 const VALIDATOR_ALPN: &[u8] = b"guppy-validator";
 
@@ -277,6 +278,7 @@ pub struct AuthenticatedFrameTransport {
     peer_addr: SocketAddr,
     remote_leaf_sha256: Hash32,
     max_frame_bytes: usize,
+    frame_buffer: Vec<u8>,
 }
 
 impl core::fmt::Debug for AuthenticatedFrameTransport {
@@ -318,6 +320,7 @@ impl AuthenticatedFrameTransport {
             stream,
             peer_addr,
             max_frame_bytes,
+            frame_buffer: Vec::new(),
         })
     }
 
@@ -351,6 +354,7 @@ impl AuthenticatedFrameTransport {
                 peer_addr: self.peer_addr,
                 remote_leaf_sha256: self.remote_leaf_sha256,
                 max_frame_bytes: self.max_frame_bytes,
+                frame_buffer: self.frame_buffer,
             },
         )
     }
@@ -390,8 +394,10 @@ impl AuthenticatedFrameTransport {
         if limits.max_frame_bytes > self.max_frame_bytes {
             return Err(TransportError::Limit("adapter/frame limit mismatch"));
         }
-        let bytes = encode_frame(frame, phase, limits)?;
-        self.send_frame_bytes(&bytes).await
+        encode_prefixed_frame(frame, phase, limits, &mut self.frame_buffer)?;
+        self.stream.write_all(&self.frame_buffer).await?;
+        self.stream.flush().await?;
+        Ok(())
     }
 
     /// Receives and decodes one frozen wire frame.
@@ -461,6 +467,7 @@ pub struct AuthenticatedFrameWriter {
     peer_addr: SocketAddr,
     remote_leaf_sha256: Hash32,
     max_frame_bytes: usize,
+    frame_buffer: Vec<u8>,
 }
 
 impl core::fmt::Debug for AuthenticatedFrameWriter {
@@ -489,9 +496,28 @@ impl AuthenticatedFrameWriter {
         if limits.max_frame_bytes > self.max_frame_bytes {
             return Err(TransportError::Limit("adapter/frame limit mismatch"));
         }
-        let bytes = encode_frame(frame, phase, limits)?;
-        send_frame_bytes(&mut self.writer, &bytes, self.max_frame_bytes).await
+        encode_prefixed_frame(frame, phase, limits, &mut self.frame_buffer)?;
+        self.writer.write_all(&self.frame_buffer).await?;
+        self.writer.flush().await?;
+        Ok(())
     }
+}
+
+fn encode_prefixed_frame(
+    frame: &ConnectionFrame,
+    phase: ConnectionPhase,
+    limits: FrameLimits,
+    buffer: &mut Vec<u8>,
+) -> Result<(), TransportError> {
+    let length = validated_frame_len(frame, phase, limits)?;
+    let prefix = u32::try_from(length).map_err(|_| TransportError::Limit("mTLS frame bytes"))?;
+    buffer.clear();
+    buffer.reserve_exact(length.saturating_add(4));
+    buffer.extend_from_slice(&prefix.to_be_bytes());
+    frame
+        .encode(buffer)
+        .map_err(|_| TransportError::Domain("protobuf"))?;
+    Ok(())
 }
 
 async fn send_frame_bytes<W>(

@@ -73,6 +73,41 @@ impl PreparedBlock {
     pub fn canonical_block_bytes(&self) -> Arc<[u8]> {
         Arc::clone(&self.canonical_block_bytes)
     }
+
+    /// Conservative retained heap charge, including shared transaction tokens.
+    #[must_use]
+    pub fn retained_cache_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(size_of::<FullBlock>())
+            .saturating_add(self.canonical_block_bytes.len())
+            .saturating_add(
+                self.block
+                    .body
+                    .0
+                    .capacity()
+                    .saturating_mul(size_of::<SignedTransfer>()),
+            )
+            .saturating_add(
+                self.block
+                    .body
+                    .0
+                    .iter()
+                    .map(|tx| tx.unsigned.memo.capacity())
+                    .fold(0, usize::saturating_add),
+            )
+            .saturating_add(
+                self.transactions
+                    .len()
+                    .saturating_mul(size_of::<Arc<VerifiedTransaction>>()),
+            )
+            .saturating_add(
+                self.transactions
+                    .iter()
+                    .map(|tx| tx.retained_cache_bytes())
+                    .fold(0, usize::saturating_add),
+            )
+            .saturating_add(size_of::<[usize; 8]>())
+    }
 }
 
 /// Projects and verifies a full block exactly once.

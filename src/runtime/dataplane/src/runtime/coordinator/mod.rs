@@ -39,9 +39,11 @@ mod handle;
 mod owner;
 mod receipts;
 mod state;
+use handle::content::CachedPreparedBlock;
 pub(super) use owner::run_coordinator;
+use receipts::PreparedReceiptBlock;
+pub(super) use receipts::ReceiptSigningContext;
 use receipts::delivered_slots;
-pub(super) use receipts::{ReceiptSigningContext, build_on_demand_receipt};
 
 #[derive(Debug)]
 pub(super) struct ByteBudget {
@@ -1072,6 +1074,9 @@ pub(super) struct CoordinatorHandle {
     pub(super) admission_budget: Arc<ByteBudget>,
     pub(super) peer_budget: Arc<ByteBudget>,
     pub(super) sidecar_workers: Arc<tokio::sync::Semaphore>,
+    pub(super) read_cache_budget: Arc<ByteBudget>,
+    prepared_block: Arc<Mutex<Option<Arc<CachedPreparedBlock>>>>,
+    receipt_block: Arc<Mutex<Option<Arc<PreparedReceiptBlock>>>>,
     pub(super) peer_max_object_bytes: usize,
     pub(super) peer_max_canonical_bytes: usize,
     pub(super) max_chain_response_bytes: usize,
@@ -1138,7 +1143,6 @@ pub(super) fn run_admission_dispatcher(
     coordinator: &tokio::sync::mpsc::Sender<CoordinatorCommand>,
     lifecycle: &AtomicU8,
     verifier: &TransactionVerifier,
-    ledger: &LedgerHandle,
     limits: AdmissionLimits,
 ) {
     while let Some(job) = receiver.blocking_recv() {
@@ -1165,27 +1169,13 @@ pub(super) fn run_admission_dispatcher(
                 continue;
             }
         };
-        let finalized = if prepared.is_empty() {
-            BTreeSet::new()
-        } else {
-            match ledger.load_existing_transaction_ids_blocking(
-                prepared
-                    .iter()
-                    .map(|transaction| transaction.tx_id())
-                    .collect(),
-            ) {
-                Ok(finalized) => finalized,
-                Err(error) => {
-                    let _ = reply.send(Err(AdmissionFailure::from_ledger(&error)));
-                    continue;
-                }
-            }
-        };
         let failure_reply = reply.clone();
         if coordinator
             .blocking_send(CoordinatorCommand::InstallAdmission {
                 prepared,
-                finalized,
+                // The first owner reply captures the state/cursor. Check the
+                // ledger once against that capture, then recheck the cursor.
+                finalized: BTreeSet::new(),
                 checked_cursor: None,
                 reply,
                 byte_permit,
@@ -1532,7 +1522,6 @@ pub(super) fn spawn_coordinator_with_fatal(
         tokio::sync::mpsc::channel::<AdmissionJob>(ADMISSION_QUEUE_CAPACITY);
     let admission_coordinator = sender.clone();
     let admission_lifecycle = Arc::clone(&lifecycle);
-    let admission_ledger = ledger.clone();
     let admission_fatal = fatal;
     thread::Builder::new()
         .name("guppy-admission-prepare".to_owned())
@@ -1543,7 +1532,6 @@ pub(super) fn spawn_coordinator_with_fatal(
                 &admission_coordinator,
                 admission_lifecycle.as_ref(),
                 &ingress_verifier,
-                &admission_ledger,
                 admission_limits,
             );
         })?;
@@ -1560,6 +1548,9 @@ pub(super) fn spawn_coordinator_with_fatal(
         peer_budget,
         snapshot_archive,
         sidecar_workers: Arc::new(tokio::sync::Semaphore::new(4)),
+        read_cache_budget: Arc::new(ByteBudget::new(max_content_resident_bytes)?),
+        prepared_block: Arc::new(Mutex::new(None)),
+        receipt_block: Arc::new(Mutex::new(None)),
         peer_max_object_bytes: max_content_object_bytes,
         peer_max_canonical_bytes: max_content_bytes,
         max_chain_response_bytes: max_content_bytes,

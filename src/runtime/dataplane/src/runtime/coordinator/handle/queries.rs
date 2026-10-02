@@ -45,20 +45,48 @@ impl CoordinatorHandle {
         else {
             return Ok(None);
         };
+        let this = self.clone();
         tokio::task::spawn_blocking(move || {
             // Decode, hash, and sign on this existing query worker, never on
             // the asynchronous protocol/session executor or the ledger owner.
-            let (receipt, decision_evidence) = super::super::build_on_demand_receipt(
-                &super::super::ReceiptSigningContext {
-                    node_id,
-                    signing_key: signing_key.as_ref(),
-                    native_proof_policy,
-                },
-                &finalized.transaction,
-                &finalized.block,
-                finalized.ledger_revision,
-            )
-            .map_err(anyhow::Error::msg)?;
+            let cached = this
+                .receipt_block
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let prepared = if let Some(prepared) = cached.filter(|cached| {
+                cached.block == finalized.block && cached.native_proof_policy == native_proof_policy
+            }) {
+                prepared
+            } else {
+                let mut prepared =
+                    super::super::PreparedReceiptBlock::new(finalized.block, native_proof_policy)
+                        .map_err(anyhow::Error::msg)?;
+                let charge = prepared.retained_cache_bytes();
+                let mut cached = this
+                    .receipt_block
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // ponytail: one block's evidence; use a bounded LRU if historical queries churn it.
+                *cached = None;
+                prepared.permit = this.read_cache_budget.try_acquire(charge);
+                let prepared = Arc::new(prepared);
+                if prepared.permit.is_some() {
+                    *cached = Some(Arc::clone(&prepared));
+                }
+                prepared
+            };
+            let (receipt, decision_evidence) = prepared
+                .build(
+                    &super::super::ReceiptSigningContext {
+                        node_id,
+                        signing_key: signing_key.as_ref(),
+                        native_proof_policy,
+                    },
+                    &finalized.transaction,
+                    finalized.ledger_revision,
+                )
+                .map_err(anyhow::Error::msg)?;
             Ok(Some(crate::runtime::TransactionLookup::Finalized {
                 height: finalized.transaction.block_height,
                 resolved_receipt_set: types::ResolvedReceiptSet {

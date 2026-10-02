@@ -194,7 +194,10 @@ impl BoundedContentCache {
             return Err(ContentInsertError::ObjectTooLarge);
         }
         Ok(match self.objects.get(object_ref) {
-            Some(existing) if existing.as_ref() != canonical_bytes.as_ref() => {
+            Some(existing)
+                if !Arc::ptr_eq(existing, canonical_bytes)
+                    && existing.as_ref() != canonical_bytes.as_ref() =>
+            {
                 return Err(ContentInsertError::Collision);
             }
             Some(existing)
@@ -279,16 +282,17 @@ impl BoundedContentCache {
         let canonical_charge =
             content_arc_charge(canonical_bytes.len()).ok_or(ContentInsertError::Capacity)?;
         if let Some(existing) = self.objects.get(&object_ref) {
+            if Arc::ptr_eq(existing, &canonical_bytes) {
+                return Ok(());
+            }
             if existing.as_ref() != canonical_bytes.as_ref() {
                 return Err(ContentInsertError::Collision);
             }
-            if Arc::ptr_eq(existing, &canonical_bytes)
-                || self.aliases.get(&object_ref).is_some_and(|aliases| {
-                    aliases
-                        .iter()
-                        .any(|alias| Arc::ptr_eq(alias, &canonical_bytes))
-                })
-            {
+            if self.aliases.get(&object_ref).is_some_and(|aliases| {
+                aliases
+                    .iter()
+                    .any(|alias| Arc::ptr_eq(alias, &canonical_bytes))
+            }) {
                 return Ok(());
             }
             if Arc::strong_count(existing) == 1
