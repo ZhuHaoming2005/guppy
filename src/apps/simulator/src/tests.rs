@@ -1,27 +1,34 @@
 use super::*;
 use types::{BlockValue, ConsensusPositionKind, DecisionValue};
 
-fn decision(protocol_id: ProtocolId, block: u8, parent: u8) -> VerifiedDecisionCore {
-    VerifiedDecisionCore {
-        chain_id: ChainId([1; 32]),
-        genesis_hash: Hash32([2; 32]),
-        protocol_id,
-        epoch: Epoch(1),
-        membership_hash: Hash32([3; 32]),
-        consensus_position: ConsensusPosition {
-            position_kind: if protocol_id == ProtocolId(4) {
-                ConsensusPositionKind::Chain
-            } else {
-                ConsensusPositionKind::Slot
+fn observation(
+    protocol_id: ProtocolId,
+    node: u32,
+    height: u64,
+    path: &[u8],
+) -> DecisionObservation {
+    let block = *path.last().unwrap();
+    DecisionObservation {
+        node_id: NodeId(node),
+        honest: true,
+        ancestry: path.iter().map(|id| BlockId([*id; 32])).collect(),
+        decision: VerifiedDecisionCore {
+            chain_id: ChainId([1; 32]),
+            genesis_hash: Hash32([2; 32]),
+            protocol_id,
+            epoch: Epoch(1),
+            membership_hash: Hash32([3; 32]),
+            consensus_position: ConsensusPosition {
+                position_kind: ConsensusPositionKind::Slot,
+                instance: 0,
+                index: height,
             },
-            instance: 0,
-            index: u64::from(protocol_id != ProtocolId(4)),
+            decision_value: DecisionValue::Block(BlockValue {
+                block_id: BlockId([block; 32]),
+                parent_block_id: BlockId([path.iter().rev().nth(1).copied().unwrap_or(255); 32]),
+                height,
+            }),
         },
-        decision_value: DecisionValue::Block(BlockValue {
-            block_id: BlockId([block; 32]),
-            parent_block_id: BlockId([parent; 32]),
-            height: u64::from(block),
-        }),
     }
 }
 
@@ -45,44 +52,85 @@ fn virtual_network_orders_duplicates_and_retains_partitions() {
 }
 
 #[test]
-fn oracle_checks_cross_node_agreement_and_chained_compatibility() {
-    let mut oracle = SafetyOracle::default();
-    let first = decision(ProtocolId(1), 1, 0);
-    oracle
-        .observe(DecisionObservation {
-            node_id: NodeId(1),
-            honest: true,
-            ancestry: vec![BlockId([1; 32])],
-            decision: first,
-        })
-        .unwrap();
-    let conflict = decision(ProtocolId(1), 2, 0);
-    assert!(
-        oracle
-            .observe(DecisionObservation {
-                node_id: NodeId(2),
-                honest: true,
-                ancestry: vec![BlockId([2; 32])],
-                decision: conflict,
-            })
-            .is_err()
-    );
+fn oracle_checks_retained_prefixes_across_heights_in_both_orders() {
+    let cases = [
+        (1, &[1][..], 2, &[1, 2][..], true),
+        (1, &[1][..], 1, &[9][..], false),
+        (1, &[1][..], 2, &[9, 2][..], false),
+        (3, &[1, 2, 3][..], 2, &[9, 2][..], false),
+        (2, &[2][..], 4, &[2, 3, 4][..], true),
+        (2, &[9][..], 4, &[2, 3, 4][..], false),
+        (1, &[1][..], 4, &[3, 4][..], true), // Disjoint suffixes: no evidence of conflict.
+        (u64::MAX, &[1][..], 1, &[1][..], true),
+    ];
+    for protocol in [ProtocolId(7), ProtocolId(8)] {
+        for &(left_height, left_path, right_height, right_path, compatible) in &cases {
+            let left = observation(protocol, 1, left_height, left_path);
+            let right = observation(protocol, 2, right_height, right_path);
+            for (first, second) in [(left.clone(), right.clone()), (right, left)] {
+                let mut oracle = SafetyOracle::default();
+                oracle.observe(first).unwrap();
+                assert_eq!(
+                    oracle.observe(second).is_ok(),
+                    compatible,
+                    "protocol={protocol:?}, heights={left_height}/{right_height}"
+                );
+                assert_eq!(oracle.observations().len(), if compatible { 2 } else { 1 });
+            }
+        }
+    }
+}
 
-    let mut chained = SafetyOracle::default();
-    chained
-        .observe(DecisionObservation {
-            node_id: NodeId(1),
-            honest: true,
-            decision: decision(ProtocolId(4), 1, 0),
-            ancestry: vec![BlockId([1; 32])],
-        })
-        .unwrap();
-    chained
-        .observe(DecisionObservation {
-            node_id: NodeId(2),
-            honest: true,
-            decision: decision(ProtocolId(4), 2, 1),
-            ancestry: vec![BlockId([1; 32]), BlockId([2; 32])],
-        })
-        .unwrap();
+#[test]
+fn oracle_isolates_domains_and_validates_retained_suffix_coordinates() {
+    let first = observation(ProtocolId(7), 1, 1, &[1]);
+    let conflict = observation(ProtocolId(7), 2, 2, &[9, 2]);
+    let changes: [fn(&mut DecisionObservation); 8] = [
+        |o| o.decision.chain_id = ChainId([9; 32]),
+        |o| o.decision.genesis_hash = Hash32([9; 32]),
+        |o| o.decision.protocol_id = ProtocolId(8),
+        |o| o.decision.epoch = Epoch(2),
+        |o| o.decision.membership_hash = Hash32([9; 32]),
+        |o| o.decision.consensus_position.instance = 1,
+        |o| o.decision.consensus_position.position_kind = ConsensusPositionKind::Chain,
+        |o| o.honest = false,
+    ];
+    for change in changes {
+        let mut oracle = SafetyOracle::default();
+        oracle.observe(first.clone()).unwrap();
+        let mut other = conflict.clone();
+        change(&mut other);
+        oracle.observe(other).unwrap();
+    }
+    let invalid: [fn(&mut DecisionObservation); 4] = [
+        |o| o.ancestry.clear(),
+        |o| o.ancestry[1] = BlockId([3; 32]),
+        |o| o.ancestry[0] = BlockId([3; 32]),
+        |o| {
+            let DecisionValue::Block(head) = &mut o.decision.decision_value else {
+                unreachable!()
+            };
+            head.height = 0;
+        },
+    ];
+    for change in invalid {
+        let mut malformed = conflict.clone();
+        change(&mut malformed);
+        assert!(SafetyOracle::default().observe(malformed).is_err());
+    }
+    let mut noop = first.clone();
+    noop.decision.decision_value = DecisionValue::Noop(types::Noop { slot: 1 });
+    assert!(SafetyOracle::default().observe(noop.clone()).is_err());
+    noop.ancestry.clear();
+    let mut noops = SafetyOracle::default();
+    noops.observe(noop.clone()).unwrap();
+    noop.node_id = NodeId(2);
+    noops.observe(noop).unwrap();
+    assert!(noops.observe(first.clone()).is_err());
+    let mut chain = SafetyOracle::default();
+    for mut o in [first, observation(ProtocolId(7), 2, 2, &[1, 2])] {
+        o.decision.consensus_position.position_kind = ConsensusPositionKind::Chain;
+        o.decision.consensus_position.index = 0;
+        chain.observe(o).unwrap();
+    }
 }

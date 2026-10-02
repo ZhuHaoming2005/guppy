@@ -124,6 +124,8 @@ git diff --check
 
 Run verifier-only checks separately because Cargo unifies features within each
 invocation. Process tests exercise signed transfers, peer SYNC and retained sleep
-in Debug mode. Passing tests are executable evidence, not full coverage, formal
+in Debug mode. The simulator oracle checks overlapping public ancestry by block
+height across decision positions; disjoint retained suffixes provide no comparison.
+Passing tests are executable evidence, not full coverage, formal
 safety or crash-consistency evidence. Record revision, run mode, command and metric
 when reporting experiments. See [AGENTS.md](AGENTS.md) for contribution rules.
