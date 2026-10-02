@@ -10,7 +10,6 @@ mod engine;
 mod genesis;
 mod message_cache;
 mod registration;
-mod scheduling;
 mod verifier;
 
 #[cfg(feature = "engine-support")]
@@ -24,7 +23,6 @@ pub use engine::*;
 pub use genesis::*;
 pub use message_cache::MessageVerificationCache;
 pub use registration::*;
-pub use scheduling::{ancestry_blocks_per_sync, control_send_host_action_burst};
 pub use verifier::*;
 // Registry constructors traffic in these ABI inputs without taking a second
 // direct dependency on the foundational types crate.
