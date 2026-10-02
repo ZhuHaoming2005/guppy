@@ -23,7 +23,7 @@ impl ConsensusEngine for MinimalEngine {
     }
     fn on_event_with_admission(
         &mut self,
-        _: EngineEvent,
+        event: EngineEvent,
         admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
     ) -> Result<Option<EngineTransition>, EngineError> {
         let mut transition = EngineTransition::empty();
@@ -31,17 +31,22 @@ impl ConsensusEngine for MinimalEngine {
             key: vec![1],
             value: vec![self.turns + 1],
         });
-        transition.action_intents.push(EngineActionIntent::Direct {
-            declared_object_refs: vec![],
-            body: CanonicalActionBody::Timer {
-                timer: TimerOperation::Schedule {
-                    timer_kind: 1,
-                    timer_scope_borsh: vec![1],
-                    deadline_kind: DeadlineKind::Relative,
-                    deadline_value_ms: 10,
+        let EngineEventBody::TransactionAvailable { tx_id } = event.body else {
+            return Err(EngineError::InvalidInput("expected transaction".into()));
+        };
+        for index in 0..tx_id.0[0] {
+            transition.action_intents.push(EngineActionIntent::Direct {
+                declared_object_refs: vec![],
+                body: CanonicalActionBody::Timer {
+                    timer: TimerOperation::Schedule {
+                        timer_kind: 1,
+                        timer_scope_borsh: vec![index],
+                        deadline_kind: DeadlineKind::Relative,
+                        deadline_value_ms: 10,
+                    },
                 },
-            },
-        });
+            });
+        }
         if !admit(&transition, &self.active_work_authorizations()) {
             return Ok(None);
         }
@@ -134,4 +139,27 @@ fn projection_failure_prevents_actions_and_fences_host() {
     assert!(host.drive(&mut ports, 10).is_err());
     assert_eq!(ports.order, ["persist"]);
     assert!(host.enqueue(event(1), event_timing()).is_err());
+}
+
+#[test]
+fn rejected_turn_fail_stops_without_processing_later_inputs() {
+    let mut host = SimulationHost::new(Box::new(MinimalEngine::default()), 1, 2, 1).unwrap();
+    host.enqueue(
+        EngineEvent {
+            lifecycle_generation: 1,
+            body: EngineEventBody::TransactionAvailable {
+                tx_id: TxId([2; 32]),
+            },
+        },
+        event_timing(),
+    )
+    .unwrap();
+    host.enqueue(event(1), event_timing()).unwrap();
+    let mut ports = Ports::default();
+
+    assert!(host.drive(&mut ports, 1).is_err());
+    assert!(host.drive(&mut ports, 1).is_err());
+    assert!(host.enqueue(event(1), event_timing()).is_err());
+    assert_eq!(host.engine().status().current_view, Some(0));
+    assert!(ports.order.is_empty());
 }

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use consensus_api::{
     ConsensusEngine, ContentAttachment, EngineActionIntent, EngineError, EngineEvent,
-    EngineEventBody, EngineEventTiming, EngineTransition, StableDelta,
+    EngineEventTiming, EngineTransition, StableDelta,
 };
 use types::{CanonicalActionPayload, Validate};
 
@@ -119,7 +119,8 @@ impl SimulationHost {
 
     /// Runs at most `max_turns`, preserving queued work when the budget ends.
     /// # Errors
-    /// Rejects invalid transitions and fail-stops after an environment failure.
+    /// Fail-stops after an engine error, rejected transition or environment failure.
+    /// The fixed action limit cannot admit an oversized turn on retry.
     pub fn drive(
         &mut self,
         ports: &mut impl SimulationPorts,
@@ -135,25 +136,27 @@ impl SimulationHost {
             };
             let mut invalid = None;
             let maximum = self.max_actions_per_turn;
-            let transition =
-                self.engine
-                    .on_event_with_timing(event, timing, &mut |transition, _| {
-                        let result = transition
-                            .validate()
-                            .map_err(|error| EngineError::InvalidInput(error.to_string()))
-                            .and_then(|()| validate_actions(&transition.action_intents));
-                        if let Err(error) = result {
-                            invalid = Some(error);
-                            return false;
-                        }
-                        transition.action_intents.len() <= maximum
-                    })?;
+            let transition = self
+                .engine
+                .on_event_with_timing(event, timing, &mut |transition, _| {
+                    let result = transition
+                        .validate()
+                        .map_err(|error| EngineError::InvalidInput(error.to_string()))
+                        .and_then(|()| validate_actions(&transition.action_intents));
+                    if let Err(error) = result {
+                        invalid = Some(error);
+                        return false;
+                    }
+                    transition.action_intents.len() <= maximum
+                })
+                .inspect_err(|_| self.failed = true)?;
             let Some(EngineTransition {
                 stable_delta,
                 content_attachments,
                 action_intents,
             }) = transition
             else {
+                self.failed = true;
                 return Err(invalid.unwrap_or_else(|| {
                     EngineError::InvalidInput("simulation action capacity exceeded".into())
                 }));
@@ -175,13 +178,5 @@ impl SimulationHost {
             turns += 1;
         }
         Ok(turns)
-    }
-
-    #[must_use]
-    pub const fn event(generation: u64, body: EngineEventBody) -> EngineEvent {
-        EngineEvent {
-            lifecycle_generation: generation,
-            body,
-        }
     }
 }
