@@ -39,6 +39,7 @@ pub(super) struct ProposalAssembly {
     view_hash: types::Hash32,
     parts: CandidateMap<u32, (Vec<Piece>, u64)>,
     received: usize,
+    canonical_piece_bytes: usize,
     complete_arrival: Option<u64>,
 }
 
@@ -148,6 +149,7 @@ fn assemble(
         view_hash: part.view_hash,
         parts: CandidateMap::new(),
         received: 0,
+        canonical_piece_bytes: 0,
         complete_arrival: None,
     });
     if let Some((_, first_arrival)) = assembly.parts.get_mut(&part.offset) {
@@ -179,6 +181,12 @@ fn assemble(
             assemblies.remove_discard(&key);
             return Ok(None);
         }
+        // Serialized retained pieces, including each partition's Vec length.
+        // This is diagnostic accounting, not a limit on valid historical views.
+        assembly.canonical_piece_bytes = assembly
+            .canonical_piece_bytes
+            .checked_add(borsh::object_length(&part.pieces).map_err(input)?)
+            .ok_or_else(|| input("retained proposal piece byte count overflow"))?;
         assembly.received += part.pieces.len();
         assembly
             .parts
@@ -246,6 +254,75 @@ mod tests {
         )
         .unwrap();
         assemble(assemblies, sender, id, part, arrival).unwrap()
+    }
+
+    #[test]
+    fn authenticated_incomplete_commitments_account_for_retained_piece_bytes() {
+        let (_, bundle, keys) = crate::tests::setup(822);
+        let codec = bundle.codec();
+        let auth = codec.authentication();
+        let root = codec.genesis_block;
+        let block = auth
+            .sign_block(
+                &keys[3],
+                NodeId(4),
+                2,
+                types::Hash32(root.0),
+                BlockValue {
+                    block_id: BlockId([81; 32]),
+                    parent_block_id: root,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let pieces = vec![Piece::Vote(
+            auth.sign_vote(&keys[1], NodeId(2), 1, types::Hash32(root.0))
+                .unwrap(),
+        )];
+        let piece_bytes = borsh::object_length(&pieces).unwrap();
+        let mut assemblies = CandidateMap::new();
+        for count in 1..=128_u32 {
+            let piece_count = u32::MAX - count;
+            let view_hash = types::Hash32([81; 32]);
+            // A member can sign an unfulfillable declaration with its own key;
+            // this is not an invented or modified unauthenticated commitment.
+            let digest = crypto::hash_borsh(
+                "GOLDFISH_PROPOSAL",
+                &(
+                    crate::PROTOCOL_ID,
+                    codec.genesis_hash,
+                    (&block, piece_count, view_hash),
+                ),
+            )
+            .unwrap();
+            let part = ProposalPart {
+                block: block.clone(),
+                signature: keys[3].sign(digest.as_bytes()),
+                piece_count,
+                view_hash,
+                offset: 0,
+                pieces: pieces.clone(),
+            };
+            assert!(receive(&mut assemblies, codec, part.clone(), NodeId(4), 1000).is_none());
+            assert!(receive(&mut assemblies, codec, part, NodeId(4), 1001).is_none());
+            assert_eq!(assemblies.len(), count as usize);
+            assert_eq!(
+                assemblies
+                    .values()
+                    .map(|a| a.canonical_piece_bytes)
+                    .sum::<usize>(),
+                count as usize * piece_bytes,
+            );
+            assert!(
+                assemblies
+                    .values()
+                    .all(|a| a.received == 1 && a.complete_arrival.is_none())
+            );
+        }
+        println!(
+            "retained incomplete assemblies=128, canonical piece bytes={}, duplicates add zero bytes",
+            128 * piece_bytes
+        );
     }
 
     #[test]
