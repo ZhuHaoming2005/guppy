@@ -9,6 +9,7 @@ mod descriptor;
 mod engine;
 mod genesis;
 mod message_cache;
+mod receipt_policy;
 mod registration;
 mod verifier;
 
@@ -22,6 +23,7 @@ pub use descriptor::*;
 pub use engine::*;
 pub use genesis::*;
 pub use message_cache::MessageVerificationCache;
+pub use receipt_policy::MatchingBlockReceiptPolicy;
 pub use registration::*;
 pub use verifier::*;
 // Registry constructors traffic in these ABI inputs without taking a second

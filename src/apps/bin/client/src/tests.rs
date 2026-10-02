@@ -30,6 +30,70 @@ use tokio::{
 
 const TEST_EPOCH: Epoch = Epoch(1);
 
+#[test]
+fn adapter_policy_preserves_matching_groups_and_ambiguous_evidence_rejection() {
+    use client_sdk::{ClientAcceptanceResult, ResolvedReceiptSet};
+
+    let fixture = NetworkFixture::new();
+    let bundle =
+        consensus_registry::create_verifier_bundle(fixture.trust.context().clone()).unwrap();
+    let policy = bundle.client_acceptance_policy();
+    let committee = &fixture.trust.context().committee;
+    let (evidence, receipts) = fixture.finalized_receipts();
+    let mut set = ResolvedReceiptSet {
+        receipts,
+        decision_evidence_objects: vec![evidence.clone()],
+    };
+    let accepted = policy.evaluate(committee, &set);
+    assert!(matches!(
+        accepted,
+        ClientAcceptanceResult::Accepted {
+            distinct_signers: 2,
+            ..
+        }
+    ));
+
+    set.receipts.push(set.receipts[0].clone());
+    assert_eq!(policy.evaluate(committee, &set), accepted);
+    set.receipts[1].signature.0[0] ^= 1;
+    assert!(matches!(
+        policy.evaluate(committee, &set),
+        ClientAcceptanceResult::Pending {
+            distinct_valid_signers: 1,
+            required: 2,
+        }
+    ));
+    set.receipts[1].signature.0[0] ^= 1;
+
+    set.decision_evidence_objects.push(evidence.clone());
+    assert!(matches!(
+        policy.evaluate(committee, &set),
+        ClientAcceptanceResult::Rejected { .. }
+    ));
+    set.decision_evidence_objects.pop();
+    let mut unreferenced = evidence;
+    unreferenced.verified_decision_core.consensus_position.index += 1;
+    set.decision_evidence_objects
+        .extend([unreferenced.clone(), unreferenced]);
+    assert_eq!(policy.evaluate(committee, &set), accepted);
+
+    let mut conflicting = set.receipts[..2].to_vec();
+    for (receipt, key) in conflicting.iter_mut().zip(&fixture.validator_keys) {
+        receipt.match_core.execution_result_digest = Hash32([0x66; 32]);
+        let digest = receipt_signature_digest(
+            receipt_match_digest(&receipt.match_core).unwrap(),
+            &receipt.finality_reference,
+        )
+        .unwrap();
+        receipt.signature = key.sign(digest.as_bytes());
+    }
+    set.receipts.extend(conflicting);
+    assert!(matches!(
+        policy.evaluate(committee, &set),
+        ClientAcceptanceResult::Rejected { .. }
+    ));
+}
+
 struct NetworkFixture {
     trust: Arc<TrustedGenesis>,
     validator_keys: Vec<Ed25519KeyPair>,

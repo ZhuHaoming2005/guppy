@@ -1,7 +1,7 @@
-use crate::{ClientPolicy, Codec, Finality};
+use crate::{Codec, Finality};
 use consensus_api::{
-    ClientAcceptancePolicy, FactoryError, FinalityVerifier, ProtocolCodec, ProtocolDescriptor,
-    ProtocolStateRetention, ProtocolVerifierBundle,
+    ClientAcceptancePolicy, FactoryError, FinalityVerifier, MatchingBlockReceiptPolicy,
+    ProtocolCodec, ProtocolDescriptor, ProtocolStateRetention, ProtocolVerifierBundle,
 };
 use std::sync::Arc;
 use types::{BlockId, GenesisContext, Hash32, Validate};
@@ -10,7 +10,7 @@ use types::{BlockId, GenesisContext, Hash32, Validate};
 pub struct VerifierBundle {
     pub(crate) codec: Arc<Codec>,
     descriptor: ProtocolDescriptor,
-    client: ClientPolicy,
+    client: MatchingBlockReceiptPolicy,
 }
 impl VerifierBundle {
     /// # Errors
@@ -35,7 +35,7 @@ impl VerifierBundle {
             .validate()
             .map_err(|e| FactoryError::InvalidConfig(e.to_string()))?;
         Ok(Self {
-            client: ClientPolicy::new(codec.clone()),
+            client: MatchingBlockReceiptPolicy::new(codec.context.clone(), hash, "Guppy"),
             codec,
             descriptor,
         })
