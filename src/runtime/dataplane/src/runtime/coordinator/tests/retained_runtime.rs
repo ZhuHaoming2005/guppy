@@ -337,37 +337,96 @@ async fn cached_sync_ancestry_excludes_the_stop_even_when_it_is_the_head() {
         )
         .await
         .unwrap();
-    for (stop, limit, expected) in [
-        (Some(head), 3, vec![]),
-        (Some(chain[1].block_id()), 3, vec![head]),
-        (
-            Some(coordinator.genesis_block_id),
-            2,
-            vec![head, chain[1].block_id()],
-        ),
-        (
-            None,
-            3,
-            chain.iter().rev().map(ExecutedBlock::block_id).collect(),
-        ),
-    ] {
-        let objects = coordinator
-            .cached_sync_blocks(
-                STARTUP_GENERATION,
-                SyncObjectSelector::BlockAncestry {
-                    head_block_id: head,
-                    stop_block_id_exclusive: stop,
-                    max_blocks: limit,
-                },
-            )
-            .await
-            .unwrap();
+    for executed in [false, true] {
+        if executed {
+            for block in &chain {
+                let imported = coordinator
+                    .import_peer_sync(
+                        None,
+                        STARTUP_GENERATION,
+                        SyncObjectSelector::Block {
+                            block_id: block.block_id(),
+                        },
+                        vec![object(block)],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(imported.execution.unwrap().block_id(), block.block_id());
+            }
+        }
+        for (stop, limit, expected) in [
+            (Some(head), 3, vec![]),
+            (Some(chain[1].block_id()), 3, vec![head]),
+            (
+                Some(coordinator.genesis_block_id),
+                2,
+                vec![head, chain[1].block_id()],
+            ),
+            (
+                None,
+                3,
+                chain.iter().rev().map(ExecutedBlock::block_id).collect(),
+            ),
+        ] {
+            let objects = coordinator
+                .cached_sync_blocks(
+                    STARTUP_GENERATION,
+                    SyncObjectSelector::BlockAncestry {
+                        head_block_id: head,
+                        stop_block_id_exclusive: stop,
+                        max_blocks: limit,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                objects
+                    .iter()
+                    .map(|object| BlockId(object.object_ref.object_id.0))
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+        }
+        let selector = SyncObjectSelector::BlockAncestry {
+            head_block_id: head,
+            stop_block_id_exclusive: Some(coordinator.genesis_block_id),
+            max_blocks: u32::MAX,
+        };
+        let bytes = chain
+            .iter()
+            .map(|block| block.canonical_block_bytes().len())
+            .sum();
+        let mut bounded = coordinator.clone();
+        bounded.peer_max_canonical_bytes = bytes;
         assert_eq!(
-            objects
-                .iter()
-                .map(|object| BlockId(object.object_ref.object_id.0))
-                .collect::<Vec<_>>(),
-            expected,
+            bounded
+                .cached_sync_blocks(STARTUP_GENERATION, selector.clone())
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        bounded.peer_max_canonical_bytes -= 1;
+        assert!(
+            bounded
+                .cached_sync_blocks(STARTUP_GENERATION, selector.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        bounded.peer_max_canonical_bytes = bytes;
+        bounded.peer_max_object_bytes = chain[2].canonical_block_bytes().len() - 1;
+        assert!(
+            bounded
+                .cached_sync_blocks(STARTUP_GENERATION, selector.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            coordinator
+                .cached_sync_blocks(STARTUP_GENERATION + 1, selector)
+                .await
+                .is_err()
         );
     }
 }
