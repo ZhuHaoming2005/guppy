@@ -59,6 +59,10 @@ signers. The SDK applies the same `validate_receipt_protocol_context` checks
 using the selected bundle's trusted semantics; crypto checks the transaction
 index against the delivered header's transaction count. Local confirmation
 remains distinct from client acceptance.
+Evidence validation retains the computed ancestry block IDs for borrowed
+delivery/receipt checks. Each receipt still checks its path digest, bindings,
+signature and protocol constraints. Retaining these IDs does not make structural
+validation authoritative or change the client native-proof policy.
 
 `RestartStateCodec` is an optional host surface; neither registered protocol
 restores private state after process restart. Human JSON/TOML projection is

@@ -91,57 +91,73 @@ impl<'a> ValidatedReceiptBlock<'a> {
 pub fn validate_decision_evidence(
     evidence: &DecisionEvidence,
 ) -> Result<DecisionEvidenceId, CryptoError> {
-    validate_decision_evidence_inner(evidence, true)
+    validate_decision_evidence_inner(evidence, true, |_| {})
 }
 
 /// Immutable capability proving that one decision-evidence object has already
 /// passed the authoritative validation path.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ValidatedDecisionEvidence<'a> {
     evidence: &'a DecisionEvidence,
     id: DecisionEvidenceId,
+    ancestry_ids: Vec<BlockId>,
 }
 
 impl<'a> ValidatedDecisionEvidence<'a> {
     /// Validates the evidence once and binds the resulting content ID to the
     /// borrowed immutable object.
     pub fn new(evidence: &'a DecisionEvidence) -> Result<Self, CryptoError> {
+        let mut ancestry_ids = Vec::with_capacity(evidence.logical_ancestry_headers.len());
+        let id = validate_decision_evidence_inner(evidence, true, |id| ancestry_ids.push(id))?;
         Ok(Self {
             evidence,
-            id: validate_decision_evidence(evidence)?,
+            id,
+            ancestry_ids,
         })
     }
 
     /// Returns the validated content ID without rehashing the evidence.
     #[must_use]
-    pub const fn id(self) -> DecisionEvidenceId {
+    pub const fn id(&self) -> DecisionEvidenceId {
         self.id
     }
 
     /// Borrows the validated evidence object.
     #[must_use]
-    pub const fn evidence(self) -> &'a DecisionEvidence {
+    pub const fn evidence(&self) -> &'a DecisionEvidence {
         self.evidence
+    }
+
+    /// Block IDs computed while validating the immutable ancestry, oldest first.
+    #[must_use]
+    pub fn ancestry_ids(&self) -> &[BlockId] {
+        &self.ancestry_ids
     }
 
     /// Checks one delivery projection against the already-validated decision
     /// without rescanning or rehashing the shared evidence object.
     pub fn validate_delivery(
-        self,
+        &self,
         delivery: &DeliveryCore,
         ancestry_index: Option<u32>,
     ) -> Result<DeliveryId, CryptoError> {
-        validate_delivery_projection(delivery, self.evidence, ancestry_index)
+        validate_delivery_projection(delivery, self.evidence, &self.ancestry_ids, ancestry_index)
     }
 
     /// Checks one replica signature and all receipt bindings without
     /// revalidating the immutable evidence shared by the receipt set.
     pub fn validate_receipt(
-        self,
+        &self,
         receipt: &ReplicaFinalizedReceipt,
         signer: &Member,
     ) -> Result<Hash32, CryptoError> {
-        validate_replica_receipt_projection(receipt, self.evidence, self.id, signer)
+        validate_replica_receipt_projection(
+            receipt,
+            self.evidence,
+            self.id,
+            &self.ancestry_ids,
+            signer,
+        )
     }
 }
 
@@ -150,38 +166,48 @@ impl<'a> ValidatedDecisionEvidence<'a> {
 /// This is not authoritative native-proof validation. Receipt clients must
 /// still apply their native-proof policy; ledger and recovery code must use
 /// [`ValidatedDecisionEvidence`] instead.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ValidatedDecisionEvidenceStructure<'a> {
     evidence: &'a DecisionEvidence,
     id: DecisionEvidenceId,
+    ancestry_ids: Vec<BlockId>,
 }
 
 impl<'a> ValidatedDecisionEvidenceStructure<'a> {
     pub fn new(evidence: &'a DecisionEvidence) -> Result<Self, CryptoError> {
+        let mut ancestry_ids = Vec::with_capacity(evidence.logical_ancestry_headers.len());
+        let id = validate_decision_evidence_inner(evidence, false, |id| ancestry_ids.push(id))?;
         Ok(Self {
             evidence,
-            id: validate_decision_evidence_structure(evidence)?,
+            id,
+            ancestry_ids,
         })
     }
 
     #[must_use]
-    pub const fn id(self) -> DecisionEvidenceId {
+    pub const fn id(&self) -> DecisionEvidenceId {
         self.id
     }
 
     #[must_use]
-    pub const fn evidence(self) -> &'a DecisionEvidence {
+    pub const fn evidence(&self) -> &'a DecisionEvidence {
         self.evidence
     }
 
     /// Verifies the signature and every per-receipt binding, including native
     /// proof references, against the already checked common evidence.
     pub fn validate_receipt(
-        self,
+        &self,
         receipt: &ReplicaFinalizedReceipt,
         signer: &Member,
     ) -> Result<Hash32, CryptoError> {
-        validate_replica_receipt_projection(receipt, self.evidence, self.id, signer)
+        validate_replica_receipt_projection(
+            receipt,
+            self.evidence,
+            self.id,
+            &self.ancestry_ids,
+            signer,
+        )
     }
 }
 
@@ -197,12 +223,13 @@ impl<'a> ValidatedDecisionEvidenceStructure<'a> {
 pub fn validate_decision_evidence_structure(
     evidence: &DecisionEvidence,
 ) -> Result<DecisionEvidenceId, CryptoError> {
-    validate_decision_evidence_inner(evidence, false)
+    validate_decision_evidence_inner(evidence, false, |_| {})
 }
 
 fn validate_decision_evidence_inner(
     evidence: &DecisionEvidence,
     verify_native_proof_digest: bool,
+    mut record_block: impl FnMut(BlockId),
 ) -> Result<DecisionEvidenceId, CryptoError> {
     evidence.validate()?;
     let decision = &evidence.verified_decision_core;
@@ -224,6 +251,7 @@ fn validate_decision_evidence_inner(
                     return Err(CryptoError::ProjectionMismatch);
                 }
                 previous_id = Some(current_id);
+                record_block(current_id);
             }
             if previous_id != Some(head.block_id) {
                 return Err(CryptoError::ProjectionMismatch);
@@ -250,6 +278,7 @@ fn validate_decision_evidence_inner(
 fn validate_delivery_projection(
     delivery: &DeliveryCore,
     evidence: &DecisionEvidence,
+    ancestry_ids: &[BlockId],
     ancestry_index: Option<u32>,
 ) -> Result<DeliveryId, CryptoError> {
     delivery.validate()?;
@@ -272,7 +301,7 @@ fn validate_delivery_projection(
                 .logical_ancestry_headers
                 .get(index)
                 .ok_or(CryptoError::ProjectionMismatch)?;
-            if delivered.block_id != block_id(header)?
+            if ancestry_ids.get(index) != Some(&delivered.block_id)
                 || delivered.parent_block_id != header.parent_block_id
                 || delivered.height != header.height
             {
@@ -297,6 +326,7 @@ fn validate_finality_evidence_projection(
     bundle: &FinalityEvidenceBundle,
     evidence: &DecisionEvidence,
     evidence_id: DecisionEvidenceId,
+    ancestry_ids: &[BlockId],
 ) -> Result<DeliveryId, CryptoError> {
     bundle.validate()?;
     if bundle.decision_evidence_id != evidence_id {
@@ -305,6 +335,7 @@ fn validate_finality_evidence_projection(
     validate_delivery_projection(
         &bundle.delivery_core,
         evidence,
+        ancestry_ids,
         bundle.delivery_ancestry_index,
     )
 }
@@ -336,14 +367,19 @@ fn validate_replica_receipt_projection(
     receipt: &ReplicaFinalizedReceipt,
     evidence: &DecisionEvidence,
     evidence_id: DecisionEvidenceId,
+    ancestry_ids: &[BlockId],
     signer: &Member,
 ) -> Result<Hash32, CryptoError> {
     receipt.validate()?;
     if signer.node_id != receipt.signer {
         return Err(CryptoError::UnknownSigner(receipt.signer));
     }
-    let delivery_id =
-        validate_finality_evidence_projection(&receipt.evidence_bundle, evidence, evidence_id)?;
+    let delivery_id = validate_finality_evidence_projection(
+        &receipt.evidence_bundle,
+        evidence,
+        evidence_id,
+        ancestry_ids,
+    )?;
     if receipt.finality_reference.delivery_id != delivery_id
         || receipt.finality_reference.decision_evidence_id != evidence_id
     {
@@ -358,16 +394,11 @@ fn validate_replica_receipt_projection(
             .ok_or(CryptoError::ProjectionMismatch)?,
     )
     .map_err(|_| CryptoError::ArithmeticOverflow("receipt ancestry index"))?;
-    let suffix = evidence
-        .logical_ancestry_headers
+    let suffix_ids = ancestry_ids
         .get(index..)
         .ok_or(CryptoError::ProjectionMismatch)?;
-    let mut suffix_ids = Vec::with_capacity(suffix.len());
-    for header in suffix {
-        suffix_ids.push(block_id(header)?);
-    }
     if suffix_ids.is_empty()
-        || ancestry_path_digest(&suffix_ids)? != receipt.finality_reference.ancestry_path_digest
+        || ancestry_path_digest(suffix_ids)? != receipt.finality_reference.ancestry_path_digest
     {
         return Err(CryptoError::ProjectionMismatch);
     }

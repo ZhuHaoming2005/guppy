@@ -555,6 +555,7 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
     let authoritative = ValidatedDecisionEvidence::new(&evidence).unwrap();
     let structural = ValidatedDecisionEvidenceStructure::new(&evidence).unwrap();
     assert_eq!(authoritative.id(), evidence_id);
+    assert_eq!(authoritative.ancestry_ids(), &[first_id, second_id]);
     assert_eq!(structural.id(), evidence_id);
     assert_eq!(
         authoritative.validate_receipt(&receipt, &member).unwrap(),
@@ -563,6 +564,35 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
     assert_eq!(
         structural.validate_receipt(&receipt, &member).unwrap(),
         match_digest
+    );
+
+    let mut head_receipt = receipt.clone();
+    let head = &evidence.logical_ancestry_headers[1];
+    head_receipt.match_core.block_id = second_id;
+    head_receipt.match_core.block_height = head.height;
+    head_receipt.match_core.state_root = head.state_root;
+    head_receipt.evidence_bundle.delivery_ancestry_index = Some(1);
+    let delivery = &mut head_receipt.evidence_bundle.delivery_core;
+    delivery.delivered_value = decision.decision_value.clone();
+    delivery.decision_offset = 0;
+    head_receipt.finality_reference.delivery_id = delivery_id(delivery).unwrap();
+    head_receipt.finality_reference.ancestry_path_digest =
+        ancestry_path_digest(&[second_id]).unwrap();
+    let head_digest = receipt_match_digest(&head_receipt.match_core).unwrap();
+    head_receipt.signature = signing_key.sign(
+        receipt_signature_digest(head_digest, &head_receipt.finality_reference)
+            .unwrap()
+            .as_bytes(),
+    );
+    assert_eq!(
+        authoritative
+            .validate_receipt(&head_receipt, &member)
+            .unwrap(),
+        head_digest
+    );
+    assert_eq!(
+        structural.validate_receipt(&head_receipt, &member).unwrap(),
+        head_digest
     );
 
     let mutations: [fn(&mut ReplicaFinalizedReceipt); 11] = [

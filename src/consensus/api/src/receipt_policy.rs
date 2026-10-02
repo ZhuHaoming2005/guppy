@@ -138,8 +138,7 @@ impl MatchingBlockReceiptPolicy {
             .map_err(|_| crypto::CryptoError::UnknownSigner(receipt.signer))?;
         let validated = evidence
             .get(&receipt.finality_reference.decision_evidence_id)
-            .copied()
-            .flatten()
+            .and_then(Option::as_ref)
             .ok_or(crypto::CryptoError::ProjectionMismatch)?;
         validate_receipt_protocol_context(
             receipt,

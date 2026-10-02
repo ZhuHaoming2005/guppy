@@ -75,22 +75,10 @@ impl PreparedReceiptBlock {
         let DecisionValue::Block(_) = &decision.decision_value else {
             return Err("block finality record points to a no-op decision".to_owned());
         };
-        let mut ancestry_ids =
-            Vec::with_capacity(record.decision_evidence.logical_ancestry_headers.len());
-        let mut ancestry_index = None;
-        for (index, header) in record
-            .decision_evidence
-            .logical_ancestry_headers
+        let ancestry_ids = validated_evidence.ancestry_ids();
+        let ancestry_index = ancestry_ids
             .iter()
-            .enumerate()
-        {
-            let ancestry_block_id = crypto::block_id(header).map_err(|error| error.to_string())?;
-            if ancestry_block_id == block.block_id {
-                ancestry_index = Some(index);
-            }
-            ancestry_ids.push(ancestry_block_id);
-        }
-        let ancestry_index = ancestry_index
+            .position(|id| *id == block.block_id)
             .ok_or_else(|| "stored block is outside the finality ancestry".to_owned())?;
         let ancestry_header = &record.decision_evidence.logical_ancestry_headers[ancestry_index];
         if ancestry_header.height != block.height
@@ -301,7 +289,7 @@ mod tests {
             }),
         };
         let record = BlockFinalityRecord::for_delivery(
-            crypto::ValidatedDecisionEvidence::new(&evidence).unwrap(),
+            &crypto::ValidatedDecisionEvidence::new(&evidence).unwrap(),
             &delivery,
         )
         .unwrap();

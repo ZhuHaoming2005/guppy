@@ -352,7 +352,7 @@ impl BlockFinalityRecord {
     }
 
     fn for_delivery(
-        validated_evidence: crypto::ValidatedDecisionEvidence<'_>,
+        validated_evidence: &crypto::ValidatedDecisionEvidence<'_>,
         delivery: &DeliveryCore,
     ) -> Result<Self, String> {
         let decision_evidence = validated_evidence.evidence();
@@ -402,7 +402,7 @@ pub(super) fn prepare_finalization(
             return Err("block delivery batch has a no-op anchor".to_owned());
         };
         let anchor_record =
-            BlockFinalityRecord::for_delivery(validated_evidence, anchor_delivery)?.encode()?;
+            BlockFinalityRecord::for_delivery(&validated_evidence, anchor_delivery)?.encode()?;
         let mut certificates = Vec::with_capacity(core.deliveries.len());
         for delivery in &core.deliveries[..core.deliveries.len() - 1] {
             let ancestry_index = BlockFinalityRecord::delivery_ancestry_index(
