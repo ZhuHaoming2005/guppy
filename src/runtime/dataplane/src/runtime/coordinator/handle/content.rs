@@ -87,6 +87,9 @@ impl CoordinatorHandle {
             let mut objects = Vec::new();
             let mut total_bytes = 0_usize;
             for _ in 0..limit {
+                if Some(block_id) == stop {
+                    break;
+                }
                 let Some(bytes) =
                     this.call(true, |reply| CoordinatorCommand::CachedBlockContent {
                         lifecycle_generation,

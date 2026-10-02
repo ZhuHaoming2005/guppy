@@ -319,6 +319,60 @@ async fn prepared_sidecar_cache_checks_generation_parent_and_retained_budget() {
 }
 
 #[tokio::test]
+async fn cached_sync_ancestry_excludes_the_stop_even_when_it_is_the_head() {
+    let genesis = retained_genesis();
+    let (_directory, coordinator) = coordinator_for(&genesis);
+    let chain = empty_chain(&genesis, 3);
+    let head = chain[2].block_id();
+    let selector = SyncObjectSelector::BlockAncestry {
+        head_block_id: head,
+        stop_block_id_exclusive: Some(coordinator.genesis_block_id),
+        max_blocks: 3,
+    };
+    coordinator
+        .import_block_content(
+            STARTUP_GENERATION,
+            selector,
+            chain.iter().rev().map(object).collect(),
+        )
+        .await
+        .unwrap();
+    for (stop, limit, expected) in [
+        (Some(head), 3, vec![]),
+        (Some(chain[1].block_id()), 3, vec![head]),
+        (
+            Some(coordinator.genesis_block_id),
+            2,
+            vec![head, chain[1].block_id()],
+        ),
+        (
+            None,
+            3,
+            chain.iter().rev().map(ExecutedBlock::block_id).collect(),
+        ),
+    ] {
+        let objects = coordinator
+            .cached_sync_blocks(
+                STARTUP_GENERATION,
+                SyncObjectSelector::BlockAncestry {
+                    head_block_id: head,
+                    stop_block_id_exclusive: stop,
+                    max_blocks: limit,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            objects
+                .iter()
+                .map(|object| BlockId(object.object_ref.object_id.0))
+                .collect::<Vec<_>>(),
+            expected,
+        );
+    }
+}
+
+#[tokio::test]
 async fn sleeping_retained_engine_worker_failure_is_fatal() {
     let genesis = retained_genesis();
     let (_directory, coordinator) = coordinator_for(&genesis);
