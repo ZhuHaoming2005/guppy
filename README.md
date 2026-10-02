@@ -104,6 +104,11 @@ timing and evidence boundaries.
 
 ## Verification
 
+Run `python scripts/verify.py` from the repository root. It runs the commands below
+sequentially, stops on the first failure, records revision and toolchain, checks
+that production protocol dependencies stay in the registry, and verifies that
+isolated verifier builds omit engines and human configuration.
+
 ```text
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
