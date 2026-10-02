@@ -53,6 +53,25 @@ fn indexed_history_matches_reference_fork_choice_and_candidates_isolate_new_bloc
     let original = net.replicas[0].clone();
     assert!(original.blocks().ptr_eq(net.replicas[0].blocks()));
     let original_len = original.blocks().len();
+    let mut ancestors = original.blocks().keys().copied().collect::<Vec<_>>();
+    ancestors.extend([net.genesis, Hash32([0xfe; 32])]);
+    for descendant in &ancestors {
+        let mut path = Vec::new();
+        if *descendant == net.genesis || original.blocks().contains_key(descendant) {
+            let mut head = *descendant;
+            path.push(head);
+            while let Some(block) = original.blocks().get(&head) {
+                head = block.parent;
+                path.push(head);
+            }
+        }
+        for ancestor in &ancestors {
+            assert_eq!(
+                original.extends(*ancestor, *descendant),
+                path.contains(ancestor)
+            );
+        }
+    }
     net.enter(25);
     assert_eq!(original.blocks().len(), original_len);
     assert!(net.replicas[0].blocks().len() > original_len);

@@ -1141,22 +1141,32 @@ impl Protocol {
     #[allow(clippy::missing_panics_doc)]
     pub fn ghost(&self, slot: u64) -> Hash32 {
         let support = self.subtree_support(slot);
-        let mut children = BTreeMap::<Hash32, (usize, Vec<u8>, Hash32)>::new();
+        let mut children = BTreeMap::<Hash32, (usize, &Block, Option<Vec<u8>>, Hash32)>::new();
         for id in &self.tree {
             let Some(b) = self.blocks.get(id) else {
                 continue;
             };
             let weight = support.get(id).copied().unwrap_or(0);
-            let encoding = borsh::to_vec(b).expect("fixed-size block encoding");
-            let best = children
+            children
                 .entry(b.parent)
-                .or_insert_with(|| (weight, encoding.clone(), *id));
-            if weight > best.0 || (weight == best.0 && encoding < best.1) {
-                *best = (weight, encoding, *id);
-            }
+                .and_modify(|best| {
+                    if weight > best.0 {
+                        *best = (weight, b, None, *id);
+                    } else if weight == best.0 {
+                        let encoding = borsh::to_vec(b).expect("fixed-size block encoding");
+                        let previous = best.1;
+                        let best_encoding = best.2.get_or_insert_with(|| {
+                            borsh::to_vec(previous).expect("fixed-size block encoding")
+                        });
+                        if encoding < *best_encoding {
+                            *best = (weight, b, Some(encoding), *id);
+                        }
+                    }
+                })
+                .or_insert((weight, b, None, *id));
         }
         let mut head = self.genesis;
-        while let Some((_, _, child)) = children.get(&head) {
+        while let Some((_, _, _, child)) = children.get(&head) {
             head = *child;
         }
         head
@@ -1338,6 +1348,53 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ghost_matches_eager_canonical_order_for_weighted_and_zero_weight_forks() {
+        let (mut p, auth, keys) = fixture();
+        let mut parent = p.genesis;
+        let mut value = p.genesis_value.clone();
+        for slot in 1..=32 {
+            let block = child(&auth, &keys[1], parent, &value, slot);
+            parent = Authentication::block_id(&block).unwrap();
+            value = block.value.clone();
+            p.tree.insert(parent);
+            p.blocks.insert_discard(parent, block);
+        }
+        let tip = parent;
+        for slot in 33..=36 {
+            let block = child(&auth, &keys[1], p.genesis, &p.genesis_value, slot);
+            let id = Authentication::block_id(&block).unwrap();
+            p.tree.insert(id);
+            p.blocks.insert_discard(id, block);
+            let vote = auth.sign_vote(&keys[0], NodeId(1), 2, id).unwrap();
+            p.votes.insert_discard((2, NodeId(1), id), vote);
+        }
+        let vote = auth.sign_vote(&keys[1], NodeId(2), 1, tip).unwrap();
+        p.votes.insert_discard((1, NodeId(2), tip), vote);
+        for slot in 0..=3 {
+            let mut children = BTreeMap::<Hash32, (usize, Vec<u8>, Hash32)>::new();
+            for id in &p.tree {
+                let Some(block) = p.blocks.get(id) else {
+                    continue;
+                };
+                let weight = p.support(*id, slot);
+                let encoding = borsh::to_vec(block).unwrap();
+                let best = children
+                    .entry(block.parent)
+                    .or_insert_with(|| (weight, encoding.clone(), *id));
+                if weight > best.0 || (weight == best.0 && encoding < best.1) {
+                    *best = (weight, encoding, *id);
+                }
+            }
+            let mut expected = p.genesis;
+            while let Some((_, _, child)) = children.get(&expected) {
+                expected = *child;
+            }
+            assert_eq!(p.ghost(slot), expected, "slot={slot}");
+        }
+        assert_eq!(p.ghost(1), tip);
     }
 
     #[test]

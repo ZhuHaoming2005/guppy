@@ -848,8 +848,17 @@ impl Protocol {
     }
 
     #[must_use]
-    pub fn extends(&self, ancestor: Hash32, descendant: Hash32) -> bool {
-        self.value(descendant).is_some() && self.chain(descendant).contains(&ancestor)
+    pub fn extends(&self, ancestor: Hash32, mut descendant: Hash32) -> bool {
+        let Some(height) = self.value(ancestor).map(|value| value.height) else {
+            return false;
+        };
+        while let Some(block) = self.buffer.get(&descendant) {
+            if block.value.height <= height {
+                break;
+            }
+            descendant = block.parent;
+        }
+        descendant == ancestor
     }
 
     /// Pure GHOST-Eph selection; equivocation excludes that sender completely.
