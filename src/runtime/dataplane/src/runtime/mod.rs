@@ -635,25 +635,7 @@ impl ValidatorRuntime {
             p2p: p2p.clone(),
         };
         let consensus = Arc::new(
-            start_consensus(
-                node_id,
-                boot_id,
-                mode,
-                genesis,
-                genesis_hash,
-                signing_key,
-                agreement_secret,
-                resources,
-                absolute_timing,
-                coordinator.clone(),
-                protocol_state_journal,
-                #[cfg(feature = "performance")]
-                performance_metrics,
-                p2p.clone(),
-                Arc::clone(&fatal),
-                &protocol,
-            )
-            .await?,
+            start_consensus(assembly.clone(), coordinator.clone(), Arc::clone(&fatal)).await?,
         );
         let runtime = Self {
             coordinator,
@@ -1285,24 +1267,8 @@ impl ValidatorRuntime {
                 );
                 self.coordinator.advance_generation().await?;
                 let assembly = self.assembly.clone();
-                let started = start_consensus(
-                    assembly.node_id,
-                    assembly.boot_id,
-                    assembly.mode,
-                    assembly.genesis,
-                    assembly.genesis_hash,
-                    assembly.signing_key,
-                    assembly.agreement_secret,
-                    &assembly.resources,
-                    assembly.absolute_timing,
-                    self.coordinator.clone(),
-                    assembly.protocol_state_journal,
-                    #[cfg(feature = "performance")]
-                    assembly.performance_metrics,
-                    assembly.p2p,
-                    Arc::clone(&self.fatal),
-                    &assembly.protocol,
-                );
+                let started =
+                    start_consensus(assembly, self.coordinator.clone(), Arc::clone(&self.fatal));
                 let started = tokio::select! {
                     biased;
                     () = self.fatal.wait() => {
@@ -1416,24 +1382,27 @@ async fn notify_lifecycle_before_stop(consensus: &ConsensusRuntime, lifecycle_ki
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn start_consensus(
-    node_id: NodeId,
-    boot_id: types::BootId,
-    mode: NodeRunMode,
-    genesis: Arc<GenesisContext>,
-    genesis_hash: Hash32,
-    signing_key: Arc<crypto::Ed25519KeyPair>,
-    agreement_secret: Arc<crypto::X25519Secret>,
-    resources: &ResourceLimits,
-    absolute_timing: Option<Arc<dyn AbsoluteTiming>>,
+    assembly: ConsensusAssembly,
     coordinator: CoordinatorHandle,
-    journal: Arc<dyn ProtocolStateJournal>,
-    #[cfg(feature = "performance")] performance_metrics: Arc<PerformanceMetrics>,
-    p2p: P2pHandle,
     fatal: Arc<RuntimeFailure>,
-    protocol: &ProtocolBindings,
 ) -> Result<ConsensusRuntime> {
+    let ConsensusAssembly {
+        protocol,
+        node_id,
+        boot_id,
+        mode,
+        genesis,
+        genesis_hash,
+        signing_key,
+        agreement_secret,
+        resources,
+        protocol_state_journal: journal,
+        absolute_timing,
+        #[cfg(feature = "performance")]
+        performance_metrics,
+        p2p,
+    } = assembly;
     let absolute_schedule = absolute_schedule_observation(
         absolute_timing.as_deref(),
         protocol.absolute_scheduler_contract,
