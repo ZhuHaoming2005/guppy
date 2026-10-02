@@ -1,0 +1,15 @@
+[package]
+name = "simulator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+consensus-api = { path = "../../consensus/api" }
+types = { path = "../../core/types" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

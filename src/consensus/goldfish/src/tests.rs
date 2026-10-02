@@ -1,0 +1,1728 @@
+use super::*;
+use consensus_api::{
+    AbsoluteScheduleObservation, EngineBootstrap, EngineEvent, EngineEventBody, EngineEventTiming,
+    EngineRuntimeContext, ProtocolCodec, ProtocolFactory, ProtocolVerifierBundle,
+};
+use types::{
+    BlockValue, BootId, ChainId, Committee, ConsensusCriticalLimits, ConsensusManifest, Epoch,
+    FinalizedExecutionAnchor, GenesisContext, GenesisCore, Hash32, Member, NodeId, ProtocolConfig,
+    X25519PublicKey,
+};
+
+mod phase_timers;
+
+#[test]
+fn proposal_latency_starts_at_the_four_delta_slot_boundary() {
+    let (_, bundle, keys) = setup(1001);
+    let vote = bundle
+        .codec
+        .authentication()
+        .sign_vote(&keys[0], NodeId(1), 2, Hash32(bundle.codec.genesis_block.0))
+        .unwrap();
+    let EngineEventBody::PeerMessage { mut core, .. } =
+        peer_payload(&bundle, WirePayload::Vote(vote), 1)
+    else {
+        unreachable!()
+    };
+    for kind in [PROPOSE, PROPOSAL_PART, BLOCK] {
+        core.payload_kind = kind;
+        assert_eq!(bundle.codec.proposal_start_unix_ms(&core), Some(1400));
+    }
+    core.payload_kind = VOTE;
+    assert_eq!(bundle.codec.proposal_start_unix_ms(&core), None);
+    core.payload_kind = PROPOSE;
+    core.consensus_position.index = 0;
+    assert_eq!(bundle.codec.proposal_start_unix_ms(&core), None);
+}
+
+pub(super) fn fixture() -> (GenesisContext, Vec<crypto::ThresholdSecretShare>) {
+    let (public, keys) = crypto::generate_threshold_keys(4, 2).unwrap();
+    let committee = Committee {
+        chain_id: ChainId([21; 32]),
+        epoch: Epoch(1),
+        members: (1..=4)
+            .map(|i| Member {
+                node_id: NodeId(u32::from(i)),
+                ed25519_public_key: crypto::Ed25519KeyPair::from_seed([i; 32])
+                    .unwrap()
+                    .public_key(),
+                x25519_public_key: X25519PublicKey([i + 41; 32]),
+            })
+            .collect(),
+    };
+    let mut context = GenesisContext {
+        genesis: GenesisCore {
+            chain_id: committee.chain_id,
+            membership_hash: crypto::membership_hash(&committee).unwrap(),
+            protocol_manifest_hash: Hash32::ZERO,
+            initial_accounts: Vec::new(),
+            initial_state_root: crypto::sparse_state_root::<types::InitialAccount>(&[]).unwrap(),
+            consensus_critical_limits: ConsensusCriticalLimits {
+                max_tx_bytes: 4096,
+                max_memo_bytes: 256,
+                max_transactions_per_block: 100,
+                max_block_bytes: 1 << 20,
+                max_tx_lifetime_blocks: 1000,
+                max_certificate_signers: 4,
+                max_protocol_payload_bytes: 1 << 20,
+                max_sync_object_bytes: 1 << 22,
+                max_sync_session_bytes: 1 << 23,
+                max_sync_chunk_bytes: 65536,
+                max_recovery_manifest_entries: 4,
+            },
+        },
+        committee,
+        manifest: ConsensusManifest {
+            protocol_id: PROTOCOL_ID,
+            epoch: Epoch(1),
+            expected_n: 4,
+            fault_bound_f: 1,
+            sleep_bound_s: 1,
+            payload_catalog_hash: Hash32::ZERO,
+            native_proof_catalog_hash: Hash32::ZERO,
+            protocol_config: ProtocolConfig::from_params(&Params {
+                delta_ms: 100,
+                confirmation_depth: 16,
+                schedule_origin_unix_ms: 1000,
+                epsilon_ppm: 100_000,
+                proposal_probability_ppm: SCALE,
+                vote_probability_ppm: SCALE,
+                min_awake: 3,
+                analysis_horizon_slots: 10000,
+                threshold_public_keys: public,
+            })
+            .unwrap(),
+        },
+    };
+    let (payload, proof) = VerifierBundle::derive_manifest_catalog_hashes(&context).unwrap();
+    context.manifest.payload_catalog_hash = payload;
+    context.manifest.native_proof_catalog_hash = proof;
+    context.genesis.protocol_manifest_hash =
+        crypto::protocol_manifest_hash(&context.manifest).unwrap();
+    (context, keys)
+}
+fn runtime() -> EngineRuntimeContext {
+    EngineRuntimeContext::new(
+        BootId([77; 32]),
+        Some(AbsoluteScheduleObservation {
+            schedule_origin_unix_ms: 1000,
+            view_period_ms: 400,
+            observed_unix_ms: 800,
+            readiness_margin_ms: 10,
+            first_eligible_view: 1,
+            first_eligible_boundary_unix_ms: 1000,
+        }),
+    )
+}
+fn bootstrap(bundle: &VerifierBundle) -> EngineBootstrap {
+    EngineBootstrap {
+        lifecycle_generation: 1,
+        genesis_context: Some(bundle.genesis_context().clone()),
+        finalized_execution_anchor: Some(FinalizedExecutionAnchor {
+            genesis_hash: bundle.codec.genesis_hash,
+            block_id: bundle.codec.genesis_block,
+            height: 0,
+            state_root: bundle.codec.context.genesis.initial_state_root,
+        }),
+        finalized_delivery_cursor: None,
+        protocol_state_entries: Vec::new(),
+    }
+}
+fn event(body: EngineEventBody) -> EngineEvent {
+    EngineEvent {
+        lifecycle_generation: 1,
+        body,
+    }
+}
+fn timing(now: u64) -> EngineEventTiming {
+    EngineEventTiming {
+        received_unix_ms: now,
+        observed_unix_ms: now,
+        ingress_closed_through_unix_ms: Some(now),
+    }
+}
+
+#[test]
+fn canonical_codec_binds_nested_signatures_and_rejects_foreign_proofs() {
+    let (context, keys) = fixture();
+    let bundle = VerifierBundle::new(context).unwrap();
+    let codec = bundle.codec();
+    let block = codec
+        .authentication
+        .sign_block(
+            &keys[0],
+            NodeId(1),
+            2,
+            Hash32(codec.genesis_block.0),
+            BlockValue {
+                block_id: types::BlockId([8; 32]),
+                parent_block_id: codec.genesis_block,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let proposal = codec
+        .authentication
+        .sign_proposal(&keys[0], block, Vec::new())
+        .unwrap();
+    let payload = Payload::Propose(proposal.clone());
+    let bytes = borsh::to_vec(&payload).unwrap();
+    assert_eq!(
+        codec
+            .strict_decode_and_reencode_payload(PROPOSE, &bytes)
+            .unwrap(),
+        bytes
+    );
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(
+        codec
+            .strict_decode_and_reencode_payload(PROPOSE, &trailing)
+            .is_err()
+    );
+    assert!(
+        codec
+            .strict_decode_and_reencode_payload(VOTE, &bytes)
+            .is_err()
+    );
+    let mut forged = proposal;
+    forged.block.pi[0] ^= 1;
+    assert!(
+        codec
+            .decode_payload(PROPOSE, &borsh::to_vec(&Payload::Propose(forged)).unwrap())
+            .is_err()
+    );
+    assert!(codec.strict_decode_and_reencode_proof(1, &[]).is_err());
+    assert_eq!(codec.extract_object_refs(PROPOSE, &bytes).unwrap().len(), 1);
+}
+
+use consensus_api::{ConsensusEngine, EngineActionIntent, EngineTransition};
+use types::{
+    ActionId, ActionObjectKind, ActionObjectRef, AuthKind, BlockId, CanonicalActionBody,
+    ConsensusPosition, ConsensusPositionKind, LocalWorkBody, ProtocolMessageCore, TxId,
+    WorkRequestId,
+};
+pub(super) fn setup(
+    maximum: u32,
+) -> (
+    Box<dyn ConsensusEngine>,
+    VerifierBundle,
+    Vec<crypto::ThresholdSecretShare>,
+) {
+    let (mut context, keys) = fixture();
+    context
+        .genesis
+        .consensus_critical_limits
+        .max_protocol_payload_bytes = maximum;
+    let (payload, proof) = VerifierBundle::derive_manifest_catalog_hashes(&context).unwrap();
+    context.manifest.payload_catalog_hash = payload;
+    context.manifest.native_proof_catalog_hash = proof;
+    context.genesis.protocol_manifest_hash =
+        crypto::protocol_manifest_hash(&context.manifest).unwrap();
+    let bundle = VerifierBundle::new(context.clone()).unwrap();
+    let mut factory = Factory::new(NodeId(1), context).unwrap();
+    factory.bind_threshold_share(keys[0].clone()).unwrap();
+    let engine = factory.create(runtime(), bootstrap(&bundle)).unwrap();
+    (engine, bundle, keys)
+}
+
+fn apply(engine: &mut dyn ConsensusEngine, body: EngineEventBody, now: u64) -> EngineTransition {
+    engine
+        .on_event_with_timing(event(body), timing(now), &mut |_, _| true)
+        .unwrap()
+        .unwrap()
+}
+
+fn tick(engine: &mut dyn ConsensusEngine, now: u64) -> EngineTransition {
+    apply(
+        engine,
+        EngineEventBody::TransactionAvailable {
+            tx_id: TxId([1; 32]),
+        },
+        now,
+    )
+}
+
+fn wake(engine: &mut dyn ConsensusEngine) {
+    apply(
+        engine,
+        EngineEventBody::Lifecycle {
+            lifecycle_kind: 2,
+            recovery_session_id: None,
+        },
+        800,
+    );
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn peer_payload(bundle: &VerifierBundle, payload: WirePayload, member: u8) -> EngineEventBody {
+    let codec = bundle.codec();
+    let sender = NodeId(u32::from(member));
+    let bytes = borsh::to_vec(&payload).unwrap();
+    let d = codec.domain();
+    let core = ProtocolMessageCore {
+        chain_id: d.chain_id,
+        genesis_hash: d.genesis_hash,
+        protocol_id: PROTOCOL_ID,
+        epoch: d.epoch,
+        membership_hash: d.membership_hash,
+        consensus_position: ConsensusPosition {
+            position_kind: ConsensusPositionKind::Slot,
+            instance: 0,
+            index: payload.slot(),
+        },
+        sender,
+        recipient: None,
+        payload_kind: payload.kind(),
+        auth_kind: AuthKind::Ed25519,
+        payload_hash: crypto::payload_hash(&bytes).unwrap(),
+    };
+    let message_id = crypto::message_id(&core).unwrap();
+    EngineEventBody::PeerMessage {
+        sender,
+        message_id,
+        core,
+        payload_borsh: bytes.into(),
+        verified_auth_tag: crypto::Ed25519KeyPair::from_seed([member; 32])
+            .unwrap()
+            .sign(message_id.as_bytes())
+            .0
+            .to_vec(),
+    }
+}
+
+fn frames(transition: &EngineTransition) -> Vec<WirePayload> {
+    transition
+        .action_intents
+        .iter()
+        .filter_map(|i| match i {
+            EngineActionIntent::Direct {
+                body:
+                    CanonicalActionBody::SendPeer {
+                        recipient,
+                        payload_borsh,
+                        ..
+                    },
+                ..
+            } if *recipient == NodeId(2) => Some(borsh::from_slice(payload_borsh).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn continuations(transition: &EngineTransition) -> Vec<EngineEventBody> {
+    transition
+        .action_intents
+        .iter()
+        .filter_map(|intent| match intent {
+            EngineActionIntent::Direct {
+                body:
+                    CanonicalActionBody::Timer {
+                        timer:
+                            types::TimerOperation::Schedule {
+                                timer_kind: 2,
+                                timer_scope_borsh,
+                                ..
+                            },
+                    },
+                ..
+            } => Some(EngineEventBody::TimerFired {
+                timer_token: types::TimerToken([3; 32]),
+                source_action_id: ActionId([3; 32]),
+                timer_kind: 2,
+                timer_scope_borsh: timer_scope_borsh.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn validate(
+    engine: &mut dyn ConsensusEngine,
+    transition: &EngineTransition,
+    value: &BlockValue,
+    now: u64,
+) -> EngineTransition {
+    let (class, subject, authorization_digest) = transition
+        .action_intents
+        .iter()
+        .find_map(|i| match i {
+            EngineActionIntent::Direct {
+                body:
+                    CanonicalActionBody::LocalWork {
+                        work:
+                            LocalWorkBody::ValidateBlock {
+                                class,
+                                subject,
+                                authorization_digest,
+                                block_id,
+                                ..
+                            },
+                    },
+                ..
+            } if *block_id == value.block_id => {
+                Some((*class, subject.clone(), *authorization_digest))
+            }
+            _ => None,
+        })
+        .expect("block validation requested");
+    apply(
+        engine,
+        EngineEventBody::ValidationCompleted {
+            work_request_id: WorkRequestId([2; 32]),
+            source_action_id: ActionId([2; 32]),
+            class,
+            subject,
+            authorization_digest,
+            outcome: 1,
+            block_value: Some(value.clone()),
+        },
+        now,
+    )
+}
+
+fn proposal_ready(value: BlockValue) -> EngineEventBody {
+    EngineEventBody::ProposalReady {
+        work_request_id: WorkRequestId([1; 32]),
+        source_action_id: ActionId([1; 32]),
+        block_ref: ActionObjectRef {
+            object_kind: ActionObjectKind::RegularBlock,
+            object_id: Hash32(value.block_id.0),
+        },
+        block_value: value,
+    }
+}
+
+#[test]
+fn ingress_and_validation_ignore_send_backpressure() {
+    let (_, bundle, keys) = setup(822);
+    let auth = bundle.codec.authentication();
+    let root = bundle.codec.genesis_block;
+    let block = auth
+        .sign_block(
+            &keys[2],
+            NodeId(3),
+            17,
+            Hash32(root.0),
+            BlockValue {
+                block_id: BlockId([177; 32]),
+                parent_block_id: root,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let votes = (1..=16)
+        .map(|slot| {
+            auth.sign_vote(&keys[2], NodeId(3), slot, Hash32(root.0))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let proposal = auth
+        .sign_proposal(
+            &keys[2],
+            block.clone(),
+            votes[..2].iter().cloned().map(Piece::Vote).collect(),
+        )
+        .unwrap();
+    let parts = proposal
+        .view
+        .iter()
+        .enumerate()
+        .map(|(offset, piece)| {
+            WirePayload::ProposalPart(ProposalPart {
+                block: block.clone(),
+                signature: proposal.signature,
+                piece_count: 2,
+                view_hash: Authentication::view_hash(&proposal.view).unwrap(),
+                offset: u32::try_from(offset).unwrap(),
+                pieces: vec![piece.clone()],
+            })
+        })
+        .collect::<Vec<_>>();
+    let sends = |t: &EngineTransition| {
+        t.action_intents
+            .iter()
+            .filter_map(|intent| match intent {
+                EngineActionIntent::Direct {
+                    body:
+                        CanonicalActionBody::SendPeer {
+                            recipient,
+                            message_id,
+                            ..
+                        },
+                    ..
+                } => Some((*recipient, *message_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // Both peers have saturated outbound admission while receiving from each other.
+    for local in [1_u8, 2] {
+        let mut factory =
+            Factory::new(NodeId(u32::from(local)), bundle.genesis_context().clone()).unwrap();
+        factory
+            .bind_threshold_share(keys[usize::from(local - 1)].clone())
+            .unwrap();
+        let mut engine = factory.create(runtime(), bootstrap(&bundle)).unwrap();
+        apply(
+            &mut *engine,
+            EngineEventBody::Lifecycle {
+                lifecycle_kind: 2,
+                recovery_session_id: None,
+            },
+            7410,
+        );
+        let mut continuation = None;
+        for vote in &votes {
+            let output = engine
+                .on_event_with_timing(
+                    event(peer_payload(
+                        &bundle,
+                        WirePayload::Vote(vote.clone()),
+                        3 - local,
+                    )),
+                    timing(7410),
+                    &mut |t, _| sends(t).is_empty(),
+                )
+                .unwrap()
+                .expect("ingress must commit with no SEND capacity");
+            for timer in continuations(&output) {
+                assert!(continuation.replace(timer).is_none());
+            }
+        }
+        let continuation = continuation.expect("queued sends need a continuation");
+        let mut attempted = Vec::new();
+        assert!(
+            engine
+                .on_event_with_timing(event(continuation.clone()), timing(7411), &mut |t, _| {
+                    attempted = sends(t);
+                    false
+                },)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(attempted.len(), 24);
+
+        let mut validation = None;
+        for (i, part) in parts.iter().enumerate() {
+            let output = engine
+                .on_event_with_timing(
+                    event(peer_payload(&bundle, part.clone(), 3 - local)),
+                    timing(7412 + u64::try_from(i).unwrap()),
+                    &mut |t, _| sends(t).is_empty(),
+                )
+                .unwrap()
+                .expect("parts must commit while publication is blocked");
+            let has_validation = output.action_intents.iter().any(|intent| {
+                matches!(intent,
+                    EngineActionIntent::Direct { body: CanonicalActionBody::LocalWork {
+                        work: LocalWorkBody::ValidateBlock { block_id, .. }
+                    }, .. } if *block_id == block.value.block_id
+                )
+            });
+            assert_eq!(
+                has_validation,
+                i == 1,
+                "complete view must request validation promptly"
+            );
+            if has_validation {
+                validation = Some(output);
+            }
+        }
+        assert!(
+            engine
+                .public_protocol_object(BLOCK, Authentication::block_id(&block).unwrap())
+                .unwrap()
+                .is_none(),
+            "reception must not bypass application validation"
+        );
+        let first = apply(&mut *engine, continuation, 7414);
+        assert_eq!(
+            sends(&first),
+            attempted,
+            "rejected publication must lose no sends"
+        );
+        let second = tick(&mut *engine, 7415);
+        assert_eq!(sends(&second).len(), 24);
+        assert!(sends(&second).iter().all(|pair| !attempted.contains(pair)));
+        let forwarded = validate(&mut *engine, &validation.unwrap(), &block.value, 7416);
+        assert_eq!(
+            forwarded
+                .action_intents
+                .iter()
+                .filter(|intent| matches!(intent,
+                    EngineActionIntent::Direct { body: CanonicalActionBody::SendPeer {
+                        payload_borsh, ..
+                    }, .. } if matches!(borsh::from_slice::<WirePayload>(payload_borsh).unwrap(),
+                        WirePayload::ProposalPart(_))
+                ))
+                .count(),
+            6,
+            "validated proposal must resume forwarding"
+        );
+    }
+}
+
+#[test]
+fn continuation_coalesces_ingress_and_rolls_back_rejected_admission() {
+    let (mut engine, bundle, keys) = setup(822);
+    apply(
+        &mut *engine,
+        EngineEventBody::Lifecycle {
+            lifecycle_kind: 2,
+            recovery_session_id: None,
+        },
+        7410,
+    );
+    let received = EngineEventTiming {
+        received_unix_ms: 7499,
+        observed_unix_ms: 7501,
+        ingress_closed_through_unix_ms: Some(7498),
+    };
+    let mut timers = Vec::new();
+    for slot in 1..=16 {
+        let vote = bundle
+            .codec
+            .authentication()
+            .sign_vote(
+                &keys[1],
+                NodeId(2),
+                slot,
+                Hash32(bundle.codec.genesis_block.0),
+            )
+            .unwrap();
+        let body = peer_payload(&bundle, WirePayload::Vote(vote), 2);
+        let mut rejected_timers = None;
+        if slot == 1 {
+            assert!(
+                engine
+                    .on_event_with_timing(event(body.clone()), received, &mut |t, _| {
+                        rejected_timers = Some(continuations(t));
+                        false
+                    })
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let output = engine
+            .on_event_with_timing(event(body), received, &mut |t, _| {
+                slot == 1 || continuations(t).is_empty()
+            })
+            .unwrap()
+            .expect("existing timer must suffice even with no additional TIMER capacity");
+        assert!(frames(&output).is_empty());
+        if let Some(rejected) = rejected_timers {
+            assert_eq!(continuations(&output), rejected);
+        }
+        timers.extend(continuations(&output));
+    }
+    assert_eq!(timers.len(), 1);
+    let mut fired = 0;
+    let mut sent = 0;
+    for now in 7502..=7511 {
+        let mut next = Vec::new();
+        for timer in timers {
+            let held = EngineEventTiming {
+                received_unix_ms: now,
+                observed_unix_ms: now,
+                ingress_closed_through_unix_ms: Some(7498),
+            };
+            let output = engine
+                .on_event_with_timing(event(timer.clone()), held, &mut |_, _| true)
+                .unwrap()
+                .unwrap();
+            fired += 1;
+            sent += frames(&output).len();
+            next.extend(continuations(&output));
+            let stale = engine
+                .on_event_with_timing(event(timer), held, &mut |_, _| true)
+                .unwrap()
+                .unwrap();
+            assert!(
+                stale.action_intents.is_empty(),
+                "old callbacks must not release the successor"
+            );
+        }
+        assert_eq!(next.len(), 1);
+        timers = next;
+    }
+    assert_eq!(fired, 10);
+    assert_eq!(sent, 16, "coalescing must retain every queued broadcast");
+    let vote = bundle
+        .codec
+        .authentication()
+        .sign_vote(&keys[2], NodeId(3), 1, Hash32(bundle.codec.genesis_block.0))
+        .unwrap();
+    assert!(
+        engine
+            .on_event_with_timing(
+                event(peer_payload(&bundle, WirePayload::Vote(vote), 3)),
+                EngineEventTiming {
+                    observed_unix_ms: 7512,
+                    ..received
+                },
+                &mut |t, _| continuations(t).is_empty(),
+            )
+            .unwrap()
+            .is_some()
+    );
+    let output = apply(&mut *engine, timers.remove(0), 7513);
+    assert_eq!(frames(&output).len(), 1);
+    assert!(
+        continuations(&output).is_empty(),
+        "closed barrier must stop polling"
+    );
+}
+
+#[test]
+fn continuation_survives_sleep_and_shares_send_retries() {
+    for fires_asleep in [false, true] {
+        let (mut engine, bundle, keys) = setup(822);
+        apply(
+            &mut *engine,
+            EngineEventBody::Lifecycle {
+                lifecycle_kind: 2,
+                recovery_session_id: None,
+            },
+            7410,
+        );
+        let mut pending = Vec::new();
+        for slot in 1..=16 {
+            let vote = bundle
+                .codec
+                .authentication()
+                .sign_vote(
+                    &keys[1],
+                    NodeId(2),
+                    slot,
+                    Hash32(bundle.codec.genesis_block.0),
+                )
+                .unwrap();
+            pending.extend(continuations(&apply(
+                &mut *engine,
+                peer_payload(&bundle, WirePayload::Vote(vote), 2),
+                7410,
+            )));
+        }
+        assert_eq!(pending.len(), 1);
+        let original = pending.remove(0);
+        let sleep = apply(
+            &mut *engine,
+            EngineEventBody::Lifecycle {
+                lifecycle_kind: 1,
+                recovery_session_id: None,
+            },
+            7410,
+        );
+        assert!(continuations(&sleep).is_empty());
+        if fires_asleep {
+            let output = apply(&mut *engine, original.clone(), 7411);
+            assert!(frames(&output).is_empty());
+            assert!(continuations(&output).is_empty());
+        }
+        let wake = apply(
+            &mut *engine,
+            EngineEventBody::Lifecycle {
+                lifecycle_kind: 2,
+                recovery_session_id: None,
+            },
+            7412,
+        );
+        assert_eq!(frames(&wake).len(), 8);
+        let mut after_wake = continuations(&wake);
+        assert_eq!(after_wake.len(), usize::from(fires_asleep));
+        let current = if fires_asleep {
+            let stale = apply(&mut *engine, original.clone(), 7412);
+            assert!(stale.action_intents.is_empty());
+            after_wake.remove(0)
+        } else {
+            original
+        };
+        let (recipient, message_id) = wake
+            .action_intents
+            .iter()
+            .find_map(|intent| match intent {
+                EngineActionIntent::Direct {
+                    body:
+                        CanonicalActionBody::SendPeer {
+                            recipient,
+                            message_id,
+                            ..
+                        },
+                    ..
+                } => Some((*recipient, types::MessageId(message_id.0))),
+                _ => None,
+            })
+            .unwrap();
+        let feedback = apply(
+            &mut *engine,
+            EngineEventBody::TransportFeedback {
+                source_action_id: ActionId([3; 32]),
+                recipient,
+                message_id: Some(message_id),
+                outcome: 3,
+            },
+            7412,
+        );
+        assert!(
+            feedback.action_intents.is_empty(),
+            "SEND retry must share the pending continuation"
+        );
+        let output = apply(&mut *engine, current, 7413);
+        assert_eq!(frames(&output).len(), 8);
+        let mut retry_timer = continuations(&output);
+        assert_eq!(retry_timer.len(), 1);
+        let retried = apply(&mut *engine, retry_timer.remove(0), 7414);
+        assert!(retried.action_intents.iter().any(|intent| matches!(intent,
+            EngineActionIntent::Direct { body: CanonicalActionBody::SendPeer {
+                recipient: peer, message_id: id, ..
+            }, .. } if *peer == recipient && id.0 == message_id.0
+        )));
+        assert!(continuations(&retried).is_empty());
+        let feedback = apply(
+            &mut *engine,
+            EngineEventBody::TransportFeedback {
+                source_action_id: ActionId([4; 32]),
+                recipient,
+                message_id: Some(message_id),
+                outcome: 3,
+            },
+            7415,
+        );
+        assert!(frames(&feedback).is_empty());
+        let mut rearmed = continuations(&feedback);
+        assert_eq!(
+            rearmed.len(),
+            1,
+            "a retry without an existing timer must arm one"
+        );
+        let output = apply(&mut *engine, rearmed.remove(0), 7416);
+        assert_eq!(output.action_intents, retried.action_intents);
+    }
+}
+
+#[test]
+fn unrelated_votes_do_not_scan_proposal_assemblies() {
+    for assemblies in [0_u64, 32, 128] {
+        let (mut engine, bundle, keys) = setup(822);
+        wake(&mut *engine);
+        for now in [1001, 1101, 1201, 1301, 1401] {
+            tick(&mut *engine, now);
+        }
+        let auth = bundle.codec.authentication();
+        let root = bundle.codec.genesis_block;
+        let block = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                1024,
+                Hash32(root.0),
+                BlockValue {
+                    block_id: BlockId([187; 32]),
+                    parent_block_id: root,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        for i in 0..assemblies {
+            let view = [1, i + 2]
+                .into_iter()
+                .map(|slot| {
+                    Piece::Vote(
+                        auth.sign_vote(&keys[1], NodeId(2), slot, Hash32(root.0))
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            let p = auth.sign_proposal(&keys[1], block.clone(), view).unwrap();
+            let part = ProposalPart {
+                block: p.block,
+                signature: p.signature,
+                piece_count: 2,
+                view_hash: Authentication::view_hash(&p.view).unwrap(),
+                offset: 0,
+                pieces: vec![p.view[0].clone()],
+            };
+            apply(
+                &mut *engine,
+                peer_payload(&bundle, WirePayload::ProposalPart(part), 2),
+                1410,
+            );
+        }
+        let vote = WirePayload::Vote(
+            auth.sign_vote(&keys[3], NodeId(4), 1, Hash32(root.0))
+                .unwrap(),
+        );
+        crate::protocol::MESSAGE_LOOKUPS.with(|count| count.set(0));
+        for i in 0..64 {
+            apply(
+                &mut *engine,
+                peer_payload(&bundle, vote.clone(), 2),
+                1411 + i,
+            );
+        }
+        crate::protocol::MESSAGE_LOOKUPS
+            .with(|count| assert_eq!(count.get(), 0, "assemblies={assemblies}"));
+    }
+}
+
+#[test]
+fn proposal_receipts_preserve_cutoffs_across_duplicate_dispatch_order() {
+    // Packets: complete proposal, first part, last part, altered first part.
+    const FULL: usize = 0;
+    const FIRST: usize = 1;
+    const LAST: usize = 2;
+    const ALTERED: usize = 3;
+    for (case, schedule, timely) in [
+        ("complete", vec![(2, FULL, 1499)], true),
+        (
+            "complete duplicate",
+            vec![(3, FULL, 1501), (2, FULL, 1499)],
+            true,
+        ),
+        ("parts", vec![(2, FIRST, 1499), (2, LAST, 1499)], true),
+        (
+            "late parts first",
+            vec![
+                (3, FIRST, 1501),
+                (3, LAST, 1501),
+                (2, FIRST, 1499),
+                (2, LAST, 1499),
+            ],
+            true,
+        ),
+        (
+            "interleaved sources",
+            vec![
+                (2, FIRST, 1499),
+                (3, FIRST, 1501),
+                (3, LAST, 1501),
+                (2, LAST, 1499),
+            ],
+            true,
+        ),
+        (
+            "late complete first",
+            vec![(3, FULL, 1501), (2, FIRST, 1499), (2, LAST, 1499)],
+            true,
+        ),
+        (
+            "complete between parts",
+            vec![(2, FIRST, 1499), (3, FULL, 1501), (2, LAST, 1499)],
+            true,
+        ),
+        (
+            "early complete last",
+            vec![(3, FIRST, 1501), (3, LAST, 1501), (2, FULL, 1499)],
+            true,
+        ),
+        (
+            "duplicate before completion",
+            vec![(2, FIRST, 1501), (2, FIRST, 1499), (2, LAST, 1499)],
+            true,
+        ),
+        (
+            "duplicate after completion",
+            vec![(2, FIRST, 1501), (2, LAST, 1499), (2, FIRST, 1499)],
+            true,
+        ),
+        (
+            "both duplicates after completion",
+            vec![
+                (2, FIRST, 1501),
+                (2, LAST, 1501),
+                (2, FIRST, 1499),
+                (2, LAST, 1499),
+            ],
+            true,
+        ),
+        (
+            "inclusive cutoff",
+            vec![(3, FULL, 1501), (2, FIRST, 1499), (2, LAST, 1500)],
+            true,
+        ),
+        (
+            "one early duplicate",
+            vec![(2, FIRST, 1501), (2, LAST, 1501), (2, FIRST, 1499)],
+            false,
+        ),
+        (
+            "only prefix timely",
+            vec![(3, FULL, 1501), (2, FIRST, 1499), (2, LAST, 1501)],
+            false,
+        ),
+        (
+            "missing timely suffix",
+            vec![(3, FULL, 1501), (2, FIRST, 1499)],
+            false,
+        ),
+        (
+            "different source halves",
+            vec![(3, FULL, 1501), (2, FIRST, 1499), (4, LAST, 1499)],
+            false,
+        ),
+        (
+            "altered view",
+            vec![(3, FULL, 1501), (2, ALTERED, 1499), (2, LAST, 1499)],
+            false,
+        ),
+        (
+            "altered source isolated",
+            vec![
+                (2, FIRST, 1499),
+                (4, ALTERED, 1499),
+                (4, LAST, 1499),
+                (3, FULL, 1501),
+                (2, LAST, 1499),
+            ],
+            true,
+        ),
+    ] {
+        // Both representations fit; the codec's conservative piece bound still
+        // permits partitioning this two-vote view into one-piece frames.
+        let (mut engine, bundle, keys) = setup(1100);
+        wake(&mut *engine);
+        for now in [1001, 1101, 1201, 1301, 1401] {
+            tick(&mut *engine, now);
+        }
+        let auth = bundle.codec.authentication();
+        let root = bundle.codec.genesis_block;
+        let block = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                2,
+                Hash32(root.0),
+                BlockValue {
+                    block_id: BlockId([174; 32]),
+                    parent_block_id: root,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let id = Authentication::block_id(&block).unwrap();
+        let view = (1..=2)
+            .map(|m| {
+                Piece::Vote(
+                    auth.sign_vote(
+                        &keys[m - 1],
+                        NodeId(u32::try_from(m).unwrap()),
+                        1,
+                        Hash32(root.0),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let proposal = auth.sign_proposal(&keys[1], block.clone(), view).unwrap();
+        let mut packets = vec![WirePayload::Propose(proposal.clone())];
+        packets.extend(proposal.view.iter().enumerate().map(|(offset, piece)| {
+            WirePayload::ProposalPart(ProposalPart {
+                block: proposal.block.clone(),
+                signature: proposal.signature,
+                piece_count: 2,
+                view_hash: Authentication::view_hash(&proposal.view).unwrap(),
+                offset: u32::try_from(offset).unwrap(),
+                pieces: vec![piece.clone()],
+            })
+        }));
+        let WirePayload::ProposalPart(mut altered) = packets[FIRST].clone() else {
+            unreachable!()
+        };
+        altered.pieces[0] = Piece::Vote(
+            auth.sign_vote(&keys[0], NodeId(1), 1, Hash32([44; 32]))
+                .unwrap(),
+        );
+        packets.push(WirePayload::ProposalPart(altered));
+        let mut validation = None;
+        for (peer, packet, received) in schedule {
+            let output = engine
+                .on_event_with_timing(
+                    event(peer_payload(&bundle, packets[packet].clone(), peer)),
+                    EngineEventTiming {
+                        received_unix_ms: received,
+                        observed_unix_ms: 1502,
+                        ingress_closed_through_unix_ms: Some(1498),
+                    },
+                    &mut |_, _| true,
+                )
+                .unwrap()
+                .unwrap();
+            if output.action_intents.iter().any(|intent| {
+                matches!(intent,
+                    EngineActionIntent::Direct { body: CanonicalActionBody::LocalWork {
+                        work: LocalWorkBody::ValidateBlock { block_id, .. },
+                    }, .. } if *block_id == block.value.block_id
+                )
+            }) {
+                assert!(
+                    validation.replace(output).is_none(),
+                    "{case}: repeated validation"
+                );
+            }
+        }
+        assert_eq!(
+            validation.is_some(),
+            timely,
+            "{case}: validation eligibility"
+        );
+        let output = if let Some(request) = validation {
+            validate(&mut *engine, &request, &block.value, 1503)
+        } else {
+            tick(&mut *engine, 1503)
+        };
+        let votes = frames(&output)
+            .into_iter()
+            .filter_map(|payload| match payload {
+                WirePayload::Vote(v) if v.slot == 2 && v.sender == NodeId(1) => Some(v.target),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            votes,
+            vec![if timely { id } else { Hash32(root.0) }],
+            "{case}"
+        );
+        if !timely {
+            validate(&mut *engine, &output, &block.value, 1504);
+        }
+        assert!(
+            engine.public_protocol_object(BLOCK, id).unwrap().is_some(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn host_sleep_dreamy_deadline_and_admission_preserve_the_contract() {
+    let (mut engine, bundle, keys) = setup(822);
+    let mut factory = Factory::new(NodeId(1), bundle.genesis_context().clone()).unwrap();
+    assert!(factory.create(runtime(), bootstrap(&bundle)).is_err());
+    assert!(factory.bind_threshold_share(keys[1].clone()).is_err());
+    factory.bind_threshold_share(keys[0].clone()).unwrap();
+    assert!(factory.preserves_engine_on_sleep());
+    let mut boot = bootstrap(&bundle);
+    boot.finalized_execution_anchor.as_mut().unwrap().height = 1;
+    assert!(factory.create(runtime(), boot).is_err());
+    wake(&mut *engine);
+    for now in [1001, 1101, 1201] {
+        let t = tick(&mut *engine, now);
+        assert!(!engine.status().recovery_complete);
+        assert!(!t.action_intents.iter().any(|i| matches!(
+            i,
+            EngineActionIntent::Direct {
+                body: CanonicalActionBody::LocalWork {
+                    work: LocalWorkBody::BuildProposal { .. }
+                },
+                ..
+            }
+        )));
+    }
+    tick(&mut *engine, 1300);
+    assert!(!engine.status().recovery_complete);
+    let body = event(EngineEventBody::TransactionAvailable {
+        tx_id: TxId([1; 32]),
+    });
+    assert!(
+        engine
+            .on_event_with_timing(body.clone(), timing(1301), &mut |_, _| false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!engine.status().recovery_complete);
+    engine
+        .on_event_with_timing(body, timing(1301), &mut |_, _| true)
+        .unwrap();
+    assert!(engine.status().recovery_complete);
+    let t = tick(&mut *engine, 1401);
+    assert!(t.action_intents.iter().any(|i| matches!(
+        i,
+        EngineActionIntent::Direct {
+            body: CanonicalActionBody::LocalWork {
+                work: LocalWorkBody::BuildProposal { .. }
+            },
+            ..
+        }
+    )));
+    let value = BlockValue {
+        block_id: BlockId([9; 32]),
+        parent_block_id: bundle.codec.genesis_block,
+        height: 1,
+    };
+    let t = apply(&mut *engine, proposal_ready(value), 1403);
+    assert!(
+        frames(&t)
+            .iter()
+            .any(|p| matches!(p, WirePayload::Propose(_)))
+    );
+    assert!(frames(&tick(&mut *engine, 1500)).is_empty());
+    let voting = tick(&mut *engine, 1501);
+    assert!(
+        frames(&voting)
+            .iter()
+            .any(|p| matches!(p, WirePayload::Vote(_)))
+    );
+    apply(
+        &mut *engine,
+        EngineEventBody::Lifecycle {
+            lifecycle_kind: 1,
+            recovery_session_id: None,
+        },
+        1510,
+    );
+    assert!(frames(&tick(&mut *engine, 1901)).is_empty());
+    apply(
+        &mut *engine,
+        EngineEventBody::Lifecycle {
+            lifecycle_kind: 2,
+            recovery_session_id: None,
+        },
+        1902,
+    );
+    assert!(!engine.status().recovery_complete);
+    tick(&mut *engine, 2001);
+    tick(&mut *engine, 2101);
+    assert!(engine.status().recovery_complete);
+    tick(&mut *engine, 2502); // missed Propose/Vote: resume through Dreamy, no retroactive vote
+    assert!(!engine.status().recovery_complete);
+}
+
+#[test]
+fn partitions_are_bounded_isolate_forwarders_and_authenticate_the_whole_view() {
+    for poisoned in [false, true] {
+        let (mut engine, bundle, keys) = setup(822);
+        wake(&mut *engine);
+        let auth = bundle.codec.authentication();
+        let root = bundle.codec.genesis_block;
+        let b = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                1,
+                Hash32(root.0),
+                BlockValue {
+                    block_id: BlockId([11; 32]),
+                    parent_block_id: root,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let target = Authentication::block_id(&b).unwrap();
+        let mut view = vec![Piece::Block(b.clone())];
+        for member in 1..=4 {
+            view.push(Piece::Vote(
+                auth.sign_vote(
+                    &keys[member - 1],
+                    NodeId(u32::try_from(member).unwrap()),
+                    1,
+                    target,
+                )
+                .unwrap(),
+            ));
+        }
+        let child = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                2,
+                target,
+                BlockValue {
+                    block_id: BlockId([12; 32]),
+                    parent_block_id: b.value.block_id,
+                    height: 2,
+                },
+            )
+            .unwrap();
+        let p = auth.sign_proposal(&keys[1], child.clone(), view).unwrap();
+        let parts = p
+            .view
+            .iter()
+            .enumerate()
+            .map(|(offset, piece)| {
+                WirePayload::ProposalPart(ProposalPart {
+                    block: p.block.clone(),
+                    signature: p.signature,
+                    piece_count: u32::try_from(p.view.len()).unwrap(),
+                    view_hash: Authentication::view_hash(&p.view).unwrap(),
+                    offset: u32::try_from(offset).unwrap(),
+                    pieces: vec![piece.clone()],
+                })
+            })
+            .collect::<Vec<_>>();
+        for part in &parts {
+            let bytes = borsh::to_vec(part).unwrap();
+            assert!(bytes.len() <= 822);
+            bundle.codec.decode_payload(PROPOSAL_PART, &bytes).unwrap();
+        }
+        if poisoned {
+            let last = parts.last().unwrap();
+            let mut corrupt = last.clone();
+            if let (WirePayload::ProposalPart(part), WirePayload::ProposalPart(replacement)) =
+                (&mut corrupt, &parts[0])
+            {
+                part.pieces = replacement.pieces.clone();
+            }
+            // Individually valid pieces do not authenticate their position in the view.
+            bundle
+                .codec
+                .decode_payload(PROPOSAL_PART, &borsh::to_vec(&corrupt).unwrap())
+                .unwrap();
+            apply(&mut *engine, peer_payload(&bundle, corrupt, 4), 1001);
+            // The honest forwarder's first piece must survive both the corrupt piece
+            // and completion/rejection of the malicious forwarder's full assembly.
+            apply(&mut *engine, peer_payload(&bundle, last.clone(), 3), 1001);
+            for part in &parts[..parts.len() - 1] {
+                apply(&mut *engine, peer_payload(&bundle, part.clone(), 4), 1001);
+            }
+        }
+        let honest_parts = if poisoned {
+            &parts[..parts.len() - 1]
+        } else {
+            &parts[..]
+        };
+        // Future proposal is retained; it cannot trigger application validation yet.
+        for part in honest_parts.iter().rev().chain(honest_parts.iter().take(1)) {
+            let t = apply(&mut *engine, peer_payload(&bundle, part.clone(), 3), 1001);
+            assert!(!t.action_intents.iter().any(|i| matches!(
+                i,
+                EngineActionIntent::Direct {
+                    body: CanonicalActionBody::LocalWork { .. },
+                    ..
+                }
+            )));
+        }
+        tick(&mut *engine, 1101);
+        tick(&mut *engine, 1201);
+        tick(&mut *engine, 1301);
+        let t = tick(&mut *engine, 1401);
+        let t = validate(&mut *engine, &t, &b.value, 1402);
+        let t = validate(&mut *engine, &t, &child.value, 1403);
+        assert!(
+            frames(&t)
+                .iter()
+                .any(|f| matches!(f, WirePayload::ProposalPart(_)))
+        );
+        let (recipient, id) = t
+            .action_intents
+            .iter()
+            .find_map(|intent| match intent {
+                EngineActionIntent::Direct {
+                    body:
+                        CanonicalActionBody::SendPeer {
+                            recipient,
+                            message_id,
+                            ..
+                        },
+                    ..
+                } => Some((*recipient, types::MessageId(message_id.0))),
+                _ => None,
+            })
+            .unwrap();
+        let feedback = apply(
+            &mut *engine,
+            EngineEventBody::TransportFeedback {
+                source_action_id: ActionId([3; 32]),
+                recipient,
+                message_id: Some(id),
+                outcome: 3,
+            },
+            1404,
+        );
+        assert!(
+            frames(&feedback).is_empty(),
+            "a SEND worker must retire without needing capacity in its own full lane"
+        );
+        let mut retried = false;
+        for now in 1405..1420 {
+            let output = tick(&mut *engine, now);
+            retried |= output.action_intents.iter().any(|intent|matches!(intent,
+            EngineActionIntent::Direct {body:CanonicalActionBody::SendPeer {recipient:peer,message_id,..},..}
+                if *peer==recipient && message_id.0==id.0));
+        }
+        assert!(
+            retried,
+            "retryable SEND must retain and republish the exact peer/message"
+        );
+        let mut forged = p.clone();
+        forged.signature[0] ^= 1;
+        assert!(
+            bundle
+                .codec
+                .authentication()
+                .verify_payload(&Payload::Propose(forged))
+                .is_err()
+        );
+        let mut malformed = parts[0].clone();
+        if let WirePayload::ProposalPart(p) = &mut malformed {
+            p.offset = p.piece_count;
+        }
+        assert!(
+            bundle
+                .codec
+                .decode_payload(PROPOSAL_PART, &borsh::to_vec(&malformed).unwrap())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn stale_and_unavailable_validation_completions_do_not_admit_a_block() {
+    let (mut engine, bundle, keys) = setup(822);
+    wake(&mut *engine);
+    tick(&mut *engine, 1001);
+    let b = bundle
+        .codec
+        .authentication()
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            1,
+            Hash32(bundle.codec.genesis_block.0),
+            BlockValue {
+                block_id: BlockId([31; 32]),
+                parent_block_id: bundle.codec.genesis_block,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let t = apply(
+        &mut *engine,
+        peer_payload(&bundle, WirePayload::Block(b.clone()), 2),
+        1002,
+    );
+    let (class, subject, authorization_digest) = t
+        .action_intents
+        .iter()
+        .find_map(|i| match i {
+            EngineActionIntent::Direct {
+                body:
+                    CanonicalActionBody::LocalWork {
+                        work:
+                            LocalWorkBody::ValidateBlock {
+                                class,
+                                subject,
+                                authorization_digest,
+                                ..
+                            },
+                    },
+                ..
+            } => Some((*class, subject.clone(), *authorization_digest)),
+            _ => None,
+        })
+        .unwrap();
+    let completion = |outcome| EngineEventBody::ValidationCompleted {
+        work_request_id: WorkRequestId([2; 32]),
+        source_action_id: ActionId([2; 32]),
+        class,
+        subject: subject.clone(),
+        authorization_digest,
+        outcome,
+        block_value: Some(b.value.clone()),
+    };
+    apply(&mut *engine, completion(3), 1003);
+    let t = apply(&mut *engine, completion(1), 1004);
+    assert!(frames(&t).is_empty());
+    assert!(
+        engine
+            .public_protocol_object(BLOCK, Authentication::block_id(&b).unwrap())
+            .unwrap()
+            .is_none()
+    );
+    tick(&mut *engine, 1101);
+    tick(&mut *engine, 1201);
+    let retry = tick(&mut *engine, 1207);
+    validate(&mut *engine, &retry, &b.value, 1208);
+    assert!(
+        engine
+            .public_protocol_object(BLOCK, Authentication::block_id(&b).unwrap())
+            .unwrap()
+            .is_some()
+    );
+}
+#[test]
+fn partitions_reject_invented_commitments_before_assembly() {
+    let (_, bundle, keys) = setup(822);
+    let auth = bundle.codec.authentication();
+    let root = bundle.codec.genesis_block;
+    let b = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            2,
+            Hash32(root.0),
+            BlockValue {
+                block_id: BlockId([81; 32]),
+                parent_block_id: root,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let view = (1..=4)
+        .map(|member| {
+            Piece::Vote(
+                auth.sign_vote(
+                    &keys[member - 1],
+                    NodeId(u32::try_from(member).unwrap()),
+                    1,
+                    Hash32(root.0),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let p = auth.sign_proposal(&keys[1], b, view).unwrap();
+    let honest = ProposalPart {
+        block: p.block.clone(),
+        signature: p.signature,
+        piece_count: u32::try_from(p.view.len()).unwrap(),
+        view_hash: Authentication::view_hash(&p.view).unwrap(),
+        offset: 0,
+        pieces: vec![p.view[0].clone()],
+    };
+    let check = |part| {
+        bundle.codec.decode_payload(
+            PROPOSAL_PART,
+            &borsh::to_vec(&WirePayload::ProposalPart(part)).unwrap(),
+        )
+    };
+    check(honest.clone()).unwrap();
+    for nonce in 0_u32..256 {
+        let mut forged = honest.clone();
+        forged.signature = [0; 96];
+        forged.signature[..4].copy_from_slice(&nonce.to_le_bytes());
+        assert!(check(forged).is_err());
+    }
+    let mut forged = honest.clone();
+    forged.piece_count = u32::MAX;
+    assert!(check(forged).is_err());
+    let mut forged = honest.clone();
+    forged.view_hash.0[0] ^= 1;
+    assert!(check(forged).is_err());
+    check(honest).unwrap();
+}
+
+#[test]
+fn verified_frame_reuse_rechecks_changed_envelopes_and_payloads() {
+    let (_, bundle, keys) = setup(822);
+    let vote = bundle
+        .codec
+        .authentication()
+        .sign_vote(&keys[1], NodeId(2), 1, Hash32(bundle.codec.genesis_block.0))
+        .unwrap();
+    let EngineEventBody::PeerMessage {
+        message_id,
+        core,
+        payload_borsh,
+        verified_auth_tag,
+        ..
+    } = peer_payload(&bundle, WirePayload::Vote(vote), 3)
+    else {
+        unreachable!()
+    };
+    let message = types::ProtocolMessage {
+        message_id,
+        core,
+        payload_borsh,
+        auth_tag: verified_auth_tag,
+    };
+    let verified = bundle.codec.authenticate_message(&message, None).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &verified,
+        &bundle.codec.authenticate_message(&message, None).unwrap()
+    ));
+    let mut bad = message.clone();
+    bad.auth_tag[0] ^= 1;
+    assert!(bundle.codec.authenticate_message(&bad, None).is_err());
+    let mut bad = message.clone();
+    bad.core.genesis_hash.0[0] ^= 1;
+    assert!(bundle.codec.authenticate_message(&bad, None).is_err());
+    let mut bad = message.clone();
+    let mut bytes = bad.payload_borsh.to_vec();
+    bytes[10] ^= 1;
+    bad.payload_borsh = bytes.into();
+    assert!(bundle.codec.authenticate_message(&bad, None).is_err());
+    assert!(std::sync::Arc::ptr_eq(
+        &verified,
+        &bundle.codec.authenticate_message(&message, None).unwrap()
+    ));
+}
+#[test]
+fn rejected_parent_does_not_restart_sync_for_its_descendant() {
+    let (mut engine, bundle, keys) = setup(822);
+    wake(&mut *engine);
+    let auth = bundle.codec.authentication();
+    let root = bundle.codec.genesis_block;
+    let parent = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            1,
+            Hash32(root.0),
+            BlockValue {
+                block_id: BlockId([73; 32]),
+                parent_block_id: root,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let parent_id = Authentication::block_id(&parent).unwrap();
+    let child = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            2,
+            parent_id,
+            BlockValue {
+                block_id: BlockId([74; 32]),
+                parent_block_id: parent.value.block_id,
+                height: 2,
+            },
+        )
+        .unwrap();
+    let child_id = Authentication::block_id(&child).unwrap();
+    let vote = auth.sign_vote(&keys[1], NodeId(2), 2, child_id).unwrap();
+    apply(
+        &mut *engine,
+        peer_payload(&bundle, WirePayload::Vote(vote), 2),
+        1401,
+    );
+    let waiting = apply(
+        &mut *engine,
+        peer_payload(&bundle, WirePayload::Block(child), 2),
+        1402,
+    );
+    let fetching_parent = |t: &EngineTransition| {
+        t.action_intents.iter().any(|intent|matches!(intent,
+        EngineActionIntent::Direct{body:CanonicalActionBody::Sync{selector:types::SyncObjectSelector::ProtocolObject{object_id,..},..},..} if *object_id==parent_id))
+    };
+    assert!(fetching_parent(&waiting));
+    let validating = apply(
+        &mut *engine,
+        peer_payload(&bundle, WirePayload::Block(parent), 2),
+        1403,
+    );
+    let (class, subject, authorization_digest) = validating
+        .action_intents
+        .iter()
+        .find_map(|intent| match intent {
+            EngineActionIntent::Direct {
+                body:
+                    CanonicalActionBody::LocalWork {
+                        work:
+                            LocalWorkBody::ValidateBlock {
+                                class,
+                                subject,
+                                authorization_digest,
+                                ..
+                            },
+                    },
+                ..
+            } => Some((*class, subject.clone(), *authorization_digest)),
+            _ => None,
+        })
+        .unwrap();
+    let rejected = apply(
+        &mut *engine,
+        EngineEventBody::ValidationCompleted {
+            work_request_id: WorkRequestId([92; 32]),
+            source_action_id: ActionId([93; 32]),
+            class,
+            subject,
+            authorization_digest,
+            outcome: 2,
+            block_value: None,
+        },
+        1404,
+    );
+    assert!(!fetching_parent(&rejected));
+    for now in [1608, 1800, 2000] {
+        assert!(!fetching_parent(&tick(&mut *engine, now)));
+    }
+}
+
+#[test]
+fn cached_unbuffered_vote_target_requests_protocol_sync() {
+    let (mut engine, bundle, keys) = setup(822);
+    wake(engine.as_mut());
+    let codec = bundle.codec();
+    let auth = codec.authentication();
+    let root = codec.genesis_block;
+    let parent = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            1,
+            Hash32(root.0),
+            BlockValue {
+                block_id: BlockId([181; 32]),
+                parent_block_id: root,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let parent_id = Authentication::block_id(&parent).unwrap();
+    let block = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            2,
+            parent_id,
+            BlockValue {
+                block_id: BlockId([182; 32]),
+                parent_block_id: parent.value.block_id,
+                height: 2,
+            },
+        )
+        .unwrap();
+    let proposal = auth
+        .sign_proposal(&keys[1], block, vec![Piece::Block(parent.clone())])
+        .unwrap();
+    let t = apply(
+        engine.as_mut(),
+        peer_payload(&bundle, WirePayload::Propose(proposal), 2),
+        1401,
+    );
+    let validating = validate(engine.as_mut(), &t, &parent.value, 1402);
+    let (class, subject, authorization_digest) = validating
+        .action_intents
+        .iter()
+        .find_map(|intent| match intent {
+            EngineActionIntent::Direct {
+                body:
+                    CanonicalActionBody::LocalWork {
+                        work:
+                            LocalWorkBody::ValidateBlock {
+                                class,
+                                subject,
+                                authorization_digest,
+                                ..
+                            },
+                    },
+                ..
+            } => Some((*class, subject.clone(), *authorization_digest)),
+            _ => None,
+        })
+        .unwrap();
+    apply(
+        engine.as_mut(),
+        EngineEventBody::ValidationCompleted {
+            work_request_id: WorkRequestId([92; 32]),
+            source_action_id: ActionId([93; 32]),
+            class,
+            subject,
+            authorization_digest,
+            outcome: 2,
+            block_value: None,
+        },
+        1403,
+    );
+    let vote = auth.sign_vote(&keys[2], NodeId(3), 2, parent_id).unwrap();
+    let output = apply(
+        engine.as_mut(),
+        peer_payload(&bundle, WirePayload::Vote(vote), 3),
+        1404,
+    );
+    assert!(output.action_intents.iter().any(|intent| matches!(intent,
+        EngineActionIntent::Direct { body: CanonicalActionBody::Sync { selector: types::SyncObjectSelector::ProtocolObject { object_id, .. }, .. }, .. }
+        if *object_id == parent_id)));
+}

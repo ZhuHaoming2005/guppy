@@ -1,0 +1,16 @@
+/target/
+/.worktrees/
+/.cargo-local/
+/.cargo-proxy-cache/
+**/*.db
+**/*.db-shm
+**/*.db-wal
+/.idea/
+/.vscode/
+*.log
+*.pem
+*.key
+/run/
+/out/
+__pycache__/
+/example/

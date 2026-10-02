@@ -1,0 +1,24 @@
+[package]
+name = "consensus-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+engine-support = ["dep:im", "dep:tracing"]
+
+[dependencies]
+borsh = { workspace = true, features = ["rc"] }
+crypto = { path = "../../core/crypto" }
+im = { workspace = true, optional = true }
+types = { path = "../../core/types" }
+thiserror.workspace = true
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

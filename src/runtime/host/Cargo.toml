@@ -1,0 +1,19 @@
+[package]
+name = "runtime-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+borsh.workspace = true
+consensus-api = { path = "../../consensus/api" }
+crypto = { path = "../../core/crypto" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+types = { path = "../../core/types" }
+
+[lints]
+workspace = true

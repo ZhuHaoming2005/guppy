@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package guppy.wire;
+
+message ConnectionFrame {
+  oneof body {
+    HandshakeFrame handshake = 1;
+    SessionFrame session = 2;
+  }
+}
+
+message HandshakeFrame {
+  optional uint32 step = 1;
+  bytes core_borsh = 2;
+  bytes signature = 3;
+}
+
+message SessionFrame {
+  bytes session_id = 3;
+  optional uint64 frame_seq = 4;
+  oneof body {
+    ProtocolFrame protocol = 10;
+    TransactionFrame transaction = 11;
+    SyncFrame sync = 12;
+    TransportControl control = 13;
+  }
+}
+
+message ProtocolFrame {
+  bytes message_core_borsh = 1;
+  bytes payload_borsh = 2;
+  bytes auth_tag = 3;
+  bytes content_attachment = 4;
+  optional uint32 content_object_kind = 5;
+  bytes content_object_id = 6;
+}
+
+message TransactionFrame {
+  // kind 1 is a transaction batch; kind 2 is a transaction-result batch.
+  optional uint32 kind = 1;
+  bytes body_borsh = 2;
+}
+
+message SyncFrame {
+  optional uint32 kind = 1;
+  bytes body_borsh = 2;
+}
+
+message TransportControl {
+  optional uint32 kind = 1;
+  bytes body_borsh = 2;
+}
+
+service ValidatorP2p {
+  rpc Connect(stream ConnectionFrame) returns (stream ConnectionFrame);
+}

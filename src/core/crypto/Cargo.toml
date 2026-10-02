@@ -1,0 +1,22 @@
+[package]
+name = "crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+blsttc = "8.0.2"
+borsh.workspace = true
+ed25519-compact = { version = "2.4.2", default-features = false, features = ["x25519"] }
+types = { path = "../types" }
+ring.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+
+[lints]
+workspace = true

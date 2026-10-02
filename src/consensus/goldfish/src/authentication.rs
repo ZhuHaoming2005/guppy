@@ -1,0 +1,504 @@
+use crate::{Block, Params, Payload, Piece, Proposal, Vote};
+use borsh::BorshSerialize;
+use consensus_api::CodecError;
+use std::collections::BTreeMap;
+use types::{BlockValue, Hash32, NodeId, Validate};
+
+mod verified;
+
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn bad(error: impl ToString) -> CodecError {
+    CodecError::Decode(error.to_string())
+}
+
+/// Domain-bound unique BLS signatures. The VRF input includes the member ID,
+/// so published evaluations of other members cannot be interpolated at this input.
+#[derive(Clone, Debug)]
+pub struct Authentication {
+    domain: Hash32,
+    members: Vec<NodeId>,
+    keys: crypto::ThresholdPublicKeys,
+    params: Params,
+    genesis: BlockValue,
+    verified: verified::VerifiedStatements,
+    verified_proposals: verified::VerifiedStatements,
+}
+
+impl Authentication {
+    /// # Errors
+    /// Rejects non-canonical membership and invalid key commitments.
+    pub fn new(
+        domain: Hash32,
+        members: Vec<NodeId>,
+        params: &Params,
+        f: u32,
+        genesis: BlockValue,
+    ) -> Result<Self, CodecError> {
+        if domain.is_zero()
+            || members.is_empty()
+            || members.iter().any(|id| id.get() == 0)
+            || members.windows(2).any(|p| p[0] >= p[1])
+        {
+            return Err(bad("invalid Goldfish authentication domain"));
+        }
+        let n = u32::try_from(members.len()).map_err(bad)?;
+        params.validate_for(n, f, 0)?;
+        let quorum = usize::try_from(Params::key_quorum(n, f)).map_err(bad)?;
+        let keys = crypto::ThresholdPublicKeys::from_bytes(
+            &params.threshold_public_keys,
+            members.len(),
+            quorum,
+        )
+        .map_err(bad)?;
+        Ok(Self {
+            verified: verified::VerifiedStatements::new(members.len()),
+            verified_proposals: verified::VerifiedStatements::new(members.len()),
+            domain,
+            members,
+            keys,
+            params: params.clone(),
+            genesis,
+        })
+    }
+
+    #[must_use]
+    pub fn members(&self) -> &[NodeId] {
+        &self.members
+    }
+
+    /// # Errors
+    /// Rejects a key belonging to another member.
+    pub fn check_secret(
+        &self,
+        sender: NodeId,
+        key: &crypto::ThresholdSecretShare,
+    ) -> Result<(), CodecError> {
+        self.keys
+            .check_secret(self.index(sender)?, key)
+            .map_err(bad)
+    }
+
+    fn index(&self, sender: NodeId) -> Result<usize, CodecError> {
+        self.members
+            .binary_search(&sender)
+            .map_err(|_| bad("non-member Goldfish signer"))
+    }
+
+    fn digest<T: BorshSerialize>(&self, purpose: &str, value: &T) -> Result<Hash32, CodecError> {
+        crypto::hash_borsh(purpose, &(crate::PROTOCOL_ID, self.domain, value)).map_err(bad)
+    }
+
+    fn verify(
+        &self,
+        sender: NodeId,
+        digest: Hash32,
+        signature: &crypto::ThresholdSignature,
+    ) -> Result<(), CodecError> {
+        let index = self.index(sender)?;
+        self.verified.verify(sender, digest, *signature, || {
+            self.keys
+                .authenticate_share(index, digest.as_bytes(), signature)
+                .map(|_| ())
+                .map_err(bad)
+        })
+    }
+
+    /// # Errors
+    /// Rejects an encoding failure.
+    pub fn block_id(block: &Block) -> Result<Hash32, CodecError> {
+        crypto::hash_borsh("GOLDFISH_BLOCK", block).map_err(bad)
+    }
+
+    fn block_digest(&self, block: &Block) -> Result<Hash32, CodecError> {
+        self.digest(
+            "GOLDFISH_BLOCK_SIGNATURE",
+            &(
+                block.parent,
+                &block.value,
+                block.slot,
+                block.proposer,
+                block.rho,
+                block.pi,
+            ),
+        )
+    }
+
+    /// Creates a signed block after the application validates/builds its value.
+    /// # Errors
+    /// Rejects an invalid signer, value or slot.
+    pub fn sign_block(
+        &self,
+        key: &crypto::ThresholdSecretShare,
+        proposer: NodeId,
+        slot: u64,
+        parent: Hash32,
+        value: BlockValue,
+    ) -> Result<Block, CodecError> {
+        self.check_secret(proposer, key)?;
+        let (rho, pi) = self.open(key, proposer, crate::BLOCK, slot)?;
+        let mut block = Block {
+            parent,
+            value,
+            slot,
+            proposer,
+            rho,
+            pi,
+            signature: [0; 96],
+        };
+        block.signature = key.sign(self.block_digest(&block)?.as_bytes());
+        self.prevalidate_block(&block)?;
+        Ok(block)
+    }
+
+    /// # Errors
+    /// Rejects malformed, foreign or incorrectly signed block metadata/VRFs.
+    pub fn prevalidate_block(&self, block: &Block) -> Result<(), CodecError> {
+        block.value.validate()?;
+        if block.slot == 0
+            || block.parent.is_zero()
+            || block.value.height == 0
+            || block.value.block_id.is_zero()
+        {
+            return Err(bad("invalid Goldfish block coordinates"));
+        }
+        self.verify_lottery(
+            block.proposer,
+            crate::BLOCK,
+            block.slot,
+            block.rho,
+            &block.pi,
+        )?;
+        self.verify(block.proposer, self.block_digest(block)?, &block.signature)
+    }
+
+    /// # Errors
+    /// Rejects a foreign signing key or malformed vote.
+    pub fn sign_vote(
+        &self,
+        key: &crypto::ThresholdSecretShare,
+        sender: NodeId,
+        slot: u64,
+        target: Hash32,
+    ) -> Result<Vote, CodecError> {
+        self.check_secret(sender, key)?;
+        let (rho, pi) = self.open(key, sender, crate::VOTE, slot)?;
+        let signature = key.sign(
+            self.digest("GOLDFISH_VOTE", &(sender, slot, target, rho, pi))?
+                .as_bytes(),
+        );
+        let vote = Vote {
+            slot,
+            target,
+            sender,
+            rho,
+            pi,
+            signature,
+        };
+        self.verify_vote(&vote)?;
+        Ok(vote)
+    }
+
+    /// # Errors
+    /// Rejects invalid membership, signature or coordinates; target availability is an engine predicate.
+    pub fn verify_vote(&self, vote: &Vote) -> Result<(), CodecError> {
+        if vote.slot == 0 || vote.target.is_zero() {
+            return Err(bad("invalid Goldfish vote"));
+        }
+        self.verify_lottery(vote.sender, crate::VOTE, vote.slot, vote.rho, &vote.pi)?;
+        self.verify(
+            vote.sender,
+            self.digest(
+                "GOLDFISH_VOTE",
+                &(vote.sender, vote.slot, vote.target, vote.rho, vote.pi),
+            )?,
+            &vote.signature,
+        )
+    }
+
+    /// Opens a domain- and purpose-separated lottery, independently of block contents.
+    /// # Errors
+    /// Rejects foreign keys, unknown tags and slot zero.
+    pub fn open(
+        &self,
+        key: &crypto::ThresholdSecretShare,
+        sender: NodeId,
+        tag: u16,
+        slot: u64,
+    ) -> Result<(Hash32, crypto::ThresholdSignature), CodecError> {
+        self.check_secret(sender, key)?;
+        if !matches!(tag, crate::BLOCK | crate::VOTE) || slot == 0 {
+            return Err(bad("invalid lottery input"));
+        }
+        let pi = key.sign(
+            self.digest("GOLDFISH_VRF_INPUT", &(sender, tag, slot))?
+                .as_bytes(),
+        );
+        let rho = self.digest("GOLDFISH_VRF_OUTPUT", &(sender, tag, slot, pi))?;
+        Ok((rho, pi))
+    }
+
+    fn verify_lottery(
+        &self,
+        sender: NodeId,
+        tag: u16,
+        slot: u64,
+        rho: Hash32,
+        pi: &crypto::ThresholdSignature,
+    ) -> Result<(), CodecError> {
+        self.verify(
+            sender,
+            self.digest("GOLDFISH_VRF_INPUT", &(sender, tag, slot))?,
+            pi,
+        )?;
+        let probability = if tag == crate::BLOCK {
+            self.params.proposal_probability_ppm
+        } else {
+            self.params.vote_probability_ppm
+        };
+        if rho != self.digest("GOLDFISH_VRF_OUTPUT", &(sender, tag, slot, pi))?
+            || !Params::wins(rho, probability)
+        {
+            return Err(bad("Goldfish lottery proof/output is not winning"));
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Rejects invalid pieces and encoding errors.
+    pub fn canonical_view(mut view: Vec<Piece>) -> Result<Vec<Piece>, CodecError> {
+        let mut encoded = view
+            .drain(..)
+            .map(|p| borsh::to_vec(&p).map(|b| (b, p)).map_err(bad))
+            .collect::<Result<Vec<_>, _>>()?;
+        encoded.sort_by(|a, b| a.0.cmp(&b.0));
+        encoded.dedup_by(|a, b| a.0 == b.0);
+        Ok(encoded.into_iter().map(|(_, p)| p).collect())
+    }
+
+    /// # Errors
+    /// Rejects a foreign key or invalid self-contained proposal view.
+    pub fn sign_proposal(
+        &self,
+        key: &crypto::ThresholdSecretShare,
+        block: Block,
+        view: Vec<Piece>,
+    ) -> Result<Proposal, CodecError> {
+        self.check_secret(block.proposer, key)?;
+        let view = Self::canonical_view(view)?;
+        let signature = key.sign(
+            self.proposal_digest(
+                &block,
+                u32::try_from(view.len()).map_err(bad)?,
+                Self::view_hash(&view)?,
+            )?
+            .as_bytes(),
+        );
+        let proposal = Proposal {
+            block,
+            view,
+            signature,
+        };
+        self.verify_payload(&Payload::Propose(proposal.clone()))?;
+        Ok(proposal)
+    }
+
+    /// # Errors
+    /// Rejects invalid membership, signatures, lotteries and malformed views.
+    pub fn verify_payload(&self, payload: &Payload) -> Result<(), CodecError> {
+        match payload {
+            Payload::Block(b) => self.prevalidate_block(b),
+            Payload::Vote(v) => self.verify_vote(v),
+            Payload::Propose(p) => self.verify_proposal(p),
+        }
+    }
+
+    /// # Errors
+    /// Rejects views that cannot be canonically encoded.
+    pub fn view_hash(view: &[Piece]) -> Result<Hash32, CodecError> {
+        crypto::hash_borsh("GOLDFISH_VIEW", &view).map_err(bad)
+    }
+
+    fn proposal_digest(
+        &self,
+        block: &Block,
+        count: u32,
+        view_hash: Hash32,
+    ) -> Result<Hash32, CodecError> {
+        self.digest("GOLDFISH_PROPOSAL", &(block, count, view_hash))
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn proposal_id(
+        block: &Block,
+        count: u32,
+        view_hash: Hash32,
+        signature: &crypto::ThresholdSignature,
+    ) -> Result<Hash32, CodecError> {
+        crypto::hash_borsh(
+            "GOLDFISH_PROPOSAL_ID",
+            &(block, count, view_hash, signature),
+        )
+        .map_err(bad)
+    }
+
+    pub(crate) fn verify_proposal_commitment(
+        &self,
+        block: &Block,
+        count: u32,
+        view_hash: Hash32,
+        signature: &crypto::ThresholdSignature,
+    ) -> Result<(), CodecError> {
+        self.prevalidate_block(block)?;
+        self.verify(
+            block.proposer,
+            self.proposal_digest(block, count, view_hash)?,
+            signature,
+        )
+    }
+
+    /// Checks the complete view once per exact signed commitment. The bounded
+    /// cache stores verdicts, never historical payload copies or application validity.
+    /// # Errors
+    /// Rejects invalid signatures, lotteries, ordering or self-contained ancestry.
+    pub fn verify_proposal(&self, p: &Proposal) -> Result<(), CodecError> {
+        let digest = self.proposal_digest(
+            &p.block,
+            u32::try_from(p.view.len()).map_err(bad)?,
+            Self::view_hash(&p.view)?,
+        )?;
+        self.verified_proposals
+            .verify(p.block.proposer, digest, p.signature, || {
+                self.prevalidate_block(&p.block)?;
+                self.verify(p.block.proposer, digest, &p.signature)?;
+                let genesis = Hash32(self.genesis.block_id.0);
+                let mut blocks = BTreeMap::new();
+                let mut previous: Option<Vec<u8>> = None;
+                for piece in &p.view {
+                    let bytes = borsh::to_vec(piece).map_err(bad)?;
+                    if previous.as_ref().is_some_and(|old| *old >= bytes)
+                        || piece.slot() >= p.block.slot
+                    {
+                        return Err(bad("noncanonical or nonhistorical Goldfish view"));
+                    }
+                    previous = Some(bytes);
+                    match piece {
+                        Piece::Block(b) => {
+                            self.prevalidate_block(b)?;
+                            blocks.insert(Self::block_id(b)?, b);
+                        }
+                        Piece::Vote(v) => self.verify_vote(v)?,
+                    }
+                }
+                let reference = |id: Hash32| {
+                    if id == genesis {
+                        Some((&self.genesis, 0))
+                    } else {
+                        blocks.get(&id).map(|b| (&b.value, b.slot))
+                    }
+                };
+                for b in blocks.values().copied().chain(std::iter::once(&p.block)) {
+                    let Some((parent, slot)) = reference(b.parent) else {
+                        return Err(bad("proposal omits parent"));
+                    };
+                    if b.value.parent_block_id != parent.block_id
+                        || parent.height.checked_add(1) != Some(b.value.height)
+                        || b.slot <= slot
+                    {
+                        return Err(bad("invalid Goldfish proposal ancestry"));
+                    }
+                }
+                for piece in &p.view {
+                    if let Piece::Vote(v) = piece
+                        && reference(v.target).is_none_or(|(_, slot)| slot > v.slot)
+                    {
+                        return Err(bad("proposal omits vote target or votes before it exists"));
+                    }
+                }
+
+                Ok(())
+            })
+    }
+}
+#[cfg(all(test, feature = "engine"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_view_verdict_survives_signature_eviction_and_never_trusts_a_manifest_alone() {
+        let (context, keys) = crate::tests::fixture();
+        let bundle = crate::VerifierBundle::new(context).unwrap();
+        let auth = bundle.codec().authentication();
+        let mut value = auth.genesis.clone();
+        let mut head = Hash32(value.block_id.0);
+        let mut view = Vec::new();
+        for slot in 1_u64..=512 {
+            let mut id = [5; 32];
+            id[..8].copy_from_slice(&slot.to_le_bytes());
+            let block = auth
+                .sign_block(
+                    &keys[1],
+                    NodeId(2),
+                    slot,
+                    head,
+                    BlockValue {
+                        block_id: types::BlockId(id),
+                        parent_block_id: value.block_id,
+                        height: slot,
+                    },
+                )
+                .unwrap();
+            head = Authentication::block_id(&block).unwrap();
+            value = block.value.clone();
+            view.push(Piece::Block(block));
+        }
+        let block = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                513,
+                head,
+                BlockValue {
+                    block_id: types::BlockId([6; 32]),
+                    parent_block_id: value.block_id,
+                    height: 513,
+                },
+            )
+            .unwrap();
+        let p = auth.sign_proposal(&keys[1], block, view).unwrap();
+        let before = auth.verified.verification_count();
+        for _ in 0..3 {
+            auth.verify_proposal(&p).unwrap();
+        }
+        assert_eq!(
+            auth.verified.verification_count(),
+            before,
+            "identical long views must not repeat pairings"
+        );
+        for corrupt_signature in [false, true] {
+            let mut forged = p.clone();
+            if corrupt_signature {
+                let Piece::Block(block) = &mut forged.view[0] else {
+                    unreachable!()
+                };
+                block.signature[0] ^= 1;
+            } else {
+                forged.view.remove(0);
+            }
+            let count = u32::try_from(forged.view.len()).unwrap();
+            let hash = Authentication::view_hash(&forged.view).unwrap();
+            forged.signature = keys[1].sign(
+                auth.proposal_digest(&forged.block, count, hash)
+                    .unwrap()
+                    .as_bytes(),
+            );
+            auth.verify_proposal_commitment(&forged.block, count, hash, &forged.signature)
+                .unwrap();
+            assert!(auth.verify_proposal(&forged).is_err());
+            assert!(
+                auth.verify_proposal(&forged).is_err(),
+                "failed views must not be cached"
+            );
+        }
+        auth.verify_proposal(&p).unwrap();
+    }
+}

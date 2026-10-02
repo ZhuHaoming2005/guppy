@@ -1,0 +1,31 @@
+#![forbid(unsafe_code)]
+#![doc = "Transport-independent ABI shared by GUPPY consensus engines and the host."]
+
+#[cfg(feature = "engine-support")]
+mod candidate;
+mod codec;
+mod console;
+mod descriptor;
+mod engine;
+mod genesis;
+mod message_cache;
+mod registration;
+mod scheduling;
+mod verifier;
+
+#[cfg(feature = "engine-support")]
+pub use candidate::*;
+pub use codec::*;
+pub use console::ConsoleDedup;
+#[cfg(feature = "engine-support")]
+pub use console::{ConsoleDirection, ConsoleMessage, console_enabled};
+pub use descriptor::*;
+pub use engine::*;
+pub use genesis::*;
+pub use message_cache::MessageVerificationCache;
+pub use registration::*;
+pub use scheduling::{ancestry_blocks_per_sync, control_send_host_action_burst};
+pub use verifier::*;
+// Registry constructors traffic in these ABI inputs without taking a second
+// direct dependency on the foundational types crate.
+pub use types::{BlockId, GenesisContext, Hash32, NodeId, ProtocolConfig};

@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://guppy.invalid/schema/resolved-receipt-set.json",
+  "title": "ResolvedReceiptSet JSON projection",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["receipts", "decision_evidence_objects"],
+  "properties": {
+    "receipts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/receipt" }
+    },
+    "decision_evidence_objects": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/evidence" }
+    }
+  },
+  "$defs": {
+    "hash32": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "u64": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+    "hex": { "type": "string", "pattern": "^[0-9a-f]*$" },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "match_core_borsh",
+        "receipt_match_digest",
+        "finality_reference_borsh",
+        "signer",
+        "signature",
+        "evidence_bundle_borsh",
+        "diagnostic_ledger_revision"
+      ],
+      "properties": {
+        "match_core_borsh": { "$ref": "#/$defs/hex" },
+        "receipt_match_digest": { "$ref": "#/$defs/hash32" },
+        "finality_reference_borsh": { "$ref": "#/$defs/hex" },
+        "signer": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "signature": { "type": "string", "pattern": "^[0-9a-f]{128}$" },
+        "evidence_bundle_borsh": { "$ref": "#/$defs/hex" },
+        "diagnostic_ledger_revision": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision_evidence_id", "canonical_borsh"],
+      "properties": {
+        "decision_evidence_id": { "$ref": "#/$defs/hash32" },
+        "canonical_borsh": { "$ref": "#/$defs/hex" }
+      }
+    }
+  }
+}

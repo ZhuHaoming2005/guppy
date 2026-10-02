@@ -1,0 +1,153 @@
+# Goldfish
+
+Protocol ID **8**, name `goldfish`. This implements the optimistic fast
+confirmation variant in [the checked-in pseudocode](../../../docs/consensus/goldfish.md)
+and [Goldfish, FC 2024, Algorithms 1–4](https://fc24.ifca.ai/preproceedings/7.pdf).
+Fork choice retains zero-weight children and counts each voter once per
+subtree, including a voter who also voted on another branch.
+
+## Protocol and host
+
+Slots last `4 * delta_ms`. At the boundary a winning proposer temporarily
+merges T and Buffer and proposes a full historical block-vote tree. At delta,
+replicas merge the minimum-VRF proposal and eligible voters vote using the
+previous slot's votes. At 2 delta they merge Buffer and advance the fast head
+using `ceil(n * (3/4 + epsilon/2) * p_v)` distinct subtree supporters. At
+3 delta they merge again and output the longer compatible prefix of the fast
+head and the slot-depth head. Confirmation never rolls back; conflicting
+prefixes fail closed. Application height is independent of protocol slot.
+
+Incoming blocks require application validation relative to their parent.
+Future pieces, missing dependencies and incomplete proposals wait without
+changing T. Validation availability uses the host's existing correlated work
+tickets, bounded concurrent validations and fresh retry authorizations. A
+temporarily unavailable block is not an invalid block. Timed handlers close
+their ingress prefix and drain enabled validations; later arrivals wait until
+that handler finishes. Expired phases are skipped and the engine rejoins through
+DREAMY. No votes or proposals are replayed for missed deadlines.
+Peer reception commits without publishing sends, so outbound congestion cannot
+block its transport acknowledgement. Local validation is queued independently;
+pending sends and ingress polling share one outstanding continuation timer.
+SEND completions release their worker without publishing further sends; retryable
+peer/message pairs use that same timer. Sleep retains it until its matching
+completion, and rejected admission preserves its ownership for retry.
+The last scheduled phase is retained across sleep, so waking before its boundary
+reuses the host timer and late callbacks cannot schedule that phase again.
+
+Full proposal views are self-contained, canonically ordered and signed. Large
+views use bounded `PROPOSAL_PART` frames. The proposer signs the block,
+piece count and canonical view hash; this commitment is verified before assembly.
+A forwarding peer cannot allocate assemblies with invented signature/count pairs.
+Received fragments are retained until completion or a detected inconsistency;
+the transport has no missing-fragment acknowledgement or automatic replay after
+receiver-side eviction. Silently evicting an incomplete view can lose a proposal
+even when all of its valid frames are delivered.
+Received ranges must preserve strict canonical order, including across gaps.
+Parts remain isolated per forwarder until their complete view matches the signed
+hash and passes structural validation. A complete copy queued beyond a phase
+cutoff retains other copies and each part's earliest receipt time. Reception or
+rejection releases that proposal's assemblies by committee member; unrelated
+events do not scan incomplete assemblies. Repeated parts cannot recreate an
+already received proposal. Genesis is implicit in the view. Individual
+frame limits never truncate a chain, view or quorum. Historical and future
+partitions have no slot-age cutoff. The payload minimum is
+822 bytes, enough for a partition containing one block. Complete history is
+retained as required by the pseudocode. Full proposal views are released after
+their slot's vote; their distinct blocks/votes and forwarding identities remain.
+Subtree support is computed once per phase using only that slot's votes, and
+confirmation emits only the new suffix. This is not a long-duration memory or
+throughput bound. Authenticated proposers can also keep incomplete assemblies
+growing: per-frame bounds and signatures bound neither their total number nor
+their total unverified bytes.
+This resource-exhaustion boundary remains unresolved. Assembly and verification
+must fit the declared timing budget.
+
+Pending proposals share their immutable payloads. Their unvalidated block
+dependencies are registered once, and each validated parent enables only its
+waiting children. Successful block validation does not rescan the entire
+historical proposal; the complete view enters Buffer only after all its blocks
+pass application validation. Rejection still traces descendants across pending
+messages. This does not remove the cost of retaining and transmitting the full
+historical view.
+
+In Default, Debug and Performance, sleep retains the same engine and queued
+messages. Wake processes input in DREAMY mode, including forwarding, but cannot
+propose, vote or fast-confirm until Confirm completes. Readiness reflects that
+transition. Process startup also uses this join procedure. Reopening a
+non-genesis ledger without the retained engine is rejected; no private restart
+projection is provided.
+
+## Authentication and configuration
+
+BLS12-381 identity shares authenticate blocks, votes and complete proposals;
+Ed25519 authenticates forwarding peers. The existing unique-signature/hash
+construction instantiates separate BLOCK and VOTE lotteries, binding genesis,
+protocol, member, tag and slot. It is not RFC 9381 or a new cryptographic proof.
+Identity provisioning uses threshold **f+1** so the declared faulty set cannot
+interpolate another member's signing key. There is no threshold finality proof.
+Exact authenticated frames reuse the shared message verification cache. A
+separate bounded cache retains successful whole-proposal verification verdicts,
+so repeated views do not rerun historical BLS checks; neither cache substitutes
+for application validation or mutable protocol eligibility.
+Client acceptance uses **f+1 matching post-finalization receipts**, distinct
+from a local fast or depth confirmation. The native proof catalog is empty.
+
+Probabilities and epsilon are integers in parts per million. Eligibility uses
+an exact 256-bit integer comparison, and the fast threshold uses integer ceiling
+arithmetic. Genesis validation checks the sampling inequality in the pseudocode
+when either lottery samples a subset. `min_awake` and `analysis_horizon_slots`
+declare the assumed participation and analysis horizon; they do not measure
+participation or limit runtime history. The sampling check evaluates its
+logarithmic bound with f64; protocol votes and thresholds do not use floating
+point. The fixed Byzantine-set model has no adaptive-corruption/key-evolution
+claim.
+
+Example for `n=5, f=1, s=1` (fast threshold 4, BLS setup threshold 2):
+
+```json
+{
+  "delta_ms": "500",
+  "confirmation_depth": "64",
+  "schedule_origin_unix_ms": "1",
+  "epsilon_ppm": "100000",
+  "proposal_probability_ppm": "1000000",
+  "vote_probability_ppm": "1000000",
+  "analysis_horizon_slots": "1000000",
+  "min_awake": "4",
+  "threshold_public_keys": "<hex public commitment>"
+}
+```
+
+The protocol-owned experiment preset selects `n=3f+s+1`, `min_awake=3f+1`
+and full participation in both lotteries. This committee recipe is a convenient
+experiment envelope for epsilon=0.1, not a protocol quorum formula.
+The generic demo/performance scripts discover it through the registry:
+
+```text
+python scripts/demo.py --protocol goldfish --prepare-only
+python scripts/demo.py --protocol goldfish --skip-build --force --launch silent
+python scripts/performance_benchmark.py --protocol goldfish --sleep-count 1
+```
+
+Nodes need the shared absolute timing monitor and the same origin. The adapter
+reserves 6 ms of delta for publication/clock allowances, divides the remainder
+between network and local processing, and requires delta >= 9 ms. Proposal
+publication waits 3 ms after its boundary. Reports declare timing bounds;
+they do not establish synchronization or measure actual network latency.
+
+Performance `latency` runs from the proposal slot's nominal start to the
+proposing node's authoritative ledger commit. It includes proposal construction
+and publication waits; missing slot timestamps invalidate latency coverage.
+
+## Evidence
+
+Protocol tests exercise the four phases, minimum-VRF selection, buffer isolation,
+vote expiry, subtree support, full-view validation, exact lottery boundaries,
+fast and depth paths, transactional admission and retained sleep/rejoin.
+Adapter tests cover deadline closure, DREAMY readiness, unavailable/stale work
+completion, bounded/reordered/duplicate partitions and authentication.
+The shared `multi_node_api` process scenario exercises Debug-mode two-node
+`f=0,s=1` and four-node `f=1,s=1` clusters, signed transfers, real peer SYNC,
+822-byte frames, sleep/wake readiness, console output and matching receipts.
+These checks are executable evidence, not a probabilistic security proof,
+coverage measurement, crash-consistency result or production-readiness claim.

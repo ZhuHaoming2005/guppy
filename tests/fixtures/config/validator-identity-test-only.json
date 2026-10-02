@@ -1,0 +1,9 @@
+{
+  "kind": "VALIDATOR_IDENTITY",
+  "node_id": 1,
+  "ed25519_seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "ed25519_public_key": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "x25519_seed_hex": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+  "x25519_public_key": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+  "threshold_secret_share": "16ad977baee4be338096e322afa2014de605cb0f0340fa6b5e8f71064b4a9fd7"
+}

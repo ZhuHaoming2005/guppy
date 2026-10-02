@@ -1,0 +1,378 @@
+use crate::{
+    Authentication, Block, Params, Proposal, ProposalPart, Vote, WirePayload, authentication::bad,
+};
+use borsh::{BorshDeserialize, BorshSerialize};
+use consensus_api::{CodecError, NativeProofDescriptor, PayloadDescriptor, ProtocolCodec};
+use std::sync::Arc;
+use types::{
+    ActionObjectKind, ActionObjectRef, AuthKind, BlockId, GenesisContext, Hash32, NodeId,
+    ProtocolMessageCore,
+};
+
+pub(crate) fn encode<T: BorshSerialize>(value: &T) -> Result<Vec<u8>, CodecError> {
+    borsh::to_vec(value).map_err(bad)
+}
+pub(crate) fn decode<T: BorshDeserialize + BorshSerialize>(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<T, CodecError> {
+    if bytes.len() > limit {
+        return Err(CodecError::TooLarge {
+            actual: bytes.len(),
+            maximum: limit,
+        });
+    }
+    let value = T::try_from_slice(bytes).map_err(bad)?;
+    if encode(&value)? != bytes {
+        return Err(CodecError::NonCanonical);
+    }
+    Ok(value)
+}
+
+fn proposal_sizes() -> Result<(usize, usize, usize), CodecError> {
+    // Measure complete proposals and partitions from the fixed-size wire types,
+    // without allocating a committee-sized evidence vector.
+    let proposal = Proposal {
+        block: Block {
+            parent: Hash32::ZERO,
+            value: types::BlockValue {
+                block_id: BlockId::ZERO,
+                parent_block_id: BlockId::ZERO,
+                height: 0,
+            },
+            slot: 0,
+            proposer: NodeId(0),
+            rho: Hash32::ZERO,
+            pi: [0; 96],
+            signature: [0; 96],
+        },
+        evidence: Vec::new(),
+        signature: [0; 96],
+    };
+    let vote = Vote {
+        slot: 0,
+        target: Hash32::ZERO,
+        sender: NodeId(0),
+        signature: [0; 96],
+    };
+    let base = borsh::object_length(&WirePayload::Propose(proposal.clone())).map_err(bad)?;
+    let part = WirePayload::ProposalPart(ProposalPart {
+        block: proposal.block,
+        signature: proposal.signature,
+        evidence_count: 0,
+        offset: 0,
+        evidence: Vec::new(),
+    });
+    Ok((
+        base,
+        borsh::object_length(&part).map_err(bad)?,
+        borsh::object_length(&vote).map_err(bad)?,
+    ))
+}
+
+#[derive(Clone, Debug)]
+pub struct CodecDomain {
+    pub chain_id: types::ChainId,
+    pub genesis_hash: Hash32,
+    pub epoch: types::Epoch,
+    pub membership_hash: Hash32,
+    pub members: Vec<NodeId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Codec {
+    pub(crate) context: Arc<GenesisContext>,
+    #[cfg(feature = "engine")]
+    pub(crate) genesis_hash: Hash32,
+    #[cfg(feature = "engine")]
+    pub(crate) genesis_block: BlockId,
+    #[cfg(feature = "engine")]
+    pub(crate) params: Params,
+    pub(crate) authentication: Arc<Authentication>,
+    domain: CodecDomain,
+    payloads: Vec<PayloadDescriptor>,
+    pub(crate) proposal_vote_capacity: usize,
+    pub(crate) part_vote_capacity: usize,
+}
+
+impl Codec {
+    pub(crate) fn new(
+        context: GenesisContext,
+        genesis_hash: Hash32,
+        genesis_block: BlockId,
+    ) -> Result<Self, CodecError> {
+        #[cfg(not(feature = "engine"))]
+        let _ = genesis_block;
+        let params: Params = context
+            .manifest
+            .protocol_config
+            .decode_params()
+            .map_err(bad)?;
+        params.validate_for(
+            context.manifest.expected_n,
+            context.manifest.fault_bound_f,
+            context.manifest.sleep_bound_s,
+        )?;
+        let members = context
+            .committee
+            .members
+            .iter()
+            .map(|m| m.node_id)
+            .collect::<Vec<_>>();
+        let authentication = Arc::new(Authentication::new(
+            genesis_hash,
+            members.clone(),
+            &params,
+            context.manifest.fault_bound_f,
+        )?);
+        let maximum = context
+            .genesis
+            .consensus_critical_limits
+            .max_protocol_payload_bytes;
+        let (base, part_base, vote_size) = proposal_sizes()?;
+        let minimum = part_base
+            .checked_add(vote_size)
+            .ok_or_else(|| bad("Guppy part capacity overflow"))?;
+        if (maximum as usize) < minimum {
+            return Err(bad(format!(
+                "Guppy payload bound {maximum} cannot fit a proposal partition; requires at least {minimum} bytes"
+            )));
+        }
+        let domain = CodecDomain {
+            chain_id: context.genesis.chain_id,
+            genesis_hash,
+            epoch: context.manifest.epoch,
+            membership_hash: context.genesis.membership_hash,
+            members,
+        };
+        Ok(Self {
+            context: Arc::new(context),
+            #[cfg(feature = "engine")]
+            genesis_hash,
+            #[cfg(feature = "engine")]
+            genesis_block,
+            #[cfg(feature = "engine")]
+            params,
+            authentication,
+            domain,
+            payloads: crate::registration::PAYLOADS
+                .iter()
+                .map(|p| p.descriptor(maximum))
+                .collect(),
+            proposal_vote_capacity: (maximum as usize - base) / vote_size,
+            part_vote_capacity: (maximum as usize - part_base) / vote_size,
+        })
+    }
+
+    #[must_use]
+    pub const fn domain(&self) -> &CodecDomain {
+        &self.domain
+    }
+    #[must_use]
+    pub fn fault_bound_f(&self) -> u32 {
+        self.context.manifest.fault_bound_f
+    }
+    #[must_use]
+    pub fn authentication(&self) -> &Arc<Authentication> {
+        &self.authentication
+    }
+
+    /// # Errors
+    /// Rejects oversize/non-canonical frames or frames with neither an
+    /// authenticated statement nor an independently authenticated block.
+    /// The engine verifies enclosing statements again before using their votes,
+    /// READY counts or proposal eligibility; a valid block alone is not enough.
+    pub fn decode_payload(&self, kind: u16, bytes: &[u8]) -> Result<WirePayload, CodecError> {
+        if !self.payloads.iter().any(|p| p.kind == kind) {
+            return Err(CodecError::UnknownPayload { kind });
+        }
+        let payload: WirePayload = decode(
+            bytes,
+            self.context
+                .genesis
+                .consensus_critical_limits
+                .max_protocol_payload_bytes as usize,
+        )?;
+        if payload.kind() != kind {
+            return Err(bad("Guppy payload kind mismatch"));
+        }
+        let statement = if let WirePayload::ProposalPart(part) = &payload {
+            self.verify_part(part)
+        } else {
+            self.authentication.verify_payload(
+                &payload
+                    .clone()
+                    .complete()
+                    .ok_or_else(|| bad("incomplete Guppy frame"))?,
+            )
+        };
+        if let Err(error) = statement {
+            let Some(block) = payload.block() else {
+                return Err(error);
+            };
+            self.authentication.prevalidate_block(block)?;
+        }
+        Ok(payload)
+    }
+
+    pub(crate) fn verify_part(&self, part: &ProposalPart) -> Result<(), CodecError> {
+        self.authentication.prevalidate_block(&part.block)?;
+        let total = part.evidence_count as usize;
+        let offset = part.offset as usize;
+        if !part.block.slot.is_multiple_of(2)
+            || total <= self.proposal_vote_capacity
+            || offset >= total
+            || !offset.is_multiple_of(self.part_vote_capacity)
+            || part.evidence.len() != self.part_vote_capacity.min(total - offset)
+        {
+            return Err(bad("invalid Guppy proposal partition"));
+        }
+        let mut distinct = std::collections::BTreeSet::new();
+        for vote in &part.evidence {
+            self.authentication.verify_vote(vote)?;
+            if vote.slot.checked_add(2) != Some(part.block.slot)
+                || !distinct.insert((vote.sender, vote.target))
+            {
+                return Err(bad("invalid or repeated Guppy partition evidence"));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn validate_projection(
+        &self,
+        core: &ProtocolMessageCore,
+        bytes: &[u8],
+        payload: &WirePayload,
+    ) -> Result<(), CodecError> {
+        if core.chain_id != self.domain.chain_id
+            || core.genesis_hash != self.domain.genesis_hash
+            || core.protocol_id != crate::PROTOCOL_ID
+            || core.epoch != self.domain.epoch
+            || core.membership_hash != self.domain.membership_hash
+            || core.auth_kind != AuthKind::Ed25519
+            || self.domain.members.binary_search(&core.sender).is_err()
+            || core.recipient.is_some()
+            || core.consensus_position
+                != (types::ConsensusPosition {
+                    position_kind: types::ConsensusPositionKind::Slot,
+                    instance: 0,
+                    index: payload.slot(),
+                })
+            || core.payload_hash != crypto::payload_hash(bytes).map_err(bad)?
+        {
+            return Err(bad("Guppy message domain/projection mismatch"));
+        }
+        // Only blocks and votes are forwarded; a proposal/READY envelope must be authored by its signer.
+        let author = match payload {
+            WirePayload::Propose(p) => Some(p.block.proposer),
+            WirePayload::Ready(r) => Some(r.sender),
+            WirePayload::ProposalPart(p) => Some(p.block.proposer),
+            _ => None,
+        };
+        if author.is_some_and(|id| id != core.sender) {
+            return Err(bad("Guppy envelope sender mismatch"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn object_refs(payload: &WirePayload) -> Vec<ActionObjectRef> {
+    payload
+        .block()
+        .map(|block| {
+            vec![ActionObjectRef {
+                object_kind: ActionObjectKind::RegularBlock,
+                object_id: Hash32(block.value.block_id.0),
+            }]
+        })
+        .unwrap_or_default()
+}
+
+impl ProtocolCodec for Codec {
+    #[cfg(feature = "engine")]
+    fn proposal_start_unix_ms(&self, core: &ProtocolMessageCore) -> Option<u64> {
+        if core.protocol_id != crate::PROTOCOL_ID
+            || core.consensus_position.position_kind != types::ConsensusPositionKind::Slot
+            || core.consensus_position.instance != 0
+            || !matches!(
+                core.payload_kind,
+                crate::PROPOSE | crate::PROPOSAL_PART | crate::BLOCK
+            )
+        {
+            return None;
+        }
+        self.params.boundary(core.consensus_position.index)
+    }
+
+    fn payload_descriptors(&self) -> &[PayloadDescriptor] {
+        &self.payloads
+    }
+    fn native_proof_descriptors(&self) -> &[NativeProofDescriptor] {
+        &[]
+    }
+    fn strict_decode_and_reencode_payload(
+        &self,
+        kind: u16,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, CodecError> {
+        encode(&self.decode_payload(kind, bytes)?)
+    }
+    fn strict_decode_and_reencode_proof(
+        &self,
+        kind: u16,
+        _bytes: &[u8],
+    ) -> Result<Vec<u8>, CodecError> {
+        Err(CodecError::UnknownProof { kind })
+    }
+    fn extract_native_proof_signers(
+        &self,
+        kind: u16,
+        _bytes: &[u8],
+    ) -> Result<Vec<NodeId>, CodecError> {
+        Err(CodecError::UnknownProof { kind })
+    }
+    fn extract_object_refs(
+        &self,
+        kind: u16,
+        bytes: &[u8],
+    ) -> Result<Vec<ActionObjectRef>, CodecError> {
+        let payload = self.decode_payload(kind, bytes)?;
+        Ok(object_refs(&payload))
+    }
+    fn validate_authenticated_payload(
+        &self,
+        core: &ProtocolMessageCore,
+        bytes: &[u8],
+        extract_object_refs: bool,
+    ) -> Result<Vec<ActionObjectRef>, CodecError> {
+        let payload = self.decode_payload(core.payload_kind, bytes)?;
+        self.validate_projection(core, bytes, &payload)?;
+        Ok(if extract_object_refs {
+            object_refs(&payload)
+        } else {
+            Vec::new()
+        })
+    }
+    fn identify_protocol_object(&self, id: Hash32, bytes: &[u8]) -> Result<u16, CodecError> {
+        let block: Block = decode(
+            bytes,
+            self.context
+                .genesis
+                .consensus_critical_limits
+                .max_protocol_payload_bytes as usize,
+        )?;
+        self.authentication.prevalidate_block(&block)?;
+        if Authentication::block_id(&block)? != id {
+            return Err(CodecError::UnknownProtocolObject);
+        }
+        Ok(crate::BLOCK)
+    }
+    fn validate_message_projection(
+        &self,
+        core: &ProtocolMessageCore,
+        bytes: &[u8],
+    ) -> Result<(), CodecError> {
+        let payload = self.decode_payload(core.payload_kind, bytes)?;
+        self.validate_projection(core, bytes, &payload)
+    }
+}

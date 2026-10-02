@@ -1,0 +1,49 @@
+{
+  "name": "goldfish",
+  "label": "Goldfish",
+  "protocol_id": 8,
+  "sleepy": true,
+  "sleep_bound_s": 1,
+  "committee": {
+    "faults": 3,
+    "sleeps": 1,
+    "constant": 1
+  },
+  "parameters": {
+    "delta_ms": "500",
+    "confirmation_depth": "64",
+    "schedule_origin_unix_ms": "1",
+    "epsilon_ppm": "100000",
+    "proposal_probability_ppm": "1000000",
+    "vote_probability_ppm": "1000000",
+    "analysis_horizon_slots": "1000000",
+    "min_awake": {
+      "source": "faults",
+      "multiply": 3,
+      "add": 1,
+      "decimal": true
+    }
+  },
+  "threshold_quorum": {
+    "source": "faults",
+    "add": 1
+  },
+  "max_sleepers": {
+    "source": "node_count",
+    "subtract": [
+      "faults",
+      "faults",
+      "faults"
+    ],
+    "add": -1
+  },
+  "certificate_scheme": "individual-bls12-381-signatures",
+  "absolute_timing": {
+    "valid_for_ms": 86400000,
+    "max_clock_error_ms": 1,
+    "timer_resolution_ms": 1,
+    "measurement_uncertainty_ms": 0,
+    "max_network_delay_ms": 100,
+    "max_local_path_delay_ms": 100
+  }
+}

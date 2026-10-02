@@ -1,0 +1,1254 @@
+use crate::{
+    Block, Codec, Effect, Event, Payload, Protocol, VerifierBundle, WirePayload,
+    codec::{decode, encode},
+};
+use consensus_api::{
+    CandidateMap, CandidateVec, ConsensusEngine, EngineActionIntent, EngineBootstrap, EngineError,
+    EngineEvent, EngineEventBody, EngineEventTiming, EngineRuntimeContext, EngineStatus,
+    EngineTransition, FactoryError, ProtocolCodec, ProtocolFactory, ProtocolVerifierBundle,
+    WorkAuthorization,
+};
+use std::{collections::BTreeSet, sync::Arc};
+use types::{
+    ActionObjectKind, ActionObjectRef, AuthKind, BlockHeader, BlockId, BlockValue,
+    CanonicalActionBody, ConsensusPosition, ConsensusPositionKind, DeadlineKind, DecisionEvidence,
+    DecisionValue, DeliveryBatchCore, DeliveryCore, DeliveryIntent, FinalizedExecutionAnchor,
+    FullBlock, Hash32, LocalWorkBody, NodeId, ProtocolMessageCore, SyncObjectSelector,
+    TimerOperation, Validate, VerifiedDecisionCore, WorkClass, WorkSubject,
+};
+
+#[allow(clippy::needless_pass_by_value)]
+fn input(error: impl ToString) -> EngineError {
+    EngineError::InvalidInput(error.to_string())
+}
+#[allow(clippy::needless_pass_by_value)]
+fn config(error: impl ToString) -> FactoryError {
+    FactoryError::InvalidConfig(error.to_string())
+}
+
+// Activity window, not a limit on retained protocol dependencies.
+const MAX_ACTIVE_VALIDATIONS: usize = 8;
+
+mod console;
+mod proposal_parts;
+use console::{ConsoleEvent, ProtocolStatus};
+use proposal_parts::{Outbound, ProposalAssembly};
+
+#[derive(Clone, Debug)]
+pub struct Factory {
+    local: NodeId,
+    bundle: Arc<VerifierBundle>,
+    key: Option<crypto::ThresholdSecretShare>,
+}
+impl Factory {
+    /// # Errors
+    /// Rejects invalid genesis or a non-voting local identity.
+    pub fn new(local: NodeId, context: types::GenesisContext) -> Result<Self, FactoryError> {
+        consensus_api::validate_local_voting_member(&context, local)?;
+        Ok(Self {
+            local,
+            bundle: Arc::new(VerifierBundle::new(context)?),
+            key: None,
+        })
+    }
+}
+impl ProtocolFactory for Factory {
+    fn local_node_id(&self) -> NodeId {
+        self.local
+    }
+    fn verifier_bundle(&self) -> Arc<dyn ProtocolVerifierBundle> {
+        self.bundle.clone()
+    }
+    fn preserves_engine_on_sleep(&self) -> bool {
+        true
+    }
+    fn uses_control_send_position(&self) -> bool {
+        false
+    }
+    fn host_action_burst_hint(&self) -> Option<usize> {
+        self.bundle.codec.domain().members.len().checked_mul(8)
+    }
+    fn bind_threshold_share(
+        &mut self,
+        key: crypto::ThresholdSecretShare,
+    ) -> Result<(), FactoryError> {
+        self.bundle
+            .codec
+            .authentication
+            .check_secret(self.local, &key)
+            .map_err(config)?;
+        self.key = Some(key);
+        Ok(())
+    }
+    fn validate_local_identity(&self) -> Result<(), FactoryError> {
+        self.key
+            .as_ref()
+            .ok_or_else(|| config("Guppy requires its BLS identity share"))?;
+        Ok(())
+    }
+    fn create(
+        &self,
+        runtime: EngineRuntimeContext,
+        bootstrap: EngineBootstrap,
+    ) -> Result<Box<dyn ConsensusEngine>, FactoryError> {
+        self.validate_local_identity()?;
+        runtime.validate().map_err(config)?;
+        bootstrap.validate().map_err(config)?;
+        let codec = self.bundle.codec.clone();
+        if bootstrap.genesis_context.as_ref() != Some(codec.context.as_ref())
+            || !bootstrap.protocol_state_entries.is_empty()
+            || bootstrap.finalized_delivery_cursor.is_some()
+        {
+            return Err(FactoryError::InvalidBootstrap(
+                "Guppy bootstrap must supply genesis and no private restart projection".into(),
+            ));
+        }
+        let anchor = bootstrap.finalized_execution_anchor.ok_or_else(|| {
+            FactoryError::InvalidBootstrap("Guppy genesis anchor is absent".into())
+        })?;
+        if anchor.genesis_hash != codec.genesis_hash
+            || anchor.block_id != codec.genesis_block
+            || anchor.height != 0
+            || anchor.state_root != codec.context.genesis.initial_state_root
+        {
+            return Err(FactoryError::InvalidBootstrap("Guppy process restart from a non-genesis ledger needs a retained message history; sleep must suspend the live engine".into()));
+        }
+        let key = self.key.clone().expect("validated identity");
+        let protocol = Protocol::new(
+            codec.params.clone(),
+            codec.authentication.clone(),
+            key,
+            self.local,
+            codec.fault_bound_f(),
+            Hash32(codec.genesis_block.0),
+            BlockValue {
+                block_id: codec.genesis_block,
+                parent_block_id: codec.genesis_block,
+                height: 0,
+            },
+        )
+        .map_err(config)?;
+        let mut engine = Engine {
+            codec,
+            protocol,
+            local: self.local,
+            generation: bootstrap.lifecycle_generation,
+            runtime,
+            next: None,
+            scheduled: None,
+            build: None,
+            waiting_build: None,
+            validations: CandidateMap::new(),
+            queued_validations: CandidateVec::new(),
+            deferred_validations: CandidateMap::new(),
+            prefer_validation_retry: false,
+            fetches: CandidateMap::new(),
+            headers: CandidateMap::new(),
+            finalized: anchor,
+            delivery: None,
+            deliveries: CandidateVec::new(),
+            serial: 0,
+            outbox: CandidateVec::new(),
+            proposal_assemblies: CandidateMap::new(),
+            fetch_timer: None,
+            now: 0,
+            console_dedup: consensus_api::ConsoleDedup::default(),
+            console_events: Vec::new(),
+        };
+        engine.rebind_runtime(runtime).map_err(config)?;
+        Ok(Box::new(engine))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Fetch {
+    selector: SyncObjectSelector,
+    authorization: WorkAuthorization,
+    peer: usize,
+    retry_at: u64,
+}
+
+/// GUPPY host adapter. Protocol sleep preserves the live object; process crash
+/// recovery is intentionally absent from the paper and from this factory.
+#[derive(Clone, Debug)]
+pub struct Engine {
+    codec: Arc<Codec>,
+    protocol: Protocol,
+    local: NodeId,
+    generation: u64,
+    runtime: EngineRuntimeContext,
+    /// (logical time, slot, voting deadline, wake boundary)
+    next: Option<(u64, u64, bool, bool)>,
+    scheduled: Option<(u64, u64, bool, bool)>,
+    build: Option<(u64, Hash32, BlockValue)>,
+    waiting_build: Option<(u64, Hash32, BlockValue)>,
+    validations: CandidateMap<Hash32, (Block, WorkAuthorization)>,
+    queued_validations: CandidateVec<(Hash32, Block)>,
+    deferred_validations: CandidateMap<(u64, Hash32), Block>,
+    prefer_validation_retry: bool,
+    fetches: CandidateMap<Hash32, Fetch>,
+    headers: CandidateMap<BlockId, BlockHeader>,
+    finalized: FinalizedExecutionAnchor,
+    delivery: Option<DeliveryIntent>,
+    deliveries: CandidateVec<Block>,
+    serial: u64,
+    outbox: CandidateVec<Outbound>,
+    proposal_assemblies: CandidateMap<Hash32, ProposalAssembly>,
+    fetch_timer: Option<u64>,
+    now: u64,
+    console_dedup: consensus_api::ConsoleDedup,
+    // Candidate-local observations are emitted only after successful admission.
+    console_events: Vec<ConsoleEvent>,
+}
+
+impl Engine {
+    fn apply_protocol(&mut self, now: u64, event: Event) -> Result<(), EngineError> {
+        let before = ProtocolStatus::of(&self.protocol);
+        let effects = self.protocol.apply_candidate(now, event)?;
+        self.record_protocol_step(before, &effects);
+        for effect in effects {
+            self.outbox.push(Outbound::Effect(Arc::new(effect)));
+        }
+        Ok(())
+    }
+    fn next_wake(&self, now: u64) -> Result<u64, EngineError> {
+        let params = &self.codec.params;
+        let period = params
+            .delta_ms
+            .checked_mul(2)
+            .ok_or(EngineError::Arithmetic("Guppy period"))?;
+        let after = now
+            .checked_add(
+                self.runtime
+                    .absolute_schedule
+                    .ok_or_else(|| input("Guppy timing observation absent"))?
+                    .readiness_margin_ms,
+            )
+            .ok_or(EngineError::Arithmetic("Guppy readiness horizon"))?;
+        let slot = if after < params.schedule_origin_unix_ms {
+            1
+        } else {
+            (after - params.schedule_origin_unix_ms) / period + 2
+        };
+        let slot = slot
+            .checked_add(u64::from(slot.is_multiple_of(2)))
+            .ok_or(EngineError::Arithmetic("Guppy odd wake slot"))?;
+        let initial = self
+            .runtime
+            .absolute_schedule
+            .expect("checked schedule")
+            .first_eligible_view;
+        let initial = initial
+            .checked_add(u64::from(initial.is_multiple_of(2)))
+            .ok_or(EngineError::Arithmetic("Guppy initial slot"))?;
+        Ok(slot.max(initial))
+    }
+    fn advance(&mut self, now: u64, ingress_closed: Option<u64>) -> Result<(), EngineError> {
+        while let Some((at, slot, voting, waking)) = self.next {
+            if let Some((cutoff, expires)) = self.protocol.pending_deadline() {
+                if now <= expires {
+                    if self.protocol.ingress_pending()
+                        && ingress_closed.is_some_and(|closed| cutoff <= closed)
+                    {
+                        self.apply_protocol(now, Event::IngressDrained)?;
+                    }
+                    if self.protocol.pending_deadline().is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                // No retroactive actions after an over-budget ingress drain.
+                // Keep state/work and retry participation at a future odd slot.
+                self.defer_wake(now)?;
+                continue;
+            }
+            // Close a millisecond only after all turns observed within it. Wake
+            // alone precedes reception at its boundary, as PROCESS_AVAILABLE
+            // requires. Continuing entry and voting consume the closed prefix.
+            if at > now || (!waking && at == now) {
+                break;
+            }
+            let expires = if voting {
+                self.codec
+                    .params
+                    .boundary(
+                        slot.checked_add(1)
+                            .ok_or(EngineError::Arithmetic("Guppy next slot"))?,
+                    )
+                    .and_then(|boundary| boundary.checked_sub(1))
+            } else {
+                self.codec.params.deadline(slot)
+            }
+            .ok_or(EngineError::Arithmetic("Guppy turn expiry"))?;
+            // Check the observation before applying the logical boundary. A
+            // delayed timer must not manufacture participation in expired slots.
+            if now > expires {
+                self.defer_wake(now)?;
+                continue;
+            }
+            let event = if voting {
+                Event::VoteDeadline {
+                    slot,
+                    ingress_complete: ingress_closed.is_some_and(|closed| at <= closed),
+                }
+            } else if waking {
+                Event::Wake {
+                    slot,
+                    ingress_complete: ingress_closed.is_some_and(|closed| at <= closed),
+                }
+            } else {
+                Event::Slot {
+                    slot,
+                    ingress_complete: ingress_closed.is_some_and(|closed| at <= closed),
+                }
+            };
+            self.apply_protocol(at, event)?;
+            self.next = if voting {
+                let next = slot
+                    .checked_add(1)
+                    .ok_or(EngineError::Arithmetic("Guppy next slot"))?;
+                Some((
+                    self.codec
+                        .params
+                        .boundary(next)
+                        .ok_or(EngineError::Arithmetic("Guppy boundary"))?,
+                    next,
+                    false,
+                    false,
+                ))
+            } else {
+                Some((
+                    self.codec
+                        .params
+                        .deadline(slot)
+                        .ok_or(EngineError::Arithmetic("Guppy deadline"))?,
+                    slot,
+                    true,
+                    false,
+                ))
+            };
+        }
+        Ok(())
+    }
+    fn defer_wake(&mut self, now: u64) -> Result<(), EngineError> {
+        self.apply_protocol(now, Event::Sleep)?;
+        self.waiting_build = None;
+        let slot = self.next_wake(now)?;
+        self.next = Some((
+            self.codec
+                .params
+                .boundary(slot)
+                .ok_or(EngineError::Arithmetic("Guppy deferred wake boundary"))?,
+            slot,
+            false,
+            true,
+        ));
+        self.scheduled = None;
+        Ok(())
+    }
+    fn handle(
+        &mut self,
+        event: EngineEvent,
+        timing: EngineEventTiming,
+    ) -> Result<EngineTransition, EngineError> {
+        if event.lifecycle_generation != self.generation {
+            return Ok(EngineTransition::empty());
+        }
+        if timing.received_unix_ms > timing.observed_unix_ms {
+            return Err(input("Guppy event timing is inconsistent"));
+        }
+        let now = timing.observed_unix_ms;
+        if now < self.now {
+            return Err(input("Guppy host event clock moved backwards"));
+        }
+        self.now = now;
+        self.proposal_assemblies
+            .retain(|_, assembly| assembly.deadline >= now);
+        // The current input is not processed yet, even if a synthetic caller
+        // supplies a closed prefix covering it. Host timing also keeps other
+        // queued/retrying ingress visible until their dispatch has finished.
+        let before_event_closed = if matches!(event.body, EngineEventBody::PeerMessage { .. }) {
+            timing
+                .ingress_closed_through_unix_ms
+                .zip(timing.received_unix_ms.checked_sub(1))
+                .map(|(closed, before)| closed.min(before))
+        } else {
+            timing.ingress_closed_through_unix_ms
+        };
+        self.advance(now, before_event_closed)?;
+        let mut transition = EngineTransition::empty();
+        match event.body {
+            EngineEventBody::Lifecycle {
+                lifecycle_kind: 1 | 4,
+                ..
+            } => {
+                self.apply_protocol(now, Event::Sleep)?;
+                self.next = None;
+                self.scheduled = None;
+                self.waiting_build = None;
+            }
+            EngineEventBody::Lifecycle {
+                lifecycle_kind: 2, ..
+            } => {
+                if !self.protocol.awake() && self.next.is_none() {
+                    let slot = self.next_wake(now)?;
+                    self.next = Some((
+                        self.codec
+                            .params
+                            .boundary(slot)
+                            .ok_or(EngineError::Arithmetic("Guppy wake boundary"))?,
+                        slot,
+                        false,
+                        true,
+                    ));
+                }
+            }
+            EngineEventBody::Lifecycle { .. } => {
+                return Err(input("Guppy has no private-state recovery mode"));
+            }
+            EngineEventBody::PeerMessage {
+                sender,
+                message_id,
+                core,
+                payload_borsh,
+                verified_auth_tag,
+            } => {
+                let payload = self
+                    .codec
+                    .decode_payload(core.payload_kind, &payload_borsh)
+                    .map_err(input)?;
+                self.codec
+                    .validate_projection(&core, &payload_borsh, &payload)
+                    .map_err(input)?;
+                if sender != core.sender
+                    || core.recipient.is_some()
+                    || crypto::message_id(&core).map_err(input)? != message_id
+                {
+                    return Err(input("Guppy peer envelope mismatch"));
+                }
+                let member = self
+                    .codec
+                    .context
+                    .committee
+                    .members
+                    .iter()
+                    .find(|m| m.node_id == sender)
+                    .ok_or_else(|| input("Guppy peer is not a member"))?;
+                let signature = types::Ed25519Signature(
+                    verified_auth_tag.as_slice().try_into().map_err(input)?,
+                );
+                crypto::verify_ed25519(
+                    &member.ed25519_public_key,
+                    message_id.as_bytes(),
+                    &signature,
+                )
+                .map_err(input)?;
+                self.record_console(ConsoleEvent::received(message_id, sender, &payload));
+                self.receive_wire(payload, timing.received_unix_ms, now)?;
+            }
+            EngineEventBody::ProposalReady {
+                block_value,
+                block_ref,
+                ..
+            } => {
+                if let Some((slot, parent, parent_value)) = self.build.take() {
+                    if block_ref != block_ref_for(block_value.block_id)
+                        || block_value.parent_block_id != parent_value.block_id
+                        || parent_value.height.checked_add(1) != Some(block_value.height)
+                    {
+                        return Err(input("Guppy build completion changed its request"));
+                    }
+                    self.apply_protocol(
+                        now,
+                        Event::Built {
+                            slot,
+                            parent,
+                            value: block_value,
+                        },
+                    )?;
+                }
+            }
+            EngineEventBody::ProposalUnavailable { .. } => {
+                self.build = None;
+            }
+            EngineEventBody::ValidationAvailability {
+                class,
+                subject,
+                authorization_digest,
+                available,
+                ..
+            } => {
+                let id = self.validations.iter().find_map(|(id, (_, a))| {
+                    (a.class == class
+                        && a.subject == subject
+                        && a.authorization_digest == authorization_digest)
+                        .then_some(*id)
+                });
+                if let Some(block) = id {
+                    self.apply_protocol(now, Event::ValidationAvailability { block, available })?;
+                }
+            }
+            EngineEventBody::ValidationCompleted {
+                class,
+                subject,
+                authorization_digest,
+                outcome,
+                block_value,
+                ..
+            } => {
+                let id = self.validations.iter().find_map(|(id, (_, a))| {
+                    (a.class == class
+                        && a.subject == subject
+                        && a.authorization_digest == authorization_digest)
+                        .then_some(*id)
+                });
+                if let Some(id) = id {
+                    let (block, _) = self.validations.remove(&id).expect("matched validation");
+                    if outcome == 3 {
+                        let retry_at = self
+                            .codec
+                            .params
+                            .fetch_retry_at(now)
+                            .ok_or(EngineError::Arithmetic("Guppy validation retry"))?;
+                        self.deferred_validations
+                            .insert_discard((retry_at, id), block);
+                        self.apply_protocol(
+                            now,
+                            Event::ValidationAvailability {
+                                block: id,
+                                available: false,
+                            },
+                        )?;
+                    } else {
+                        let valid = outcome == 1 && block_value.as_ref() == Some(&block.value);
+                        self.apply_protocol(now, Event::Validated { block: id, valid })?;
+                    }
+                }
+            }
+            EngineEventBody::DataAvailable {
+                selector,
+                recovery_session_id,
+                objects,
+                ..
+            } if recovery_session_id.is_none() => {
+                self.data_available(now, &selector, &objects)?;
+            }
+            EngineEventBody::LedgerFinalized {
+                delivery_batch_id,
+                anchor,
+                ..
+            } => {
+                if let Some(delivery) = &self.delivery {
+                    let expected = crypto::delivery_batch_id(&DeliveryBatchCore {
+                        deliveries: delivery.logical_deliveries.clone(),
+                    })
+                    .map_err(input)?;
+                    let header = &delivery.decision_evidence.logical_ancestry_headers[0];
+                    if expected != delivery_batch_id
+                        || anchor.genesis_hash != self.codec.genesis_hash
+                        || crypto::block_id(header).map_err(input)? != anchor.block_id
+                        || anchor.height != header.height
+                        || anchor.state_root != header.state_root
+                    {
+                        return Err(EngineError::SafetyInvariant(
+                            "Guppy ledger completion changed the delivered block".into(),
+                        ));
+                    }
+                    self.finalized = anchor;
+                    self.delivery = None;
+                    self.deliveries.remove(0);
+                }
+            }
+            _ => {}
+        }
+        self.advance(now, timing.ingress_closed_through_unix_ms)?;
+        self.drain_effects(now, &mut transition)?;
+        self.drive_validations(now, &mut transition)?;
+        self.drive_build(now, &mut transition)?;
+        self.drive_delivery(&mut transition)?;
+        self.fetch_dependencies(&mut transition)?;
+        self.retry_fetches(now, &mut transition)?;
+        self.schedule(&mut transition)?;
+        transition
+            .content_attachments
+            .sort_by_key(|a| (a.object_kind, a.object_id));
+        transition
+            .content_attachments
+            .dedup_by_key(|a| (a.object_kind, a.object_id));
+        Ok(transition)
+    }
+
+    fn authorization(&mut self, subject: WorkSubject) -> Result<WorkAuthorization, EngineError> {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .ok_or(EngineError::Arithmetic("Guppy work serial"))?;
+        Ok(WorkAuthorization {
+            class: WorkClass::Normal,
+            authorization_digest: crypto::hash_borsh(
+                "GUPPY_WORK",
+                &(
+                    self.codec.genesis_hash,
+                    self.generation,
+                    self.serial,
+                    &subject,
+                ),
+            )
+            .map_err(input)?,
+            subject,
+        })
+    }
+    fn drain_effects(
+        &mut self,
+        now: u64,
+        transition: &mut EngineTransition,
+    ) -> Result<(), EngineError> {
+        if !self.protocol.awake() {
+            return Ok(());
+        }
+        // This bounds host publication, never the number of protocol messages or
+        // the retained chain. Unpublished effects remain in order for later turns.
+        let mut continuation_at = None;
+        for _ in 0..8 {
+            if self.outbox.is_empty() {
+                break;
+            }
+            let outbound = self.outbox.remove(0);
+            if let Some(slot) = outbound.proposal_slot() {
+                let at = self
+                    .codec
+                    .params
+                    .proposal_send_at(slot)
+                    .ok_or(EngineError::Arithmetic("Guppy proposal publication"))?;
+                // A fast sender must not publish before a slow receiver's slot
+                // begins. Keep full proposals and all their partitions behind
+                // the same gate, including proposals built at wake boundaries.
+                if now < at {
+                    self.outbox.insert(0, outbound);
+                    continuation_at = Some(at);
+                    break;
+                }
+            }
+            let effect = match outbound {
+                Outbound::Effect(effect) => Arc::unwrap_or_clone(effect),
+                Outbound::Proposal { proposal, offset } => {
+                    self.broadcast_proposal_part(proposal, offset, transition)?;
+                    continue;
+                }
+            };
+            match effect {
+                Effect::Broadcast(Payload::Propose(proposal))
+                    if proposal.evidence.len() > self.codec.proposal_vote_capacity =>
+                {
+                    self.broadcast_proposal_part(Arc::new(proposal), 0, transition)?;
+                }
+                Effect::Broadcast(payload) => self.broadcast(&payload.into(), transition)?,
+                Effect::Build {
+                    slot,
+                    parent,
+                    parent_value,
+                } => {
+                    self.waiting_build = Some((slot, parent, parent_value));
+                }
+                Effect::ValidateBlock { id, block } => {
+                    self.queued_validations.push((id, block));
+                }
+                Effect::Finalize { block, .. } => self.deliveries.push_back(block),
+            }
+        }
+        if !self.outbox.is_empty() || self.protocol.ingress_pending() {
+            let at = if let Some(at) = continuation_at {
+                at
+            } else {
+                now.checked_add(1)
+                    .ok_or(EngineError::Arithmetic("Guppy continuation deadline"))?
+            };
+            self.serial = self
+                .serial
+                .checked_add(1)
+                .ok_or(EngineError::Arithmetic("Guppy continuation"))?;
+            transition.action_intents.push(timer(2, self.serial, at)?);
+        }
+        Ok(())
+    }
+    fn drive_validations(
+        &mut self,
+        now: u64,
+        transition: &mut EngineTransition,
+    ) -> Result<(), EngineError> {
+        if !self.protocol.awake() {
+            return Ok(());
+        }
+        while self.validations.len() < MAX_ACTIVE_VALIDATIONS {
+            let due = self
+                .deferred_validations
+                .iter()
+                .next()
+                .map(|(key, _)| *key)
+                .filter(|(at, _)| *at <= now);
+            let retry = due.is_some()
+                && (self.prefer_validation_retry || self.queued_validations.is_empty());
+            let (id, block) = if retry {
+                let key = due.expect("due retry");
+                (
+                    key.1,
+                    self.deferred_validations
+                        .remove(&key)
+                        .expect("deferred validation"),
+                )
+            } else if !self.queued_validations.is_empty() {
+                self.queued_validations.remove(0)
+            } else {
+                break;
+            };
+            self.prefer_validation_retry = !retry;
+            if retry {
+                self.apply_protocol(
+                    now,
+                    Event::ValidationAvailability {
+                        block: id,
+                        available: true,
+                    },
+                )?;
+            }
+            let authorization = self.authorization(WorkSubject::Block {
+                block_id: block.value.block_id,
+            })?;
+            transition.action_intents.push(EngineActionIntent::Direct {
+                declared_object_refs: vec![block_ref_for(block.value.block_id)],
+                body: CanonicalActionBody::LocalWork {
+                    work: LocalWorkBody::ValidateBlock {
+                        block_id: block.value.block_id,
+                        parent_block_id: block.value.parent_block_id,
+                        height: block.value.height,
+                        class: authorization.class,
+                        subject: authorization.subject.clone(),
+                        authorization_digest: authorization.authorization_digest,
+                    },
+                },
+            });
+            self.validations.insert_discard(id, (block, authorization));
+        }
+        Ok(())
+    }
+    fn broadcast(
+        &mut self,
+        payload: &WirePayload,
+        transition: &mut EngineTransition,
+    ) -> Result<(), EngineError> {
+        let bytes: Arc<[u8]> = encode(payload).map_err(input)?.into();
+        let hash = crypto::payload_hash(&bytes).map_err(input)?;
+        let refs = crate::codec::object_refs(payload);
+        let mut broadcast_id = None;
+        for recipient in self
+            .codec
+            .domain()
+            .members
+            .iter()
+            .copied()
+            .filter(|id| *id != self.local)
+        {
+            let core = ProtocolMessageCore {
+                chain_id: self.codec.domain().chain_id,
+                genesis_hash: self.codec.genesis_hash,
+                protocol_id: crate::PROTOCOL_ID,
+                epoch: self.codec.domain().epoch,
+                membership_hash: self.codec.domain().membership_hash,
+                consensus_position: ConsensusPosition {
+                    position_kind: ConsensusPositionKind::Slot,
+                    instance: 0,
+                    index: payload.slot(),
+                },
+                sender: self.local,
+                recipient: None,
+                payload_kind: payload.kind(),
+                auth_kind: AuthKind::Ed25519,
+                payload_hash: hash,
+            };
+            let id = crypto::message_id(&core).map_err(input)?;
+            broadcast_id = Some(id);
+            transition.action_intents.push(EngineActionIntent::Direct {
+                declared_object_refs: refs.clone(),
+                body: CanonicalActionBody::SendPeer {
+                    recipient,
+                    message_id: Hash32(id.0),
+                    message_core_borsh: encode(&core).map_err(input)?.into(),
+                    payload_borsh: bytes.clone(),
+                    auth_kind: AuthKind::Ed25519 as u8,
+                },
+            });
+        }
+        if let Some(id) = broadcast_id {
+            self.record_console(ConsoleEvent::broadcast(id, payload));
+        }
+        Ok(())
+    }
+    fn drive_build(
+        &mut self,
+        now: u64,
+        transition: &mut EngineTransition,
+    ) -> Result<(), EngineError> {
+        if self.build.is_some() {
+            return Ok(());
+        }
+        if let Some((slot, parent, value)) = self.waiting_build.take() {
+            if !self.protocol.awake()
+                || slot != self.protocol.slot()
+                || self.codec.params.deadline(slot).is_none_or(|d| now > d)
+            {
+                return Ok(());
+            }
+            if !self
+                .protocol
+                .extends(self.protocol.finalized_head(), parent)
+            {
+                // Missing votes can make this slot's GHOST parent unexecutable.
+                // Skip only that build; retain the slot, inbox and timers so
+                // late votes and peer proposals can restore normal progress.
+                self.console_events.push(ConsoleEvent::BuildUnavailable {
+                    slot,
+                    parent_height: value.height,
+                });
+                return Ok(());
+            }
+            transition.action_intents.push(EngineActionIntent::Direct {
+                declared_object_refs: Vec::new(),
+                body: CanonicalActionBody::LocalWork {
+                    work: LocalWorkBody::BuildProposal {
+                        parent_block_id: value.block_id,
+                        target_height: value
+                            .height
+                            .checked_add(1)
+                            .ok_or(EngineError::Arithmetic("Guppy block height"))?,
+                        max_tx_count: self
+                            .codec
+                            .context
+                            .genesis
+                            .consensus_critical_limits
+                            .max_transactions_per_block,
+                        max_block_bytes: self
+                            .codec
+                            .context
+                            .genesis
+                            .consensus_critical_limits
+                            .max_block_bytes,
+                    },
+                },
+            });
+            self.build = Some((slot, parent, value));
+        }
+        Ok(())
+    }
+    fn schedule(&mut self, transition: &mut EngineTransition) -> Result<(), EngineError> {
+        if self.next != self.scheduled {
+            if let Some((at, slot, voting, waking)) = self.next {
+                if waking {
+                    self.record_console(ConsoleEvent::WakeScheduled { slot, at });
+                }
+                transition.action_intents.push(EngineActionIntent::Direct {
+                    declared_object_refs: Vec::new(),
+                    body: CanonicalActionBody::Timer {
+                        timer: TimerOperation::Schedule {
+                            timer_kind: 1,
+                            timer_scope_borsh: encode(&(slot, voting, waking)).map_err(input)?,
+                            deadline_kind: DeadlineKind::Absolute,
+                            deadline_value_ms: if waking {
+                                at
+                            } else {
+                                at.checked_add(crate::params::CLOSED_MILLISECOND_MS).ok_or(
+                                    EngineError::Arithmetic("Guppy closed millisecond deadline"),
+                                )?
+                            },
+                        },
+                    },
+                });
+            }
+            self.scheduled = self.next;
+        }
+        Ok(())
+    }
+    fn request_fetch(
+        &mut self,
+        id: Hash32,
+        selector: SyncObjectSelector,
+        transition: &mut EngineTransition,
+    ) -> Result<(), EngineError> {
+        if self.fetches.contains_key(&id) || !sync_has_capacity(transition) {
+            return Ok(());
+        }
+        let subject = match selector {
+            SyncObjectSelector::Block { block_id } => WorkSubject::Block { block_id },
+            _ => WorkSubject::Object { object_id: id },
+        };
+        let authorization = self.authorization(subject)?;
+        let local_first = matches!(selector, SyncObjectSelector::Block { .. });
+        let peer = self
+            .codec
+            .domain()
+            .members
+            .iter()
+            .position(|m| (*m == self.local) == local_first)
+            .unwrap_or(0);
+        let retry_at = self
+            .codec
+            .params
+            .fetch_retry_at(self.now)
+            .ok_or(EngineError::Arithmetic("Guppy fetch retry"))?;
+        let fetch = Fetch {
+            selector,
+            authorization,
+            peer,
+            retry_at,
+        };
+        transition.action_intents.push(self.fetch_action(&fetch));
+        self.fetches.insert_discard(id, fetch);
+        Ok(())
+    }
+    fn fetch_action(&self, fetch: &Fetch) -> EngineActionIntent {
+        EngineActionIntent::Direct {
+            declared_object_refs: Vec::new(),
+            body: CanonicalActionBody::Sync {
+                recipient: self.codec.domain().members[fetch.peer],
+                selector: fetch.selector.clone(),
+                class: fetch.authorization.class,
+                subject: fetch.authorization.subject.clone(),
+                authorization_digest: fetch.authorization.authorization_digest,
+            },
+        }
+    }
+    fn retry_fetches(
+        &mut self,
+        now: u64,
+        transition: &mut EngineTransition,
+    ) -> Result<(), EngineError> {
+        if !self.protocol.awake() {
+            return Ok(());
+        }
+        let mut due = self
+            .fetches
+            .iter()
+            .filter_map(|(id, f)| (f.retry_at <= now).then_some((f.retry_at, *id)))
+            .collect::<Vec<_>>();
+        due.sort_unstable();
+        for (_, id) in due {
+            if !sync_has_capacity(transition) {
+                break;
+            }
+            let mut fetch = self.fetches.remove(&id).expect("due fetch");
+            fetch.peer = (fetch.peer + 1) % self.codec.domain().members.len();
+            fetch.authorization = self.authorization(fetch.authorization.subject.clone())?;
+            fetch.retry_at = self
+                .codec
+                .params
+                .fetch_retry_at(now)
+                .ok_or(EngineError::Arithmetic("Guppy fetch retry"))?;
+            transition.action_intents.push(self.fetch_action(&fetch));
+            self.fetches.insert_discard(id, fetch);
+        }
+        let validation_retry = (self.validations.len() < MAX_ACTIVE_VALIDATIONS)
+            .then(|| {
+                self.deferred_validations
+                    .iter()
+                    .next()
+                    .map(|((at, _), _)| *at)
+            })
+            .flatten();
+        let next = self
+            .fetches
+            .values()
+            .map(|f| f.retry_at)
+            .chain(validation_retry)
+            .min();
+        if next != self.fetch_timer {
+            if let Some(at) = next {
+                self.serial = self
+                    .serial
+                    .checked_add(1)
+                    .ok_or(EngineError::Arithmetic("Guppy fetch timer"))?;
+                transition.action_intents.push(timer(3, self.serial, at)?);
+            }
+            self.fetch_timer = next;
+        }
+        Ok(())
+    }
+    fn fetch_dependencies(&mut self, transition: &mut EngineTransition) -> Result<(), EngineError> {
+        if !self.protocol.awake() {
+            return Ok(());
+        }
+        for id in self.protocol.missing_blocks() {
+            self.request_fetch(
+                id,
+                SyncObjectSelector::ProtocolObject {
+                    protocol_object_kind: crate::BLOCK,
+                    object_id: id,
+                },
+                transition,
+            )?;
+        }
+        Ok(())
+    }
+    fn data_available(
+        &mut self,
+        now: u64,
+        selector: &SyncObjectSelector,
+        objects: &[consensus_api::AvailableObject],
+    ) -> Result<(), EngineError> {
+        let id = self
+            .fetches
+            .iter()
+            .find_map(|(id, f)| (&f.selector == selector).then_some(*id));
+        let Some(id) = id else {
+            return Ok(());
+        };
+        let limit = usize::try_from(
+            self.codec
+                .context
+                .genesis
+                .consensus_critical_limits
+                .max_sync_object_bytes,
+        )
+        .unwrap_or(usize::MAX);
+        match selector {
+            SyncObjectSelector::ProtocolObject {
+                object_id,
+                protocol_object_kind,
+            } if *protocol_object_kind == crate::BLOCK => {
+                let Some(object) = objects.iter().find(|o| {
+                    o.object_ref.object_id == *object_id
+                        && o.object_ref.object_kind == ActionObjectKind::ProtocolObject
+                }) else {
+                    return Ok(());
+                };
+                if self
+                    .codec
+                    .identify_protocol_object(*object_id, &object.canonical_bytes)
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let block: Block = decode(&object.canonical_bytes, limit).map_err(input)?;
+                self.fetches.remove_discard(&id);
+                self.apply_protocol(
+                    now,
+                    Event::Receive {
+                        payload: Payload::Block(block),
+                        arrival_ms: now,
+                    },
+                )?;
+            }
+            SyncObjectSelector::Block { block_id } => {
+                let Some(object) = objects
+                    .iter()
+                    .find(|o| o.object_ref == block_ref_for(*block_id))
+                else {
+                    return Ok(());
+                };
+                let block: FullBlock = decode(&object.canonical_bytes, limit).map_err(input)?;
+                block.validate().map_err(input)?;
+                if crypto::block_id(&block.header).map_err(input)? != *block_id
+                    || block.header.chain_id != self.codec.domain().chain_id
+                    || block.header.genesis_hash != self.codec.genesis_hash
+                    || block.header.epoch != self.codec.domain().epoch.0
+                {
+                    return Err(input("Guppy fetched header identity mismatch"));
+                }
+                self.headers.insert_discard(*block_id, block.header);
+                self.fetches.remove_discard(&id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn drive_delivery(&mut self, transition: &mut EngineTransition) -> Result<(), EngineError> {
+        if self.delivery.is_some() || !self.protocol.awake() {
+            return Ok(());
+        }
+        let Some(block) = self.deliveries.get(0).cloned() else {
+            return Ok(());
+        };
+        if block.value.parent_block_id != self.finalized.block_id
+            || self.finalized.height.checked_add(1) != Some(block.value.height)
+        {
+            return Err(EngineError::SafetyInvariant(
+                "Guppy application delivery is not a contiguous prefix".into(),
+            ));
+        }
+        let Some(header) = self.headers.get(&block.value.block_id).cloned() else {
+            self.request_fetch(
+                Hash32(block.value.block_id.0),
+                SyncObjectSelector::Block {
+                    block_id: block.value.block_id,
+                },
+                transition,
+            )?;
+            return Ok(());
+        };
+        if header.height != block.value.height
+            || header.parent_block_id != block.value.parent_block_id
+        {
+            return Err(input("Guppy finalized header projection"));
+        }
+        let decision = VerifiedDecisionCore {
+            chain_id: self.codec.domain().chain_id,
+            genesis_hash: self.codec.genesis_hash,
+            protocol_id: crate::PROTOCOL_ID,
+            epoch: self.codec.domain().epoch,
+            membership_hash: self.codec.domain().membership_hash,
+            consensus_position: ConsensusPosition {
+                position_kind: ConsensusPositionKind::Slot,
+                instance: 0,
+                index: block.value.height,
+            },
+            decision_value: DecisionValue::Block(block.value.clone()),
+        };
+        let delivery = DeliveryIntent {
+            protocol_objects: Vec::new(),
+            logical_deliveries: vec![DeliveryCore {
+                chain_id: decision.chain_id,
+                genesis_hash: decision.genesis_hash,
+                protocol_id: decision.protocol_id,
+                epoch: decision.epoch,
+                membership_hash: decision.membership_hash,
+                consensus_position: decision.consensus_position.clone(),
+                decision_identity: crypto::decision_identity(&decision).map_err(input)?,
+                decision_offset: 0,
+                delivered_value: DecisionValue::Block(block.value),
+            }],
+            decision_evidence: DecisionEvidence {
+                verified_decision_core: decision,
+                logical_ancestry_headers: vec![header],
+                native_proof_evidence: None,
+            },
+        };
+        delivery.validate().map_err(input)?;
+        self.delivery = Some(delivery.clone());
+        transition
+            .action_intents
+            .push(EngineActionIntent::DeliveryLogical { delivery });
+        Ok(())
+    }
+}
+
+fn block_ref_for(block_id: BlockId) -> ActionObjectRef {
+    ActionObjectRef {
+        object_kind: ActionObjectKind::RegularBlock,
+        object_id: Hash32(block_id.0),
+    }
+}
+
+// Per-turn publication budget, not a limit on retained dependencies or chain
+// length. Unpublished requests remain discoverable on the next completion/timer.
+fn sync_has_capacity(transition: &EngineTransition) -> bool {
+    transition
+        .action_intents
+        .iter()
+        .filter(|intent| {
+            matches!(
+                intent,
+                EngineActionIntent::Direct {
+                    body: CanonicalActionBody::Sync { .. },
+                    ..
+                }
+            )
+        })
+        .count()
+        < 4
+}
+fn timer(kind: u16, serial: u64, at: u64) -> Result<EngineActionIntent, EngineError> {
+    Ok(EngineActionIntent::Direct {
+        declared_object_refs: Vec::new(),
+        body: CanonicalActionBody::Timer {
+            timer: TimerOperation::Schedule {
+                timer_kind: kind,
+                timer_scope_borsh: encode(&serial).map_err(input)?,
+                deadline_kind: DeadlineKind::Absolute,
+                deadline_value_ms: at,
+            },
+        },
+    })
+}
+
+impl ConsensusEngine for Engine {
+    fn observes_validation_availability(&self) -> bool {
+        true
+    }
+
+    fn on_event_with_admission(
+        &mut self,
+        _event: EngineEvent,
+        _admit: &mut dyn FnMut(&EngineTransition, &[WorkAuthorization]) -> bool,
+    ) -> Result<Option<EngineTransition>, EngineError> {
+        Err(input("Guppy requires host event timestamps"))
+    }
+    fn on_event_with_timing(
+        &mut self,
+        event: EngineEvent,
+        timing: EngineEventTiming,
+        admit: &mut dyn FnMut(&EngineTransition, &[WorkAuthorization]) -> bool,
+    ) -> Result<Option<EngineTransition>, EngineError> {
+        let mut next = self.clone();
+        let transition = next.handle(event, timing)?;
+        transition.validate().map_err(input)?;
+        if !admit(&transition, &next.active_work_authorizations()) {
+            return Ok(None);
+        }
+        *self = next;
+        self.flush_console();
+        Ok(Some(transition))
+    }
+    fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
+        self.validations
+            .values()
+            .map(|(_, a)| a.clone())
+            .chain(self.fetches.values().map(|f| f.authorization.clone()))
+            .collect()
+    }
+    fn block_cache_roots(&self) -> Result<BTreeSet<BlockId>, EngineError> {
+        Ok(self
+            .protocol
+            .blocks()
+            .values()
+            .map(|b| b.value.block_id)
+            .chain(self.validations.values().map(|(b, _)| b.value.block_id))
+            .chain(
+                self.queued_validations
+                    .iter()
+                    .map(|(_, b)| b.value.block_id),
+            )
+            .chain(self.deferred_validations.values().map(|b| b.value.block_id))
+            .collect())
+    }
+    fn public_protocol_object(
+        &self,
+        kind: u16,
+        id: Hash32,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        if kind != crate::BLOCK {
+            return Ok(None);
+        }
+        self.protocol
+            .block(id)
+            .map(|b| encode(b).map_err(input))
+            .transpose()
+    }
+    fn status(&self) -> EngineStatus {
+        EngineStatus {
+            current_view: Some(self.protocol.slot()),
+            recovery_complete: self.protocol.participating(),
+        }
+    }
+    fn rebind_runtime(&mut self, runtime: EngineRuntimeContext) -> Result<(), EngineError> {
+        runtime.validate().map_err(input)?;
+        let observed = runtime
+            .absolute_schedule
+            .ok_or_else(|| input("Guppy needs a validated absolute schedule"))?;
+        if observed.schedule_origin_unix_ms != self.codec.params.schedule_origin_unix_ms
+            || observed.view_period_ms != self.codec.params.delta_ms * 2
+            || runtime.boot_id != self.runtime.boot_id
+        {
+            return Err(input("Guppy schedule/boot identity changed"));
+        }
+        self.runtime = runtime;
+        Ok(())
+    }
+}

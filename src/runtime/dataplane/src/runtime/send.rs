@@ -1,0 +1,764 @@
+//! Per-peer SEND scheduling.
+
+use super::{
+    ActionCompletion, Arc, BTreeMap, BTreeSet, CompletionDisposition, CoordinatorHandle,
+    EngineEventBody, HostHandle, LocalProtocolAuthenticator, MessageId, NodeId, P2pHandle,
+    P2pSendError, ProtocolFactory, ProtocolMessage, Result, SendPeerTask, TRANSPORT_ACKED,
+    TRANSPORT_QUEUED, TRANSPORT_RETRYABLE_FAILURE, TransportOutcome, VecDeque, anyhow, ensure,
+    external_event, require_applied, submit_local_with_backpressure,
+};
+use crate::ContentInsertError;
+use crate::peers::ProtocolSendReservation;
+
+#[derive(Clone)]
+pub(super) struct SendWorkerContext {
+    pub(super) host: HostHandle,
+    pub(super) local_auth: Arc<LocalProtocolAuthenticator>,
+    pub(super) p2p: P2pHandle,
+    pub(super) local_node_id: NodeId,
+    pub(super) coordinator: CoordinatorHandle,
+    pub(super) max_object_bytes: usize,
+    pub(super) control_send_reserve: usize,
+}
+
+pub(super) fn send_resident_capacity(fanout_burst: usize) -> Result<usize> {
+    fanout_burst
+        .checked_mul(super::LANE_SPOOL_MULTIPLIER)
+        .ok_or_else(|| anyhow!("consensus SEND spool capacity overflow"))
+}
+
+pub(super) async fn send_loop(
+    mut receiver: tokio::sync::mpsc::Receiver<SendPeerTask>,
+    factory: Arc<dyn ProtocolFactory>,
+    context: SendWorkerContext,
+    capacity: usize,
+    peer_count: usize,
+    transport_active_capacity: usize,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
+    let mut prepared: Option<runtime_transport::CanonicalProtocolSend> = None;
+    let mut queue: PeerSendQueue<(SendPeerTask, runtime_transport::CanonicalProtocolSend)> =
+        PeerSendQueue::new(
+            capacity,
+            peer_count,
+            transport_active_capacity,
+            context.control_send_reserve,
+        );
+    let mut workers = tokio::task::JoinSet::new();
+    let mut capacity_waiters = tokio::task::JoinSet::new();
+    let (worker_shutdown, _) = tokio::sync::watch::channel(false);
+    let mut reservation_blocked = BTreeSet::new();
+    let mut source_open = true;
+    let result = async {
+        loop {
+            while let Some((peer, (task, send), control)) =
+                queue.pop_ready(context.local_node_id, &reservation_blocked)
+            {
+                let reservation = if peer == context.local_node_id {
+                    None
+                } else {
+                    match context.p2p.reserve_protocol_send(peer, &send) {
+                        Ok(reservation) => Some(reservation),
+                        Err(P2pSendError::Transport(
+                            runtime_transport::TransportError::WouldBlock,
+                        )) => {
+                            queue.defer(peer, (task, send), control);
+                            if reservation_blocked.insert((peer, control)) {
+                                let p2p = context.p2p.clone();
+                                capacity_waiters.spawn(async move {
+                                    (
+                                        peer,
+                                        control,
+                                        p2p.wait_protocol_send_capacity(peer, control).await,
+                                    )
+                                });
+                            }
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                let context = context.clone();
+                let shutdown = worker_shutdown.subscribe();
+                workers.spawn(async move {
+                    (
+                        peer,
+                        control,
+                        send_one(context, task, send, reservation, shutdown).await,
+                    )
+                });
+            }
+            if !source_open && queue.is_empty() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                finished = workers.join_next(), if !workers.is_empty() => {
+                    let (peer, control, result) = finished.expect("active send worker")?;
+                    queue.complete(peer, control);
+                    result?;
+                }
+                available = capacity_waiters.join_next(), if !capacity_waiters.is_empty() => {
+                    let (peer, control, result) = available.expect("active SEND capacity waiter")?;
+                    result?;
+                    reservation_blocked.remove(&(peer, control));
+                }
+                task = receiver.recv(), if source_open => {
+                    let Some(task) = task else { source_open = false; continue; };
+                    if prepared.as_ref().is_none_or(|send| !send.shares_bytes(&task.message_core_borsh, &task.payload_borsh)) {
+                        prepared = Some(attach_proposal_sidecar(
+                            context.local_auth.prepare(
+                                Arc::clone(&task.message_core_borsh),
+                                Arc::clone(&task.payload_borsh),
+                                factory.verifier_bundle().codec(),
+                            )?,
+                            &task,
+                            &context.coordinator,
+                            context.max_object_bytes,
+                        ).await);
+                    }
+                    let prepared_send = prepared.as_ref().expect("prepared send");
+                    let control = task.recipient == context.local_node_id
+                        || prepared_send.uses_control_position();
+                    if !queue.can_accept(task.recipient, control) {
+                        // No reservation, content lease, or exact outbox ownership
+                        // exists yet. Complete this exact action as retryable so
+                        // its correlated message ID can advance the engine while
+                        // the saturated peer cannot consume another peer's share.
+                        context.host.complete_with_backpressure(ActionCompletion::SendPeer {
+                            ticket: task.context.ticket,
+                            outcome: TransportOutcome::new(TRANSPORT_RETRYABLE_FAILURE)
+                                .map_err(|_| anyhow!("invalid transport outcome"))?,
+                        }).await?;
+                        continue;
+                    }
+                    let send = prepared_send.clone();
+                    queue.push(task.recipient, (task, send), control);
+                }
+            }
+        }
+    }
+    .await;
+    // Capacity waiters own no action state and can be aborted directly. Exact
+    // outbox owners need cooperative cancellation so they can release their
+    // coordinator content leases after dropping their reservations.
+    capacity_waiters.shutdown().await;
+    let _ = worker_shutdown.send(true);
+    while workers.join_next().await.is_some() {}
+    result
+}
+
+pub(super) async fn attach_proposal_sidecar(
+    send: runtime_transport::CanonicalProtocolSend,
+    task: &SendPeerTask,
+    coordinator: &CoordinatorHandle,
+    max_object_bytes: usize,
+) -> runtime_transport::CanonicalProtocolSend {
+    let Some(object_ref) =
+        send.preferred_sidecar()
+            .or_else(|| {
+                task.context.declared_object_refs.iter().find(|reference| {
+                    reference.object_kind == types::ActionObjectKind::RegularBlock
+                })
+            })
+            .filter(|reference| task.context.declared_object_refs.contains(reference))
+            .cloned()
+    else {
+        return send;
+    };
+    let bytes = task
+        .context
+        .content_attachments
+        .iter()
+        .find(|attachment| {
+            attachment.object_kind == object_ref.object_kind
+                && attachment.object_id == object_ref.object_id
+        })
+        .map(|attachment| Arc::clone(&attachment.canonical_bytes));
+    let bytes = match bytes {
+        Some(bytes) => Some(bytes),
+        None => coordinator
+            .cached_block_content(
+                task.context.ticket.lifecycle_generation,
+                types::BlockId(object_ref.object_id.0),
+            )
+            .await
+            .ok()
+            .flatten(),
+    };
+    let Some(canonical_bytes) =
+        bytes.filter(|bytes| !bytes.is_empty() && bytes.len() <= max_object_bytes)
+    else {
+        return send;
+    };
+    send.with_sidecar(runtime_transport::ProtocolContentSidecar {
+        object_ref,
+        canonical_bytes,
+    })
+}
+
+pub(super) async fn send_one(
+    context: SendWorkerContext,
+    task: SendPeerTask,
+    send: runtime_transport::CanonicalProtocolSend,
+    reservation: Option<ProtocolSendReservation>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let SendWorkerContext {
+        host,
+        local_auth,
+        p2p,
+        local_node_id,
+        coordinator,
+        max_object_bytes: _,
+        control_send_reserve: _,
+    } = context;
+    let mut send = send;
+    let core = send.core();
+    ensure!(
+        core.sender == local_node_id,
+        "SEND core sender is not the local validator"
+    );
+    ensure!(
+        core.auth_kind as u8 == task.auth_kind,
+        "SEND authentication kind mismatch"
+    );
+    let expected_id = MessageId(task.message_id.0);
+    ensure!(send.message_id() == expected_id, "SEND message ID mismatch");
+    let leased_refs = match coordinator
+        .acquire_content(
+            task.context.ticket.lifecycle_generation,
+            Arc::clone(&task.context.content_attachments),
+            Arc::clone(&task.context.declared_object_refs),
+        )
+        .await
+    {
+        Ok(refs) => refs,
+        Err(error) if is_content_collision(&error) => {
+            send = send.without_sidecar();
+            Vec::new()
+        }
+        Err(error) => return Err(error),
+    };
+    task.context.mark_attachments_transferred();
+    if task.recipient == local_node_id {
+        let authenticated = local_auth.authenticate(&send)?;
+        ensure!(
+            authenticated.message_id == expected_id,
+            "authenticated self SEND message ID mismatch"
+        );
+        let ProtocolMessage {
+            message_id,
+            core,
+            payload_borsh,
+            auth_tag,
+        } = authenticated.message;
+        // Local proposals already own their verified execution and canonical bytes.
+        require_applied(
+            submit_local_with_backpressure(
+                &host,
+                external_event(
+                    task.context.ticket.lifecycle_generation,
+                    EngineEventBody::PeerMessage {
+                        sender: core.sender,
+                        message_id,
+                        core,
+                        payload_borsh,
+                        verified_auth_tag: auth_tag,
+                    },
+                ),
+            )
+            .await?,
+            "self protocol ingress",
+        )?;
+        let completion = host
+            .complete_with_backpressure(ActionCompletion::SendPeer {
+                ticket: task.context.ticket,
+                outcome: TransportOutcome::new(TRANSPORT_ACKED)
+                    .map_err(|_| anyhow!("invalid transport outcome"))?,
+            })
+            .await;
+        let release = coordinator
+            .release_content(task.context.ticket.lifecycle_generation, leased_refs)
+            .await;
+        completion?;
+        release?;
+        return Ok(());
+    }
+
+    let reservation =
+        reservation.ok_or_else(|| anyhow!("remote SEND is missing its FIFO reservation"))?;
+    let completion = host
+        .complete_with_backpressure(ActionCompletion::SendPeer {
+            ticket: task.context.ticket,
+            outcome: TransportOutcome::new(TRANSPORT_QUEUED)
+                .map_err(|_| anyhow!("invalid transport outcome"))?,
+        })
+        .await;
+    match completion {
+        Ok(CompletionDisposition::Applied) => {}
+        Ok(CompletionDisposition::StaleGeneration | CompletionDisposition::Retired) => {
+            drop(reservation);
+            coordinator
+                .release_content(task.context.ticket.lifecycle_generation, leased_refs)
+                .await?;
+            return Ok(());
+        }
+        Err(error) => {
+            drop(reservation);
+            let release = coordinator
+                .release_content(task.context.ticket.lifecycle_generation, leased_refs)
+                .await;
+            release?;
+            return Err(error.into());
+        }
+    }
+
+    let delivery: Result<()> = async {
+        loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Ok(()),
+                delivery = p2p.send_reserved_protocol(&reservation, &send) => match delivery {
+                    Ok(()) => return Ok(()),
+                    Err(P2pSendError::Transport(
+                        runtime_transport::TransportError::Limit(_)
+                        | runtime_transport::TransportError::Wire(_),
+                    )) if send.sidecar().is_some() => {
+                        send = send.without_sidecar();
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+    }
+    .await;
+    // ACK retirement frees the peer's exact window before any unrelated
+    // asynchronous content-cache release can delay the next SEND.
+    drop(reservation);
+    let release = coordinator
+        .release_content(task.context.ticket.lifecycle_generation, leased_refs)
+        .await;
+    delivery?;
+    release?;
+    Ok(())
+}
+
+struct PeerSendQueue<T> {
+    waiting: BTreeMap<NodeId, PeerWaiting<T>>,
+    active: BTreeMap<NodeId, PeerActive>,
+    resident: usize,
+    capacity: usize,
+    peer_resident_capacity: usize,
+    peer_non_control_resident_capacity: usize,
+    peer_active_capacity: usize,
+}
+
+struct PeerWaiting<T> {
+    entries: VecDeque<(T, bool)>,
+    non_control: usize,
+}
+
+impl<T> Default for PeerWaiting<T> {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            non_control: 0,
+        }
+    }
+}
+
+impl<T> PeerWaiting<T> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn push_back(&mut self, item: T, control: bool) {
+        self.entries.push_back((item, control));
+        if !control {
+            self.non_control += 1;
+        }
+    }
+
+    fn push_front(&mut self, item: T, control: bool) {
+        self.entries.push_front((item, control));
+        if !control {
+            self.non_control += 1;
+        }
+    }
+
+    fn remove(&mut self, index: usize) -> Option<(T, bool)> {
+        let (item, control) = self.entries.remove(index)?;
+        if !control {
+            self.non_control -= 1;
+        }
+        Some((item, control))
+    }
+}
+
+#[derive(Default)]
+struct PeerActive {
+    total: usize,
+    non_control: usize,
+}
+
+impl<T> PeerSendQueue<T> {
+    fn new(
+        capacity: usize,
+        peer_count: usize,
+        transport_active_capacity: usize,
+        progress_reserve: usize,
+    ) -> Self {
+        assert!(
+            transport_active_capacity > 0,
+            "transport SEND capacity must be positive"
+        );
+        let capacity = capacity.max(1);
+        let peer_resident_capacity = (capacity / peer_count.max(1)).max(1);
+        let peer_active_capacity = transport_active_capacity.min(peer_resident_capacity);
+        let resident_reserve = progress_reserve.min(peer_resident_capacity.saturating_sub(1));
+        Self {
+            waiting: BTreeMap::new(),
+            active: BTreeMap::new(),
+            resident: 0,
+            capacity,
+            peer_resident_capacity,
+            peer_non_control_resident_capacity: peer_resident_capacity - resident_reserve,
+            peer_active_capacity,
+        }
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.resident < self.capacity
+    }
+
+    fn is_empty(&self) -> bool {
+        self.resident == 0
+    }
+
+    fn peer_resident(&self, peer: NodeId) -> usize {
+        self.waiting.get(&peer).map_or(0, PeerWaiting::len)
+            + self.active.get(&peer).map_or(0, |active| active.total)
+    }
+
+    fn peer_non_control_resident(&self, peer: NodeId) -> usize {
+        self.waiting
+            .get(&peer)
+            .map_or(0, |waiting| waiting.non_control)
+            + self
+                .active
+                .get(&peer)
+                .map_or(0, |active| active.non_control)
+    }
+
+    fn can_accept(&self, peer: NodeId, control: bool) -> bool {
+        self.has_capacity()
+            && self.peer_resident(peer) < self.peer_resident_capacity
+            && (control
+                || self.peer_non_control_resident(peer) < self.peer_non_control_resident_capacity)
+    }
+
+    fn push(&mut self, peer: NodeId, item: T, control: bool) {
+        assert!(
+            self.can_accept(peer, control),
+            "SEND lane read requires peer capacity"
+        );
+        let waiting = self.waiting.entry(peer).or_default();
+        waiting.push_back(item, control);
+        self.resident += 1;
+    }
+
+    fn pop_ready(
+        &mut self,
+        local_node_id: NodeId,
+        reservation_blocked: &BTreeSet<(NodeId, bool)>,
+    ) -> Option<(NodeId, T, bool)> {
+        let (peer, index) = self.waiting.iter().find_map(|(peer, waiting)| {
+            let active_total = self.active.get(peer).map_or(0, |active| active.total);
+            let active_capacity = if *peer == local_node_id {
+                1
+            } else {
+                self.peer_active_capacity
+            };
+            if active_total >= active_capacity {
+                return None;
+            }
+            let front_control = waiting.entries.front().map(|(_, control)| *control)?;
+            if !reservation_blocked.contains(&(*peer, front_control)) {
+                return Some((*peer, 0));
+            }
+            if *peer == local_node_id
+                || front_control
+                || !reservation_blocked.contains(&(*peer, false))
+                || reservation_blocked.contains(&(*peer, true))
+            {
+                return None;
+            }
+            waiting
+                .entries
+                .iter()
+                .position(|(_, control)| *control)
+                .map(|index| (*peer, index))
+        })?;
+        let waiting = self.waiting.get_mut(&peer).expect("queued peer");
+        let (item, control) = waiting.remove(index).expect("ready peer SEND");
+        if waiting.is_empty() {
+            self.waiting.remove(&peer);
+        }
+        let active = self.active.entry(peer).or_default();
+        active.total += 1;
+        if !control {
+            active.non_control += 1;
+        }
+        Some((peer, item, control))
+    }
+
+    fn defer(&mut self, peer: NodeId, item: T, control: bool) {
+        self.finish_active(peer, control);
+        let waiting = self.waiting.entry(peer).or_default();
+        waiting.push_front(item, control);
+    }
+
+    fn complete(&mut self, peer: NodeId, control: bool) {
+        self.finish_active(peer, control);
+        self.resident -= 1;
+    }
+
+    fn finish_active(&mut self, peer: NodeId, control: bool) {
+        let active = self
+            .active
+            .get_mut(&peer)
+            .expect("completed SEND is active");
+        active.total -= 1;
+        if !control {
+            active.non_control -= 1;
+        }
+        if active.total == 0 {
+            self.active.remove(&peer);
+        }
+    }
+}
+
+fn is_content_collision(error: &anyhow::Error) -> bool {
+    let collision = ContentInsertError::Collision.to_string();
+    error.to_string() == collision || error.chain().any(|cause| cause.to_string() == collision)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeSet, ContentInsertError, NodeId, PeerSendQueue, send_resident_capacity};
+
+    #[test]
+    fn non_divisible_global_capacity_preserves_every_peers_resident_share() {
+        let mut queue = PeerSendQueue::new(10, 3, 8, 0);
+        let no_local_peer = NodeId(u32::MAX);
+        let blocked = BTreeSet::new();
+        assert_eq!(queue.peer_resident_capacity, 3);
+        assert_eq!(queue.peer_active_capacity, 3);
+        for sequence in 0..3 {
+            queue.push(NodeId(1), sequence, false);
+        }
+        assert!(!queue.can_accept(NodeId(1), false));
+        assert!(queue.can_accept(NodeId(2), false));
+        queue.push(NodeId(2), 20, false);
+        queue.push(NodeId(0), 30, false);
+        assert_eq!(
+            queue.pop_ready(no_local_peer, &blocked),
+            Some((NodeId(0), 30, false))
+        );
+        assert_eq!(
+            queue.pop_ready(no_local_peer, &blocked),
+            Some((NodeId(1), 0, false))
+        );
+        assert_eq!(
+            queue.pop_ready(no_local_peer, &blocked),
+            Some((NodeId(1), 1, false))
+        );
+        assert_eq!(
+            queue.pop_ready(no_local_peer, &blocked),
+            Some((NodeId(1), 2, false))
+        );
+        assert_eq!(
+            queue.pop_ready(no_local_peer, &blocked),
+            Some((NodeId(2), 20, false))
+        );
+        assert_eq!(queue.pop_ready(no_local_peer, &blocked), None);
+        assert_eq!(queue.peer_resident(NodeId(1)), 3);
+        queue.complete(NodeId(2), false);
+        queue.complete(NodeId(0), false);
+        queue.complete(NodeId(1), false);
+        queue.complete(NodeId(1), false);
+        queue.complete(NodeId(1), false);
+        assert!(queue.is_empty());
+        assert_eq!(queue.peer_resident(NodeId(1)), 0);
+    }
+
+    #[test]
+    fn zero_control_reserve_keeps_the_full_normal_send_capacity() {
+        let mut queue = PeerSendQueue::new(10, 2, 2, 0);
+        let no_local_peer = NodeId(u32::MAX);
+        let blocked = BTreeSet::new();
+        assert_eq!(queue.peer_resident_capacity, 5);
+        assert_eq!(queue.peer_non_control_resident_capacity, 5);
+        assert_eq!(queue.peer_active_capacity, 2);
+        for sequence in 0..5 {
+            queue.push(NodeId(1), sequence, false);
+        }
+        assert!(!queue.can_accept(NodeId(1), false));
+        assert_eq!(
+            queue.pop_ready(no_local_peer, &blocked),
+            Some((NodeId(1), 0, false))
+        );
+        assert_eq!(
+            queue.pop_ready(no_local_peer, &blocked),
+            Some((NodeId(1), 1, false))
+        );
+        assert_eq!(queue.pop_ready(no_local_peer, &blocked), None);
+        queue.complete(NodeId(1), false);
+        assert_eq!(
+            queue.pop_ready(no_local_peer, &blocked),
+            Some((NodeId(1), 2, false))
+        );
+    }
+
+    #[test]
+    fn control_reserve_changes_admission_without_changing_peer_fifo() {
+        let mut queue = PeerSendQueue::new(20, 2, 8, 4);
+        let no_local_peer = NodeId(u32::MAX);
+        let blocked = BTreeSet::new();
+        assert_eq!(queue.peer_resident_capacity, 10);
+        assert_eq!(queue.peer_non_control_resident_capacity, 6);
+        assert_eq!(queue.peer_active_capacity, 8);
+        for sequence in 0..6 {
+            queue.push(NodeId(1), sequence, false);
+        }
+        assert!(!queue.can_accept(NodeId(1), false));
+        assert!(queue.can_accept(NodeId(1), true));
+        queue.push(NodeId(1), 99, true);
+        for expected in 0..6 {
+            assert_eq!(
+                queue.pop_ready(no_local_peer, &blocked),
+                Some((NodeId(1), expected, false))
+            );
+        }
+        assert_eq!(
+            queue.pop_ready(no_local_peer, &blocked),
+            Some((NodeId(1), 99, true))
+        );
+        assert_eq!(queue.pop_ready(no_local_peer, &blocked), None);
+    }
+
+    #[test]
+    fn self_send_remains_serial_without_remote_ack_reservations() {
+        let local = NodeId(1);
+        let mut queue = PeerSendQueue::new(2, 1, 1, 0);
+        let blocked = BTreeSet::new();
+        assert_eq!(queue.peer_non_control_resident_capacity, 2);
+        queue.push(local, 1, true);
+        queue.push(local, 2, true);
+        assert_eq!(queue.pop_ready(local, &blocked), Some((local, 1, true)));
+        assert_eq!(queue.pop_ready(local, &blocked), None);
+        queue.complete(local, true);
+        assert_eq!(queue.pop_ready(local, &blocked), Some((local, 2, true)));
+    }
+
+    #[test]
+    fn reservation_backpressure_allows_control_then_resumes_normal_fifo() {
+        let peer = NodeId(1);
+        let other_peer = NodeId(2);
+        let local = NodeId(9);
+        let mut queue = PeerSendQueue::new(20, 2, 8, 4);
+        let mut blocked = BTreeSet::new();
+        queue.push(peer, 1, false);
+        queue.push(peer, 2, false);
+        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 1, false)));
+        queue.defer(peer, 1, false);
+        blocked.insert((peer, false));
+
+        queue.push(peer, 3, true);
+        queue.push(peer, 4, true);
+        queue.push(other_peer, 20, false);
+        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 3, true)));
+        queue.complete(peer, true);
+        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 4, true)));
+        queue.complete(peer, true);
+        assert_eq!(
+            queue.pop_ready(local, &blocked),
+            Some((other_peer, 20, false))
+        );
+        queue.complete(other_peer, false);
+        assert_eq!(queue.pop_ready(local, &blocked), None);
+
+        blocked.remove(&(peer, false));
+        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 1, false)));
+        queue.complete(peer, false);
+        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 2, false)));
+        queue.complete(peer, false);
+        assert_eq!(queue.pop_ready(local, &blocked), None);
+    }
+
+    #[test]
+    fn reservation_backpressure_without_control_keeps_the_peer_blocked() {
+        let peer = NodeId(1);
+        let local = NodeId(9);
+        let mut queue = PeerSendQueue::new(10, 1, 4, 1);
+        let mut blocked = BTreeSet::new();
+        queue.push(peer, 1, false);
+        queue.push(peer, 2, false);
+        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 1, false)));
+        queue.defer(peer, 1, false);
+        blocked.insert((peer, false));
+
+        assert_eq!(queue.pop_ready(local, &blocked), None);
+        blocked.remove(&(peer, false));
+        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 1, false)));
+        queue.complete(peer, false);
+        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 2, false)));
+    }
+
+    fn retryable_actions_for_burst(sends_per_peer: &[usize]) -> usize {
+        let fanout_burst = sends_per_peer.iter().sum();
+        let capacity = send_resident_capacity(fanout_burst).unwrap();
+        let committee_n = sends_per_peer.len();
+        let mut queue = PeerSendQueue::new(capacity, committee_n, 128, committee_n);
+        let mut retryable = 0;
+        for (peer, sends) in sends_per_peer.iter().copied().enumerate() {
+            for sequence in 0..sends {
+                let peer = NodeId(u32::try_from(peer).unwrap());
+                if queue.can_accept(peer, false) {
+                    queue.push(peer, sequence, false);
+                } else {
+                    retryable += 1;
+                }
+            }
+        }
+        retryable
+    }
+
+    #[test]
+    fn send_spool_headroom_accepts_balanced_and_uneven_bursts() {
+        for sends_per_peer in [[128; 4], [6, 5, 5, 5]] {
+            assert_eq!(retryable_actions_for_burst(&sends_per_peer), 0);
+        }
+    }
+
+    #[test]
+    fn content_collision_is_not_a_lane_fault() {
+        assert!(super::is_content_collision(&::anyhow::anyhow!(
+            ContentInsertError::Collision
+        )));
+        assert!(super::is_content_collision(&::anyhow::anyhow!(
+            "one object reference resolved to different bytes"
+        )));
+        assert!(!super::is_content_collision(&::anyhow::anyhow!(
+            ContentInsertError::Capacity
+        )));
+    }
+}

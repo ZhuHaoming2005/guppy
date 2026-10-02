@@ -1,0 +1,20 @@
+[package]
+name = "execution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+borsh.workspace = true
+crypto = { path = "../../core/crypto" }
+state-tree = { path = "../state-tree" }
+thiserror.workspace = true
+types = { path = "../../core/types" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

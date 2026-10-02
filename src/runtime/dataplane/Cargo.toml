@@ -1,0 +1,39 @@
+[package]
+name = "dataplane"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+performance = []
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+borsh.workspace = true
+consensus-api = { path = "../../consensus/api" }
+crypto = { path = "../../core/crypto" }
+execution = { path = "../execution" }
+hex.workspace = true
+rusqlite.workspace = true
+runtime-host = { path = "../host" }
+runtime-transport = { path = "../transport" }
+serde.workspace = true
+store = { path = "../store" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+types = { path = "../../core/types" }
+
+[dev-dependencies]
+consensus-registry = { path = "../../consensus/registry", features = ["all-protocols"] }
+runtime-transport = { path = "../transport", features = ["test-support"] }
+serde_json.workspace = true
+toml.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,537 @@
+openapi: 3.1.0
+info:
+  title: GUPPY lightweight node API
+  version: current
+  description: >-
+    Core batch data-plane and minimal sleepy-protocol lifecycle API. Hashes are
+    64 lowercase hexadecimal characters without a prefix; u64 and u128 values
+    are canonical decimal strings. The surface is intentionally limited to
+    direct core-data requests and lifecycle control.
+servers:
+  - url: http://127.0.0.1:8080
+
+paths:
+  /health/live:
+    get:
+      operationId: getLiveness
+      responses:
+        '200':
+          description: The node process is live.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LiveHealthResponse' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+
+  /health/ready:
+    get:
+      operationId: getReadiness
+      responses:
+        '200':
+          description: The core data plane is ready.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReadyHealthResponse' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+
+  /node:
+    get:
+      operationId: getNodeSummary
+      responses:
+        '200':
+          description: Compact node, mode, and consensus identity summary.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NodeResponse' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+        '500': { $ref: '#/components/responses/Error' }
+
+  /transactions/batch:
+    post:
+      operationId: submitTransactionBatch
+      description: >-
+        Primary admission endpoint. The complete bounded batch is offered to
+        the admission queue as one unit; the server rejects overload instead
+        of growing the queue. Request bodies must finish arriving within five
+        seconds; this deadline does not cancel an admitted operation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubmitTransactionBatch' }
+      responses:
+        '200':
+          description: Request decoding succeeded; each item has its own outcome.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdmissionBatchResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '408': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+        '500': { $ref: '#/components/responses/Error' }
+
+  /transactions:
+    post:
+      operationId: submitTransaction
+      description: >-
+        Convenience wrapper that submits a one-item batch. Request bodies must
+        finish arriving within five seconds; this deadline does not cancel an
+        admitted operation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubmitTransaction' }
+      responses:
+        '200':
+          description: The byte-identical transaction is already known.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdmissionResponse' }
+        '202':
+          description: The transaction was accepted by the bounded admission queue.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdmissionResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '408': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+        '500': { $ref: '#/components/responses/Error' }
+
+  /transactions/{tx_id}:
+    get:
+      operationId: getTransaction
+      parameters:
+        - $ref: '#/components/parameters/TxId'
+      responses:
+        '200':
+          description: Transaction state and an on-demand signed receipt for finalized data.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+        '500': { $ref: '#/components/responses/Error' }
+
+  /accounts/{address}:
+    get:
+      operationId: getAccount
+      parameters:
+        - $ref: '#/components/parameters/Address'
+      responses:
+        '200':
+          description: Latest finalized account state.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+        '500': { $ref: '#/components/responses/Error' }
+
+  /chain:
+    get:
+      operationId: getFinalizedChain
+      description: Returns a bounded, height-ascending suffix of the finalized chain.
+      parameters:
+        - $ref: '#/components/parameters/ChainLimit'
+      responses:
+        '200':
+          description: Compact finalized-chain projection.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChainResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+        '500': { $ref: '#/components/responses/Error' }
+
+  /admin/lifecycle:
+    get:
+      operationId: getLifecycle
+      responses:
+        '200':
+          description: Current lifecycle state.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LifecycleResponse' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+        '500': { $ref: '#/components/responses/Error' }
+
+  /admin/lifecycle/sleep:
+    post:
+      operationId: sleepNode
+      description: >-
+        Requests the real sleepy-protocol lifecycle transition to sleep. This
+        operation has no request body.
+      responses:
+        '200':
+          description: Updated lifecycle state.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LifecycleResponse' }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+        '500': { $ref: '#/components/responses/Error' }
+
+  /admin/lifecycle/wake:
+    post:
+      operationId: wakeNode
+      description: >-
+        Requests wake and protocol-defined recovery before ordinary voting.
+        This operation has no request body.
+      responses:
+        '200':
+          description: Updated lifecycle state.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LifecycleResponse' }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+        '500': { $ref: '#/components/responses/Error' }
+
+  /admin/shutdown:
+    post:
+      operationId: shutdownNode
+      description: Requests process shutdown without a request body.
+      responses:
+        '200':
+          description: Updated lifecycle state after accepting shutdown.
+          headers:
+            x-request-id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LifecycleResponse' }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Overloaded' }
+        '503': { $ref: '#/components/responses/RetryableError' }
+        '500': { $ref: '#/components/responses/Error' }
+
+components:
+  headers:
+    RequestId:
+      description: Request correlation identifier.
+      schema: { $ref: '#/components/schemas/RequestId' }
+
+  parameters:
+    TxId:
+      name: tx_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Hash32' }
+    Address:
+      name: address
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Hash32' }
+    ChainLimit:
+      name: limit
+      in: query
+      description: Maximum number of finalized blocks returned by this request.
+      schema: { type: integer, minimum: 1, maximum: 10000, default: 128 }
+  responses:
+    Error:
+      description: Non-retryable request or internal error.
+      headers:
+        x-request-id: { $ref: '#/components/headers/RequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    RetryableError:
+      description: Temporarily unavailable; the request may be retried.
+      headers:
+        x-request-id: { $ref: '#/components/headers/RequestId' }
+        Retry-After:
+          description: Minimum suggested retry delay in seconds.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Overloaded:
+      description: A bounded admission or HTTP concurrency queue is full.
+      headers:
+        x-request-id: { $ref: '#/components/headers/RequestId' }
+        Retry-After:
+          description: Minimum suggested retry delay in seconds.
+          required: true
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema:
+            allOf:
+              - { $ref: '#/components/schemas/ErrorEnvelope' }
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code: { type: string, enum: [QUEUE_FULL, REQUEST_LIMIT] }
+
+  schemas:
+    RequestId:
+      type: string
+      format: uuid
+    Hash32:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+    HexBytes:
+      type: string
+      minLength: 2
+      pattern: '^([0-9a-f]{2})+$'
+    U64String:
+      type: string
+      pattern: '^(0|[1-9][0-9]*)$'
+    U128String:
+      type: string
+      pattern: '^(0|[1-9][0-9]*)$'
+
+    LiveHealthResponse:
+      type: object
+      additionalProperties: false
+      required: [request_id, status]
+      properties:
+        request_id: { $ref: '#/components/schemas/RequestId' }
+        status: { const: LIVE }
+    ReadyHealthResponse:
+      type: object
+      additionalProperties: false
+      required: [request_id, status]
+      properties:
+        request_id: { $ref: '#/components/schemas/RequestId' }
+        status: { const: READY }
+
+    NodeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - request_id
+        - node_id
+        - mode
+        - lifecycle
+        - ready
+        - chain_id
+        - genesis_hash
+        - membership_hash
+        - protocol_id
+        - epoch
+        - current_view
+        - finalized_height
+        - snapshot_accounts
+      properties:
+        request_id: { $ref: '#/components/schemas/RequestId' }
+        node_id: { type: integer, minimum: 0, maximum: 4294967295 }
+        mode: { type: string, enum: [DEFAULT, DEBUG, PERFORMANCE] }
+        lifecycle: { $ref: '#/components/schemas/LifecycleState' }
+        ready: { type: boolean }
+        chain_id: { $ref: '#/components/schemas/Hash32' }
+        genesis_hash: { $ref: '#/components/schemas/Hash32' }
+        membership_hash: { $ref: '#/components/schemas/Hash32' }
+        protocol_id: { type: integer, minimum: 1, maximum: 65535 }
+        epoch: { $ref: '#/components/schemas/U64String' }
+        current_view:
+          oneOf:
+            - { $ref: '#/components/schemas/U64String' }
+            - { type: 'null' }
+        finalized_height:
+          oneOf:
+            - { $ref: '#/components/schemas/U64String' }
+            - { type: 'null' }
+        snapshot_accounts: { $ref: '#/components/schemas/U64String' }
+
+    SubmitTransaction:
+      type: object
+      additionalProperties: false
+      required: [transaction_borsh]
+      properties:
+        transaction_borsh: { $ref: '#/components/schemas/HexBytes' }
+    SubmitTransactionBatch:
+      type: object
+      additionalProperties: false
+      required: [transactions]
+      properties:
+        transactions:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/SubmitTransaction' }
+
+    AdmissionResponse:
+      type: object
+      additionalProperties: false
+      required: [request_id, tx_id, result]
+      properties:
+        request_id: { $ref: '#/components/schemas/RequestId' }
+        tx_id: { $ref: '#/components/schemas/Hash32' }
+        result: { type: string, enum: [ADMITTED, DUPLICATE] }
+    AdmissionBatchResponse:
+      type: object
+      additionalProperties: false
+      required: [request_id, results]
+      properties:
+        request_id: { $ref: '#/components/schemas/RequestId' }
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/AdmissionBatchItem' }
+    BatchAdmissionResponse:
+      type: object
+      additionalProperties: false
+      required: [tx_id, result]
+      properties:
+        tx_id: { $ref: '#/components/schemas/Hash32' }
+        result: { type: string, enum: [ADMITTED, DUPLICATE] }
+    AdmissionBatchItem:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [index, http_status, result]
+          properties:
+            index: { type: integer, minimum: 0 }
+            http_status: { type: integer, enum: [200, 202] }
+            result: { $ref: '#/components/schemas/BatchAdmissionResponse' }
+        - type: object
+          additionalProperties: false
+          required: [index, http_status, error]
+          properties:
+            index: { type: integer, minimum: 0 }
+            http_status: { type: integer, const: 422 }
+            error: { $ref: '#/components/schemas/ErrorBody' }
+
+    TransactionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [request_id, tx_id, state, finalized_height, resolved_receipt_set]
+      properties:
+        request_id: { $ref: '#/components/schemas/RequestId' }
+        tx_id: { $ref: '#/components/schemas/Hash32' }
+        state:
+          type: string
+          enum: [ADMITTED, PENDING, FINALIZED, EXPIRED, CONFLICTED]
+        finalized_height:
+          oneOf:
+            - { $ref: '#/components/schemas/U64String' }
+            - { type: 'null' }
+        resolved_receipt_set:
+          $ref: './resolved-receipt-set.schema.json'
+
+    AccountResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [request_id, address, balance, next_nonce, updated_height]
+      properties:
+        request_id: { $ref: '#/components/schemas/RequestId' }
+        address: { $ref: '#/components/schemas/Hash32' }
+        balance: { $ref: '#/components/schemas/U128String' }
+        next_nonce: { $ref: '#/components/schemas/U64String' }
+        updated_height: { $ref: '#/components/schemas/U64String' }
+
+    ChainResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [node_id, finalized_height, finalized_block_id, blocks]
+      properties:
+        node_id: { type: integer, minimum: 0, maximum: 4294967295 }
+        finalized_height: { $ref: '#/components/schemas/U64String' }
+        finalized_block_id: { $ref: '#/components/schemas/Hash32' }
+        blocks:
+          type: array
+          items: { $ref: '#/components/schemas/FinalizedBlock' }
+    FinalizedBlock:
+      type: object
+      additionalProperties: false
+      required: [block_id, parent_block_id, height, finalized, spends]
+      properties:
+        block_id: { $ref: '#/components/schemas/Hash32' }
+        parent_block_id:
+          oneOf:
+            - { $ref: '#/components/schemas/Hash32' }
+            - { type: 'null' }
+        height: { $ref: '#/components/schemas/U64String' }
+        finalized: { type: boolean, const: true }
+        spends:
+          type: array
+          items: { $ref: '#/components/schemas/CompactSpend' }
+    CompactSpend:
+      type: object
+      additionalProperties: false
+      required: [tx_id, sender, nonce]
+      properties:
+        tx_id: { $ref: '#/components/schemas/Hash32' }
+        sender: { $ref: '#/components/schemas/Hash32' }
+        nonce: { $ref: '#/components/schemas/U64String' }
+
+    LifecycleState:
+      type: string
+      enum:
+        - AWAKE
+        - ASLEEP
+        - RECOVERING
+        - SHUTTING_DOWN
+    LifecycleResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [request_id, lifecycle, lifecycle_generation, ready]
+      properties:
+        request_id: { $ref: '#/components/schemas/RequestId' }
+        lifecycle: { $ref: '#/components/schemas/LifecycleState' }
+        lifecycle_generation: { $ref: '#/components/schemas/U64String' }
+        ready: { type: boolean }
+
+    ErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [request_id, error]
+      properties:
+        request_id: { $ref: '#/components/schemas/RequestId' }
+        error: { $ref: '#/components/schemas/ErrorBody' }
+    ErrorBody:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: { type: string, minLength: 1 }
+        message: { type: string, minLength: 1 }

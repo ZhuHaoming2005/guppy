@@ -1,0 +1,33 @@
+{
+  "name": "guppy",
+  "label": "Guppy",
+  "protocol_id": 7,
+  "sleepy": true,
+  "sleep_bound_s": 1,
+  "committee": { "faults": 2, "sleeps": 1, "constant": 1 },
+  "parameters": {
+    "delta_ms": "500",
+    "confirmation_depth": "64",
+    "schedule_origin_unix_ms": "1"
+  },
+  "threshold_quorum": {
+    "source": "node_count",
+    "add_sources": ["faults"],
+    "add": 1,
+    "ceil_divide": 2
+  },
+  "max_sleepers": {
+    "source": "node_count",
+    "subtract": ["faults", "faults"],
+    "add": -1
+  },
+  "certificate_scheme": "individual-bls12-381-signatures",
+  "absolute_timing": {
+    "valid_for_ms": 86400000,
+    "max_clock_error_ms": 1,
+    "timer_resolution_ms": 1,
+    "measurement_uncertainty_ms": 0,
+    "max_network_delay_ms": 100,
+    "max_local_path_delay_ms": 100
+  }
+}

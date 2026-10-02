@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://guppy.invalid/schema/chain-graph.json",
+  "title": "Lightweight finalized-chain graph projection",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["nodes", "edges"],
+  "properties": {
+    "nodes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/node" }
+    },
+    "edges": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/edge" }
+    }
+  },
+  "$defs": {
+    "hash32": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "u64": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$"
+    },
+    "spend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx_id", "sender", "nonce"],
+      "properties": {
+        "tx_id": { "$ref": "#/$defs/hash32" },
+        "sender": { "$ref": "#/$defs/hash32" },
+        "nonce": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "block_id",
+        "parent_block_id",
+        "height",
+        "finalized",
+        "source_states",
+        "spends"
+      ],
+      "properties": {
+        "block_id": { "$ref": "#/$defs/hash32" },
+        "parent_block_id": {
+          "oneOf": [
+            { "$ref": "#/$defs/hash32" },
+            { "type": "null" }
+          ]
+        },
+        "height": { "$ref": "#/$defs/u64" },
+        "finalized": { "type": "boolean" },
+        "source_states": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/sourceState" }
+        },
+        "spends": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/spend" }
+        }
+      }
+    },
+    "sourceState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoint", "finalized"],
+      "properties": {
+        "endpoint": { "type": "string", "minLength": 1 },
+        "finalized": { "type": "boolean" }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["child", "parent", "parent_in_window"],
+      "properties": {
+        "child": { "$ref": "#/$defs/hash32" },
+        "parent": { "$ref": "#/$defs/hash32" },
+        "parent_in_window": { "type": "boolean" }
+      }
+    }
+  }
+}

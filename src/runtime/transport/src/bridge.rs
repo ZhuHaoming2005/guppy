@@ -1,0 +1,1068 @@
+//! Minimal established-peer router over the authenticated mTLS adapter.
+
+use std::{
+    collections::VecDeque,
+    io::{Error as IoError, ErrorKind},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use consensus_api::ProtocolCodec;
+use prost::Message;
+use thiserror::Error;
+use tokio::{
+    sync::{Notify, oneshot},
+    task::JoinHandle,
+};
+use types::{GenesisContext, Hash32, MessageAck, NodeId, SessionId, TxGossipResult};
+use wire::{ConnectionBody, ConnectionFrame, ConnectionPhase, SessionBody};
+
+use crate::{
+    AcceptedInbound, AuthenticatedFrameTransport, CanonicalProtocolSend, ControlEvent,
+    DeferredTransactionCandidates, EstablishedHandshake, EstablishedSession, InboundEvent,
+    PeerOutboundReceiver, PeerOutboundSender, SessionAuthenticator, StartupIgnore,
+    StartupIgnoreDecision, SyncAuthenticator, SyncEvent, TransactionBatchLimits, TransportError,
+    control_body, peer_outbound_queue, transaction_batch_body, transaction_result_batch_body,
+};
+
+const FRAME_WRITE_BASE_TIMEOUT: Duration = Duration::from_secs(5);
+const FRAME_WRITE_MAX_TIMEOUT: Duration = Duration::from_secs(30);
+const FRAME_WRITE_MIN_BYTES_PER_SECOND: usize = 64 * 1024;
+
+struct ProtocolDispatchQueue {
+    capacity: usize,
+    state: Mutex<ProtocolDispatchState>,
+    ready: Notify,
+}
+
+#[derive(Default)]
+struct ProtocolDispatchState {
+    closed: bool,
+    resident: usize,
+    waiting: VecDeque<InboundEvent>,
+}
+
+impl ProtocolDispatchQueue {
+    fn new(capacity: usize) -> Self {
+        debug_assert!(capacity > 0);
+        Self {
+            capacity,
+            state: Mutex::new(ProtocolDispatchState::default()),
+            ready: Notify::new(),
+        }
+    }
+
+    fn try_push(&self, event: InboundEvent) -> Result<(), TransportError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return Err(TransportError::QueueClosed);
+        }
+        if state.resident == self.capacity {
+            return Err(TransportError::QueueFull);
+        }
+        state.waiting.push_back(event);
+        state.resident += 1;
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    async fn pop_ready(&self) -> Option<InboundEvent> {
+        loop {
+            let notified = self.ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (ready, closed) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (state.waiting.pop_front(), state.closed)
+            };
+            if let Some(ready) = ready {
+                return Some(ready);
+            }
+            if closed {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    fn complete(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.resident = state
+            .resident
+            .checked_sub(1)
+            .expect("active protocol event is resident");
+    }
+
+    fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        drop(state);
+        self.ready.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod protocol_dispatch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn protocol_fifo_counts_active_and_waiting_against_the_resident_bound() {
+        let dispatch = Arc::new(ProtocolDispatchQueue::new(4));
+        for index in 1..=4 {
+            dispatch
+                .try_push(InboundEvent::Control(ControlEvent::Ping(types::Ping {
+                    nonce: index,
+                })))
+                .unwrap();
+        }
+        let first = dispatch.pop_ready().await.unwrap();
+        assert!(matches!(
+            first,
+            InboundEvent::Control(ControlEvent::Ping(types::Ping { nonce: 1 }))
+        ));
+        assert!(matches!(
+            dispatch.try_push(InboundEvent::Control(ControlEvent::Ping(types::Ping {
+                nonce: 5
+            })),),
+            Err(TransportError::QueueFull)
+        ));
+        dispatch.complete();
+        dispatch
+            .try_push(InboundEvent::Control(ControlEvent::Ping(types::Ping {
+                nonce: 5,
+            })))
+            .unwrap();
+        for expected in 2..=5 {
+            assert!(matches!(
+                dispatch.pop_ready().await.unwrap(),
+                InboundEvent::Control(ControlEvent::Ping(types::Ping { nonce }))
+                    if nonce == expected
+            ));
+            dispatch.complete();
+        }
+        dispatch.close();
+        assert!(dispatch.pop_ready().await.is_none());
+    }
+}
+
+/// Shared owner of the protocol-independent strict codec selected by the
+/// dynamic registry.
+pub trait ProtocolCodecProvider: Send + Sync + 'static {
+    /// Borrows the immutable strict codec.
+    fn codec(&self) -> &dyn ProtocolCodec;
+}
+
+impl<T> ProtocolCodecProvider for T
+where
+    T: ProtocolCodec + 'static,
+{
+    fn codec(&self) -> &dyn ProtocolCodec {
+        self
+    }
+}
+
+/// A bounded host-facing sink for fully validated established-session input.
+///
+/// Implementations normally route protocol input to the consensus host and
+/// transaction candidates to the admission pool. A sink rejection or protocol
+/// dispatch saturation is terminal for the peer session, so authenticated
+/// protocol input is never silently discarded.
+#[async_trait]
+pub trait PeerIngress: Send + Sync + 'static {
+    /// Accepts one authenticated event. Protocol input and transaction
+    /// candidates use separate FIFOs, while control and synchronization stay
+    /// ordered on the reader without waiting for either.
+    async fn accept(
+        &self,
+        remote_node_id: NodeId,
+        session_id: SessionId,
+        event: InboundEvent,
+    ) -> Result<(), PeerIngressError>;
+
+    /// Observes a terminal reader, writer, or host-ingress failure.
+    async fn disconnected(&self, _remote_node_id: NodeId) {}
+}
+
+/// A host-ingress rejection which terminates the associated peer session.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+#[error("peer ingress rejected input: {0}")]
+pub struct PeerIngressError(pub &'static str);
+
+/// Immutable construction inputs for one already-handshaken peer session.
+pub struct PeerSessionConfig {
+    /// Trusted chain and committee domain.
+    pub genesis: Arc<GenesisContext>,
+    /// Result of the four-step signed handshake on this same TLS stream.
+    pub handshake: EstablishedHandshake,
+    /// Protocol authenticator bound to the same local and remote identities.
+    pub authenticator: SessionAuthenticator,
+    /// Selected protocol's strict opaque codec.
+    pub codec: Arc<dyn ProtocolCodecProvider>,
+    /// Transaction coalescing limits.
+    pub transaction_batch_limits: TransactionBatchLimits,
+    /// Maximum complete frame bytes enforced by the TLS adapter.
+    pub max_frame_bytes: usize,
+    /// Total per-peer outbound frame capacity, divided into reserved priority,
+    /// synchronization and transaction-data lanes.
+    pub outbound_queue_bound: usize,
+    /// Local exact-SEND ACK window and authenticated protocol resident bound.
+    /// One FIFO worker drains this complete window; excess input terminates the
+    /// session without an admission ACK.
+    pub max_pending_protocol_sends_per_peer: usize,
+    /// Shared node-wide Debug startup filter. Normal operation uses
+    /// `StartupIgnore::default()`.
+    pub startup_ignore: StartupIgnore,
+}
+
+impl core::fmt::Debug for PeerSessionConfig {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PeerSessionConfig")
+            .field("handshake", &self.handshake)
+            .field("transaction_batch_limits", &self.transaction_batch_limits)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("outbound_queue_bound", &self.outbound_queue_bound)
+            .field(
+                "max_pending_protocol_sends_per_peer",
+                &self.max_pending_protocol_sends_per_peer,
+            )
+            .field("startup_ignore", &self.startup_ignore)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Cloneable, non-blocking sender for one authenticated remote peer.
+#[derive(Clone)]
+pub struct RemotePeerSender {
+    remote_node_id: NodeId,
+    session_id: SessionId,
+    queue: PeerOutboundSender,
+    authenticator: SessionAuthenticator,
+    max_transaction_bytes: usize,
+    max_transaction_results: usize,
+    transaction_batch_limits: TransactionBatchLimits,
+    sync_authenticator: SyncAuthenticator,
+    ready: Arc<AtomicBool>,
+    protocol_writes: Arc<FrameWriteTracker>,
+    candidate_writes: Arc<FrameWriteTracker>,
+    sync_writes: Arc<FrameWriteTracker>,
+}
+
+/// Session-bound proof that one queued frame reached the authenticated stream
+/// writer.
+///
+/// Queue admission alone never completes the receipt. The receipt resolves as
+/// written only after the TLS write and flush finish; session teardown resolves
+/// every remaining receipt as closed.
+#[derive(Clone)]
+pub struct FrameWriteReceipt {
+    token: u64,
+    completed: Arc<Notify>,
+    tracker: Arc<FrameWriteTracker>,
+}
+
+impl core::fmt::Debug for FrameWriteReceipt {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("FrameWriteReceipt")
+            .field("token", &self.token)
+            .field("written", &self.is_written())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FrameWriteReceipt {
+    /// Whether the unique session writer completed this frame's TLS write and
+    /// flush. Queue admission alone never makes a receipt complete.
+    #[must_use]
+    pub fn is_written(&self) -> bool {
+        self.tracker.completed.load(Ordering::Acquire) >= self.token
+    }
+
+    /// Waits until the frame is written or its authenticated session ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns `QueueClosed` when the session ends before this frame is fully
+    /// written and flushed.
+    pub async fn wait_for_write(&self) -> Result<(), TransportError> {
+        loop {
+            let completed = self.completed.notified();
+            let closed = self.tracker.closed_changed.notified();
+            tokio::pin!(completed, closed);
+            completed.as_mut().enable();
+            closed.as_mut().enable();
+            if self.is_written() {
+                return Ok(());
+            }
+            if self.tracker.closed.load(Ordering::Acquire) {
+                return Err(TransportError::QueueClosed);
+            }
+            tokio::select! {
+                () = completed => {}
+                () = closed => {}
+            }
+        }
+    }
+
+    /// Waits for the authenticated session that owned this receipt to end.
+    pub async fn wait_for_session_close(&self) {
+        loop {
+            let closed = self.tracker.closed_changed.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if self.tracker.closed.load(Ordering::Acquire) {
+                return;
+            }
+            closed.await;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FrameWriteTracker {
+    state: Mutex<FrameWriteState>,
+    completed: AtomicU64,
+    closed: AtomicBool,
+    closed_changed: Notify,
+}
+
+#[derive(Debug)]
+struct FrameWriteState {
+    next_token: u64,
+    pending: VecDeque<(u64, Arc<Notify>)>,
+}
+
+impl FrameWriteTracker {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(FrameWriteState {
+                // Zero is reserved as the initial completed watermark.
+                next_token: 1,
+                pending: VecDeque::new(),
+            }),
+            completed: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            closed_changed: Notify::new(),
+        }
+    }
+
+    fn try_enqueue(
+        self: &Arc<Self>,
+        enqueue: impl FnOnce() -> Result<(), TransportError>,
+    ) -> Result<FrameWriteReceipt, TransportError> {
+        // Enqueue and lane-local FIFO correlation are one small critical
+        // section. The writer takes the same lock only after the frame has
+        // been flushed, so it cannot observe a tracked body without its token.
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TransportError::QueueClosed);
+        }
+        let token = state.next_token;
+        let next_token = token
+            .checked_add(1)
+            .ok_or(TransportError::SequenceExhausted)?;
+        let completed = Arc::new(Notify::new());
+        state.pending.push_back((token, Arc::clone(&completed)));
+        if let Err(error) = enqueue() {
+            let removed = state
+                .pending
+                .pop_back()
+                .map(|(pending_token, _)| pending_token);
+            debug_assert_eq!(removed, Some(token));
+            return Err(error);
+        }
+        state.next_token = next_token;
+        Ok(FrameWriteReceipt {
+            token,
+            completed,
+            tracker: Arc::clone(self),
+        })
+    }
+
+    fn complete_next(&self) -> Result<(), TransportError> {
+        let (token, completed) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .pop_front()
+            .ok_or(TransportError::Domain(
+                "frame writer completion without queued receipt",
+            ))?;
+        self.completed.store(token, Ordering::Release);
+        completed.notify_waiters();
+        Ok(())
+    }
+
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.closed_changed.notify_waiters();
+        }
+    }
+}
+
+struct FrameWriteLifecycle {
+    protocol: Arc<FrameWriteTracker>,
+    candidate: Arc<FrameWriteTracker>,
+    sync: Arc<FrameWriteTracker>,
+}
+
+impl Drop for FrameWriteLifecycle {
+    fn drop(&mut self) {
+        self.protocol.close();
+        self.candidate.close();
+        self.sync.close();
+    }
+}
+
+impl core::fmt::Debug for RemotePeerSender {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("RemotePeerSender")
+            .field("remote_node_id", &self.remote_node_id)
+            .field("ready", &self.is_ready())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemotePeerSender {
+    /// Remote committee identity for routing and completion correlation.
+    #[must_use]
+    pub const fn remote_node_id(&self) -> NodeId {
+        self.remote_node_id
+    }
+
+    /// Authenticated handshake transcript identity for this exact connection.
+    #[must_use]
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    /// Whether both authenticated loops are still alive.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Returns currently available transaction-data queue slots. A stopped
+    /// session reports no capacity even if a stale sender clone remains.
+    #[must_use]
+    pub fn transaction_candidate_capacity(&self) -> usize {
+        if self.is_ready() {
+            self.queue.transaction_data_capacity()
+        } else {
+            0
+        }
+    }
+
+    /// Waits for bounded capacity, then authenticates and queues one protocol
+    /// message with a TLS-write receipt.
+    ///
+    /// The receipt distinguishes local queue admission from a frame that was
+    /// actually written and flushed on this authenticated session.
+    ///
+    /// # Errors
+    ///
+    /// Returns exact authentication, framing, or closed failure.
+    pub async fn send_protocol_tracked(
+        &self,
+        send: &CanonicalProtocolSend,
+    ) -> Result<FrameWriteReceipt, TransportError> {
+        self.ensure_ready()?;
+        let permit = self.queue.reserve_protocol().await?;
+        let body = self.authenticator.protocol_body(send)?;
+        self.ensure_ready()?;
+        self.queue.validate_protocol(&body)?;
+        self.protocol_writes.try_enqueue(|| {
+            permit.send(body);
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_send_protocol_tracked(
+        &self,
+        send: &CanonicalProtocolSend,
+    ) -> Result<FrameWriteReceipt, TransportError> {
+        self.ensure_ready()?;
+        self.protocol_writes.try_enqueue(|| {
+            self.queue.try_send_protocol_with(move || {
+                let body = self.authenticator.protocol_body(send)?;
+                self.ensure_ready()?;
+                Ok(body)
+            })
+        })
+    }
+
+    /// Queues one bounded batch of admission-prepared canonical candidates.
+    /// No typed transaction parsing or signature work occurs here.
+    ///
+    /// # Errors
+    ///
+    /// Returns exact batch, framing, full, or closed failure.
+    pub fn try_send_transaction_candidates(
+        &self,
+        candidates: &[&[u8]],
+    ) -> Result<FrameWriteReceipt, TransportError> {
+        self.ensure_ready()?;
+        let body = transaction_batch_body(
+            candidates,
+            self.max_transaction_bytes,
+            self.transaction_batch_limits,
+        )?;
+        self.candidate_writes
+            .try_enqueue(|| self.queue.try_send(body))
+    }
+
+    /// Waits for reserved result/control capacity and queues one atomic result
+    /// batch. Ordinary saturation remains connection-preserving backpressure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-result, framing, or closed failure.
+    pub async fn send_transaction_results(
+        &self,
+        results: &[TxGossipResult],
+    ) -> Result<(), TransportError> {
+        self.ensure_ready()?;
+        self.queue
+            .send(transaction_result_batch_body(
+                results,
+                self.max_transaction_results,
+            )?)
+            .await
+    }
+
+    /// Queues necessary transport control.
+    ///
+    /// # Errors
+    ///
+    /// Returns a control validation, framing, full, or closed failure.
+    pub fn try_send_control(&self, event: &ControlEvent) -> Result<(), TransportError> {
+        self.ensure_ready()?;
+        self.queue.try_send(control_body(event)?)
+    }
+
+    /// Waits for reserved control/protocol capacity without closing a healthy
+    /// session on temporary saturation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a control validation, framing, or closed failure.
+    pub async fn send_control(&self, event: &ControlEvent) -> Result<(), TransportError> {
+        self.ensure_ready()?;
+        self.queue.send(control_body(event)?).await
+    }
+
+    /// Validates the chain, peer direction, hashes, and trusted budgets before
+    /// queueing one synchronization event.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sync validation, framing, full, or closed failure.
+    pub fn try_send_sync(&self, event: &SyncEvent) -> Result<FrameWriteReceipt, TransportError> {
+        self.ensure_ready()?;
+        self.sync_writes.try_enqueue(|| {
+            self.queue.try_send_sync_with(|| {
+                let body = self.sync_authenticator.outbound_body(event)?;
+                self.ensure_ready()?;
+                Ok(body)
+            })
+        })
+    }
+
+    fn ensure_ready(&self) -> Result<(), TransportError> {
+        if self.is_ready() {
+            Ok(())
+        } else {
+            Err(TransportError::QueueClosed)
+        }
+    }
+}
+
+/// Running reader/writer pair for one established remote validator.
+pub struct PeerSessionHandle {
+    sender: RemotePeerSender,
+    active: Arc<AtomicBool>,
+    activation: Arc<Notify>,
+    task: Option<JoinHandle<Result<(), TransportError>>>,
+}
+
+impl core::fmt::Debug for PeerSessionHandle {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PeerSessionHandle")
+            .field("sender", &self.sender)
+            .field(
+                "finished",
+                &self.task.as_ref().is_none_or(JoinHandle::is_finished),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl PeerSessionHandle {
+    /// Returns a cloneable sender for host SEND and gossip tasks.
+    #[must_use]
+    pub fn sender(&self) -> RemotePeerSender {
+        self.sender.clone()
+    }
+
+    /// Allows the reader and writer to start after the host has installed the
+    /// session sender in its peer registry.
+    pub fn activate(&self) {
+        if !self.active.swap(true, Ordering::AcqRel) {
+            self.sender.ready.store(true, Ordering::Release);
+            // There is exactly one activation waiter. `notify_one` retains a
+            // permit when activation wins the race with the task's first poll.
+            self.activation.notify_one();
+        }
+    }
+
+    /// Waits for terminal disconnect or rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the terminal transport error or Tokio task failure.
+    pub async fn wait(mut self) -> Result<(), PeerSessionWaitError> {
+        let Some(task) = self.task.as_mut() else {
+            return Ok(());
+        };
+        let result = task.await;
+        self.task = None;
+        result??;
+        Ok(())
+    }
+
+    /// Cancels both halves. Readiness is cleared before cancellation.
+    pub fn abort(&self) {
+        self.sender.ready.store(false, Ordering::Release);
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for PeerSessionHandle {
+    fn drop(&mut self) {
+        self.sender.ready.store(false, Ordering::Release);
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+/// Terminal result when joining a peer session task.
+#[derive(Debug, Error)]
+pub enum PeerSessionWaitError {
+    /// Authenticated stream or validation failure.
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+    /// Runtime task cancellation or panic.
+    #[error("peer session task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
+
+/// Starts a unique writer and ordered authenticated reader on an established
+/// mTLS connection.
+///
+/// The caller must use the handshake result produced on this same `transport`.
+/// The returned session stays inactive until [`PeerSessionHandle::activate`]
+/// is called. It is marked not-ready on EOF, I/O failure, invalid input, or
+/// terminal host-ingress rejection, or protocol dispatch saturation.
+///
+/// # Errors
+///
+/// Returns an error for inconsistent session/batch/frame/queue configuration.
+pub fn spawn_peer_session(
+    transport: AuthenticatedFrameTransport,
+    config: PeerSessionConfig,
+    ingress: Arc<dyn PeerIngress>,
+) -> Result<PeerSessionHandle, TransportError> {
+    if config.max_pending_protocol_sends_per_peer == 0 {
+        return Err(TransportError::Limit("protocol resident capacity"));
+    }
+    let remote_node_id = config.handshake.remote_node_id;
+    let session_id = config.handshake.session_id;
+    let mut session = EstablishedSession::new(
+        Arc::clone(&config.genesis),
+        config.handshake,
+        config.authenticator.clone(),
+        config.transaction_batch_limits,
+        config.max_frame_bytes,
+    )?;
+    let frame_limits = session.frame_limits();
+    let sync_authenticator = session.sync_authenticator();
+    let (queue, receiver) =
+        peer_outbound_queue(config.handshake, frame_limits, config.outbound_queue_bound)?;
+    config.startup_ignore.arm_on_first_session();
+    let startup_ignore = config.startup_ignore.clone();
+    let response_sender = queue.clone();
+    let ready = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(AtomicBool::new(false));
+    let activation = Arc::new(Notify::new());
+    let protocol_writes = Arc::new(FrameWriteTracker::new());
+    let candidate_writes = Arc::new(FrameWriteTracker::new());
+    let sync_writes = Arc::new(FrameWriteTracker::new());
+    let sender = RemotePeerSender {
+        remote_node_id,
+        session_id,
+        queue,
+        authenticator: config.authenticator,
+        max_transaction_bytes: config
+            .genesis
+            .genesis
+            .consensus_critical_limits
+            .max_tx_bytes as usize,
+        max_transaction_results: config.transaction_batch_limits.max_transactions,
+        transaction_batch_limits: config.transaction_batch_limits,
+        sync_authenticator,
+        ready: Arc::clone(&ready),
+        protocol_writes: Arc::clone(&protocol_writes),
+        candidate_writes: Arc::clone(&candidate_writes),
+        sync_writes: Arc::clone(&sync_writes),
+    };
+    let task_active = Arc::clone(&active);
+    let task_activation = Arc::clone(&activation);
+    // The unpolled future must own teardown too: abort can precede its first poll.
+    let write_lifecycle = FrameWriteLifecycle {
+        protocol: Arc::clone(&protocol_writes),
+        candidate: Arc::clone(&candidate_writes),
+        sync: Arc::clone(&sync_writes),
+    };
+    let task = tokio::spawn(async move {
+        let _write_lifecycle = write_lifecycle;
+        while !task_active.load(Ordering::Acquire) {
+            task_activation.notified().await;
+        }
+        let (mut reader, mut writer) = transport.into_split();
+        let (candidate_sender, mut candidate_receiver) =
+            tokio::sync::mpsc::channel::<DeferredTransactionCandidates>(1);
+        let protocol_dispatch = Arc::new(ProtocolDispatchQueue::new(
+            config.max_pending_protocol_sends_per_peer,
+        ));
+        let candidate_ingress = Arc::clone(&ingress);
+        let protocol_ingress = Arc::clone(&ingress);
+        let candidate_startup_ignore = startup_ignore.clone();
+        let candidate_response_sender = response_sender.clone();
+        let protocol_response_sender = response_sender.clone();
+        let candidate_loop = async move {
+            while let Some(candidates) = candidate_receiver.recv().await {
+                let event = candidates.decode()?;
+                match candidate_startup_ignore.apply(&event, &candidate_response_sender)? {
+                    StartupIgnoreDecision::Forward => {
+                        candidate_ingress
+                            .accept(remote_node_id, session_id, event)
+                            .await
+                            .map_err(|_| TransportError::Domain("peer transaction ingress"))?;
+                    }
+                    StartupIgnoreDecision::AcknowledgeAndIgnore(_) => {
+                        return Err(TransportError::Domain(
+                            "protocol decision in transaction dispatch",
+                        ));
+                    }
+                    StartupIgnoreDecision::Ignored => {}
+                    StartupIgnoreDecision::Terminate(error) => return Err(error),
+                }
+            }
+            Err::<(), TransportError>(TransportError::QueueClosed)
+        };
+        let dispatch = Arc::clone(&protocol_dispatch);
+        let protocol_loop = async move {
+            while let Some(event) = dispatch.pop_ready().await {
+                let InboundEvent::Protocol(protocol) = &event else {
+                    return Err(TransportError::Domain("protocol dispatch event"));
+                };
+                let message_id = Hash32(protocol.message_id.0);
+                protocol_ingress
+                    .accept(remote_node_id, session_id, event)
+                    .await
+                    .map_err(|_| TransportError::Domain("peer host ingress"))?;
+                protocol_response_sender
+                    .send(control_body(&ControlEvent::MessageAck(MessageAck {
+                        message_id,
+                    }))?)
+                    .await?;
+                dispatch.complete();
+            }
+            Ok::<(), TransportError>(())
+        };
+        let reader_loop = async {
+            let mut frames_since_yield = 0_u8;
+            loop {
+                let frame = reader
+                    .recv_connection_frame(ConnectionPhase::Established, frame_limits)
+                    .await?
+                    .ok_or(TransportError::IoClosed)?;
+                let accepted =
+                    session.accept_inbound_deferred_candidates(frame, config.codec.codec())?;
+                match accepted {
+                    AcceptedInbound::TransactionCandidates(candidates) => {
+                        match candidate_sender.try_send(candidates) {
+                            // Keep reading the shared ordered stream without decoding
+                            // another inner transaction batch when admission is full. The
+                            // sender retains its batch until a result and therefore retries
+                            // under its independently bounded gossip policy.
+                            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                return Err(TransportError::QueueClosed);
+                            }
+                        }
+                    }
+                    AcceptedInbound::Event(event) => {
+                        match startup_ignore.apply(&event, &response_sender)? {
+                            StartupIgnoreDecision::Forward
+                                if matches!(event, InboundEvent::Protocol(_)) =>
+                            {
+                                // Never wait here: control and SYNC retain their
+                                // independent reader path. Saturation ends the session,
+                                // leaving the consumed frame unacknowledged for exact resend.
+                                protocol_dispatch.try_push(event)?;
+                            }
+                            StartupIgnoreDecision::Forward => {
+                                ingress
+                                    .accept(remote_node_id, session_id, event)
+                                    .await
+                                    .map_err(|_| TransportError::Domain("peer host ingress"))?;
+                            }
+                            StartupIgnoreDecision::AcknowledgeAndIgnore(acknowledgement) => {
+                                // Debug fault injection discards only after its ACK owns
+                                // bounded control-lane capacity. A saturated priority
+                                // lane therefore backpressures instead of silently
+                                // turning the intended loss into a later retransmission.
+                                response_sender
+                                    .send(control_body(&ControlEvent::MessageAck(acknowledgement))?)
+                                    .await?;
+                            }
+                            StartupIgnoreDecision::Ignored => {}
+                            StartupIgnoreDecision::Terminate(error) => return Err(error),
+                        }
+                    }
+                }
+                frames_since_yield = frames_since_yield.saturating_add(1);
+                if frames_since_yield == 32 {
+                    frames_since_yield = 0;
+                    tokio::task::yield_now().await;
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), TransportError>(())
+        };
+        let (writer_shutdown, writer_shutdown_receiver) = oneshot::channel();
+        let writer_loop = write_peer_frames(
+            &mut writer,
+            receiver,
+            frame_limits,
+            &protocol_writes,
+            &candidate_writes,
+            &sync_writes,
+            writer_shutdown_receiver,
+        );
+        tokio::pin!(candidate_loop, protocol_loop, reader_loop, writer_loop);
+        let result = tokio::select! {
+            value = &mut reader_loop => match value {
+                Err(TransportError::QueueFull) => {
+                    ready.store(false, Ordering::Release);
+                    protocol_dispatch.close();
+                    tokio::select! {
+                        value = &mut protocol_loop => match value {
+                            Ok(()) => {
+                                let _ = writer_shutdown.send(());
+                                match (&mut writer_loop).await {
+                                    Ok(()) => Err(TransportError::QueueFull),
+                                    Err(error) => Err(error),
+                                }
+                            }
+                            Err(error) => Err(error),
+                        },
+                        value = &mut writer_loop => value,
+                    }
+                }
+                value => value,
+            },
+            value = &mut writer_loop => value,
+            value = &mut candidate_loop => value,
+            value = &mut protocol_loop => value,
+        };
+        ready.store(false, Ordering::Release);
+        ingress.disconnected(remote_node_id).await;
+        result
+    });
+    Ok(PeerSessionHandle {
+        sender,
+        active,
+        activation,
+        task: Some(task),
+    })
+}
+
+async fn write_peer_frames(
+    writer: &mut crate::AuthenticatedFrameWriter,
+    mut receiver: PeerOutboundReceiver,
+    frame_limits: crate::FrameLimits,
+    protocol_writes: &FrameWriteTracker,
+    candidate_writes: &FrameWriteTracker,
+    sync_writes: &FrameWriteTracker,
+    mut shutdown: oneshot::Receiver<()>,
+) -> Result<(), TransportError> {
+    let mut draining = false;
+    loop {
+        let frame = if draining {
+            receiver.recv().await?
+        } else {
+            tokio::select! {
+                value = receiver.recv() => value?,
+                value = &mut shutdown => match value {
+                    Ok(()) => {
+                        receiver.close();
+                        draining = true;
+                        continue;
+                    }
+                    Err(_) => return Err(TransportError::QueueClosed),
+                },
+            }
+        };
+        let Some(frame) = frame else {
+            return if draining {
+                Ok(())
+            } else {
+                Err(TransportError::QueueClosed)
+            };
+        };
+        let protocol = is_protocol(&frame);
+        let transaction_candidate = is_transaction_candidate(&frame);
+        let sync = is_sync(&frame);
+        let deadline = frame_write_timeout(frame.encoded_len());
+        tokio::time::timeout(
+            deadline,
+            writer.send_connection_frame(&frame, ConnectionPhase::Established, frame_limits),
+        )
+        .await
+        .map_err(|_| {
+            TransportError::Io(IoError::new(
+                ErrorKind::TimedOut,
+                "established peer frame write timed out",
+            ))
+        })??;
+        if protocol {
+            protocol_writes.complete_next()?;
+        }
+        if transaction_candidate {
+            candidate_writes.complete_next()?;
+        }
+        if sync {
+            sync_writes.complete_next()?;
+        }
+    }
+}
+
+fn is_protocol(frame: &ConnectionFrame) -> bool {
+    matches!(
+        frame.body.as_ref(),
+        Some(ConnectionBody::Session(session))
+            if matches!(session.body.as_ref(), Some(SessionBody::Protocol(_)))
+    )
+}
+
+fn frame_write_timeout(encoded_bytes: usize) -> Duration {
+    let transfer_seconds = encoded_bytes
+        .div_ceil(FRAME_WRITE_MIN_BYTES_PER_SECOND)
+        .max(1);
+    FRAME_WRITE_BASE_TIMEOUT
+        .saturating_add(Duration::from_secs(
+            u64::try_from(transfer_seconds).unwrap_or(u64::MAX),
+        ))
+        .min(FRAME_WRITE_MAX_TIMEOUT)
+}
+
+fn is_transaction_candidate(frame: &ConnectionFrame) -> bool {
+    matches!(
+        frame.body.as_ref(),
+        Some(ConnectionBody::Session(session))
+            if matches!(
+                session.body.as_ref(),
+                Some(SessionBody::Transaction(transaction)) if transaction.kind == Some(1)
+            )
+    )
+}
+
+fn is_sync(frame: &ConnectionFrame) -> bool {
+    matches!(
+        frame.body.as_ref(),
+        Some(ConnectionBody::Session(session))
+            if matches!(session.body.as_ref(), Some(SessionBody::Sync(_)))
+    )
+}
+
+#[cfg(test)]
+mod frame_write_tracker_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn completion_wakes_only_its_receipt_until_session_close() {
+        let tracker = Arc::new(FrameWriteTracker::new());
+        let first = tracker.try_enqueue(|| Ok(())).unwrap();
+        let second = tracker.try_enqueue(|| Ok(())).unwrap();
+        let unfinished = tracker.try_enqueue(|| Ok(())).unwrap();
+        let session_closed = first.wait_for_session_close();
+        tokio::pin!(session_closed);
+
+        {
+            let second_completed = second.completed.notified();
+            tokio::pin!(second_completed);
+            second_completed.as_mut().enable();
+            tracker.complete_next().unwrap();
+            tokio::select! {
+                biased;
+                () = &mut second_completed => panic!("another token completion woke this receipt"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        tokio::select! {
+            biased;
+            () = &mut session_closed => panic!("frame completion woke the session-close waiter"),
+            () = std::future::ready(()) => {}
+        }
+        first.wait_for_write().await.unwrap();
+
+        let second_clone = second.clone();
+        let second_wait = second_clone.wait_for_write();
+        tokio::pin!(second_wait);
+        tokio::select! {
+            biased;
+            result = &mut second_wait => panic!("second receipt completed early: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        tracker.complete_next().unwrap();
+        second_wait.await.unwrap();
+        second.wait_for_write().await.unwrap();
+
+        tracker.close();
+        session_closed.await;
+        assert!(matches!(
+            unfinished.wait_for_write().await,
+            Err(TransportError::QueueClosed)
+        ));
+    }
+}

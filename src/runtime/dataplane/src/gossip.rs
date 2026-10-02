@@ -1,0 +1,547 @@
+//! Per-peer batch coalescing with one ordered in-flight batch and bounded rescan state.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use execution::VerifiedTransaction;
+use thiserror::Error;
+use types::{NodeId, TxId};
+
+/// Fixed per-peer queue and wire-batch limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GossipConfig {
+    pub max_peers: usize,
+    pub max_pending_items_per_peer: usize,
+    pub max_pending_bytes_per_peer: usize,
+    pub max_batch_items: usize,
+    pub max_batch_bytes: usize,
+    pub flush_interval: Duration,
+}
+
+impl GossipConfig {
+    /// Checks that every queue is positive and every wire batch fits its peer queue.
+    ///
+    /// # Errors
+    /// Returns [`GossipError::InvalidLimits`] for unusable limits.
+    pub const fn validate(self) -> Result<Self, GossipError> {
+        if self.max_peers == 0
+            || self.max_pending_items_per_peer == 0
+            || self.max_pending_bytes_per_peer == 0
+            || self.max_batch_items == 0
+            || self.max_batch_bytes == 0
+            || self.max_batch_items > self.max_pending_items_per_peer
+            || self.max_batch_bytes > self.max_pending_bytes_per_peer
+        {
+            return Err(GossipError::InvalidLimits);
+        }
+        Ok(self)
+    }
+}
+
+/// One bounded batch. A peer never receives a later sequence while this batch is in flight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GossipBatch {
+    pub peer: NodeId,
+    pub sequence: u64,
+    items: Vec<Arc<VerifiedTransaction>>,
+    bytes: usize,
+}
+
+impl GossipBatch {
+    #[must_use]
+    pub fn items(&self) -> &[Arc<VerifiedTransaction>] {
+        &self.items
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// A generation-tagged bounded pointer for resuming a mempool rescan.
+///
+/// The generation changes for every overload observation, even when the
+/// minimum rejected transaction ID is unchanged. Callers must compare the
+/// complete token before consuming an asynchronously loaded page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GossipRetryCursor {
+    pub first_rejected: TxId,
+    pub generation: u128,
+}
+
+/// Remaining resident capacity available to a peer rescan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GossipEnqueueCapacity {
+    pub items: usize,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GossipDisposition {
+    Delivered,
+    Retry,
+    RetrySplit,
+    Rejected,
+}
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum GossipError {
+    #[error("gossip limits are zero or internally inconsistent")]
+    InvalidLimits,
+    #[error("the bounded peer catalog is full")]
+    TooManyPeers,
+    #[error("one transaction cannot fit in a configured gossip batch")]
+    ItemTooLarge,
+    #[error("the peer's bounded item or byte queue is full")]
+    Overloaded,
+    #[error("the completion does not match the peer's in-flight sequence")]
+    StaleCompletion,
+    #[error("the per-peer gossip sequence overflowed")]
+    SequenceOverflow,
+    #[error("the global gossip retry ticket overflowed")]
+    RetryTicketOverflow,
+}
+
+#[derive(Debug, Default)]
+struct PeerQueue {
+    pending: VecDeque<Arc<VerifiedTransaction>>,
+    pending_bytes: usize,
+    held_ids: BTreeSet<TxId>,
+    in_flight: Option<Arc<GossipBatch>>,
+    next_sequence: u64,
+    deadline: Option<Instant>,
+    retry_cursor: Option<GossipRetryCursor>,
+    learned_batch_items: Option<usize>,
+}
+
+impl PeerQueue {
+    fn held_items(&self) -> usize {
+        self.pending.len() + self.in_flight.as_ref().map_or(0, |batch| batch.items.len())
+    }
+
+    fn held_bytes(&self) -> usize {
+        self.pending_bytes + self.in_flight.as_ref().map_or(0, |batch| batch.bytes)
+    }
+}
+
+/// Bounded, deterministic coalescer for transaction gossip.
+pub struct GossipCoalescer {
+    config: GossipConfig,
+    peers: BTreeMap<NodeId, PeerQueue>,
+    retry_generation: u128,
+}
+
+impl GossipCoalescer {
+    /// Creates a coalescer with fixed limits.
+    ///
+    /// # Errors
+    /// Returns [`GossipError::InvalidLimits`] for an unusable configuration.
+    pub fn new(config: GossipConfig) -> Result<Self, GossipError> {
+        Ok(Self {
+            config: config.validate()?,
+            peers: BTreeMap::new(),
+            retry_generation: 0,
+        })
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Registers a bounded peer queue before a session is established.
+    ///
+    /// Keeping the queue independent from a live transport session lets callers
+    /// retain already-admitted gossip across a transient disconnect.
+    ///
+    /// # Errors
+    /// Returns [`GossipError::TooManyPeers`] when the configured peer catalog is
+    /// already full.
+    pub fn ensure_peer(&mut self, peer: NodeId) -> Result<(), GossipError> {
+        if self.peers.contains_key(&peer) {
+            return Ok(());
+        }
+        if self.peers.len() == self.config.max_peers {
+            return Err(GossipError::TooManyPeers);
+        }
+        self.peers.insert(peer, PeerQueue::default());
+        Ok(())
+    }
+
+    /// Returns registered peers in deterministic ascending order.
+    #[must_use]
+    pub fn peers(&self) -> Vec<NodeId> {
+        self.peers.keys().copied().collect()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn held_items(&self, peer: NodeId) -> usize {
+        self.peers.get(&peer).map_or(0, PeerQueue::held_items)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn held_bytes(&self, peer: NodeId) -> usize {
+        self.peers.get(&peer).map_or(0, PeerQueue::held_bytes)
+    }
+
+    /// Returns the exact item and byte headroom currently available to a
+    /// registered peer queue.
+    #[must_use]
+    pub fn enqueue_capacity(&self, peer: NodeId) -> Option<GossipEnqueueCapacity> {
+        let queue = self.peers.get(&peer)?;
+        Some(GossipEnqueueCapacity {
+            items: self
+                .config
+                .max_pending_items_per_peer
+                .saturating_sub(queue.held_items()),
+            bytes: self
+                .config
+                .max_pending_bytes_per_peer
+                .saturating_sub(queue.held_bytes()),
+        })
+    }
+
+    /// Atomically appends new items to one peer while preserving caller order.
+    ///
+    /// Already-held IDs are coalesced. On overload, no new item is appended and the
+    /// optional cursor consumes only one fixed-size slot.
+    ///
+    /// # Errors
+    /// Returns a peer/item/capacity error without growing any queue.
+    pub fn try_enqueue(
+        &mut self,
+        peer: NodeId,
+        items: impl IntoIterator<Item = Arc<VerifiedTransaction>>,
+        now: Instant,
+    ) -> Result<(), GossipError> {
+        let collection_bound = self
+            .config
+            .max_pending_items_per_peer
+            .checked_add(1)
+            .ok_or(GossipError::InvalidLimits)?;
+        let incoming = items.into_iter().take(collection_bound).collect::<Vec<_>>();
+        if incoming.is_empty() {
+            return Ok(());
+        }
+        if incoming.len() > self.config.max_pending_items_per_peer {
+            return Err(GossipError::Overloaded);
+        }
+        if incoming
+            .iter()
+            .any(|item| item.canonical_len() > self.config.max_batch_bytes)
+        {
+            return Err(GossipError::ItemTooLarge);
+        }
+        self.ensure_peer(peer)?;
+
+        let queue = self.peers.entry(peer).or_default();
+        let mut seen = BTreeSet::new();
+        let mut additions = Vec::new();
+        let mut addition_bytes = 0_usize;
+        for item in incoming {
+            let tx_id = item.tx_id();
+            if queue.held_ids.contains(&tx_id) || !seen.insert(tx_id) {
+                continue;
+            }
+            addition_bytes = addition_bytes
+                .checked_add(item.canonical_len())
+                .ok_or(GossipError::Overloaded)?;
+            additions.push(item);
+        }
+        if additions.is_empty() {
+            return Ok(());
+        }
+
+        let next_items = queue
+            .held_items()
+            .checked_add(additions.len())
+            .ok_or(GossipError::Overloaded)?;
+        let next_bytes = queue
+            .held_bytes()
+            .checked_add(addition_bytes)
+            .ok_or(GossipError::Overloaded)?;
+        if next_items > self.config.max_pending_items_per_peer
+            || next_bytes > self.config.max_pending_bytes_per_peer
+        {
+            let Some(first_rejected) = additions
+                .iter()
+                .map(|transaction| transaction.tx_id())
+                .min()
+            else {
+                return Err(GossipError::InvalidLimits);
+            };
+            let generation = next_retry_generation(&mut self.retry_generation)?;
+            remember_retry_cursor(queue, first_rejected, generation);
+            return Err(GossipError::Overloaded);
+        }
+
+        for item in additions {
+            queue.held_ids.insert(item.tx_id());
+            queue.pending.push_back(item);
+        }
+        queue.pending_bytes += addition_bytes;
+        if queue.deadline.is_none() {
+            queue.deadline = Some(deadline_after(now, self.config.flush_interval));
+        }
+        Ok(())
+    }
+
+    /// Whether queue, acknowledgement or rescan work needs retry observation.
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.peers.values().any(|queue| {
+            !queue.pending.is_empty() || queue.in_flight.is_some() || queue.retry_cursor.is_some()
+        })
+    }
+
+    /// Earliest pending flush that is not blocked behind an in-flight batch.
+    #[must_use]
+    pub(crate) fn next_flush_deadline(&self) -> Option<Instant> {
+        self.peers
+            .values()
+            .filter(|queue| !queue.pending.is_empty() && queue.in_flight.is_none())
+            .filter_map(|queue| queue.deadline)
+            .min()
+    }
+
+    /// Emits one batch when item, byte, or time thresholds are reached.
+    ///
+    /// # Errors
+    /// Returns only if the peer sequence overflows.
+    pub fn poll_peer(
+        &mut self,
+        peer: NodeId,
+        now: Instant,
+    ) -> Result<Option<Arc<GossipBatch>>, GossipError> {
+        self.take_batch(peer, now, false)
+    }
+
+    /// Explicitly emits one non-empty peer batch regardless of its deadline.
+    ///
+    /// # Errors
+    /// Returns only if the peer sequence overflows.
+    #[cfg(test)]
+    pub fn flush_peer(
+        &mut self,
+        peer: NodeId,
+        now: Instant,
+    ) -> Result<Option<Arc<GossipBatch>>, GossipError> {
+        self.take_batch(peer, now, true)
+    }
+
+    /// Returns the same bounded in-flight batch for retry without advancing sequence.
+    #[must_use]
+    pub fn retry_batch(&self, peer: NodeId) -> Option<Arc<GossipBatch>> {
+        self.peers
+            .get(&peer)
+            .and_then(|queue| queue.in_flight.as_ref())
+            .cloned()
+    }
+
+    /// Completes exactly the current peer sequence.
+    ///
+    /// Retry keeps the same batch in flight. Delivery and deterministic rejection
+    /// free its bounded memory.
+    ///
+    /// # Errors
+    /// Returns [`GossipError::StaleCompletion`] for a wrong peer or sequence.
+    pub fn complete(
+        &mut self,
+        peer: NodeId,
+        sequence: u64,
+        disposition: GossipDisposition,
+    ) -> Result<(), GossipError> {
+        let queue = self
+            .peers
+            .get_mut(&peer)
+            .ok_or(GossipError::StaleCompletion)?;
+        let in_flight = queue
+            .in_flight
+            .as_ref()
+            .filter(|batch| batch.sequence == sequence)
+            .ok_or(GossipError::StaleCompletion)?;
+        if disposition == GossipDisposition::Retry {
+            return Ok(());
+        }
+
+        if disposition == GossipDisposition::RetrySplit {
+            if in_flight.items.len() == 1 {
+                return Ok(());
+            }
+            let reduced_items = (in_flight.items.len() / 2).max(1);
+            queue.learned_batch_items = Some(
+                queue
+                    .learned_batch_items
+                    .map_or(reduced_items, |current| current.min(reduced_items)),
+            );
+            let batch = queue.in_flight.take().ok_or(GossipError::StaleCompletion)?;
+            queue.pending_bytes = queue
+                .pending_bytes
+                .checked_add(batch.bytes)
+                .ok_or(GossipError::InvalidLimits)?;
+            for item in batch.items.iter().rev() {
+                queue.pending.push_front(item.clone());
+            }
+            if queue.deadline.is_none() {
+                queue.deadline = Some(Instant::now());
+            }
+            return Ok(());
+        }
+
+        if let Some(current) = queue.learned_batch_items {
+            let increased = current.saturating_add(1).min(self.config.max_batch_items);
+            queue.learned_batch_items =
+                (increased < self.config.max_batch_items).then_some(increased);
+        }
+
+        for item in &in_flight.items {
+            queue.held_ids.remove(&item.tx_id());
+        }
+        queue.in_flight = None;
+        Ok(())
+    }
+
+    /// Takes and clears the peer's one bounded rescan cursor.
+    #[cfg(test)]
+    pub fn take_retry_cursor(&mut self, peer: NodeId) -> Option<GossipRetryCursor> {
+        self.peers
+            .get_mut(&peer)
+            .and_then(|queue| queue.retry_cursor.take())
+    }
+
+    /// Returns the current bounded rescan cursor without consuming it.
+    #[must_use]
+    pub fn retry_cursor(&self, peer: NodeId) -> Option<GossipRetryCursor> {
+        self.peers.get(&peer).and_then(|queue| queue.retry_cursor)
+    }
+
+    /// Replaces an unchanged cursor after one bounded rescan page has been
+    /// accepted. A concurrent overload always changes the generation, so even
+    /// an equal or greater transaction ID cannot be overwritten by a stale page.
+    pub fn advance_retry_cursor(
+        &mut self,
+        peer: NodeId,
+        expected: GossipRetryCursor,
+        next: Option<TxId>,
+    ) -> bool {
+        let Some(queue) = self.peers.get_mut(&peer) else {
+            return false;
+        };
+        if queue.retry_cursor != Some(expected) {
+            return false;
+        }
+        if expected.generation == u128::MAX {
+            return false;
+        }
+        if let Some(first_rejected) = next {
+            let Some(generation) = self.retry_generation.checked_add(1) else {
+                return false;
+            };
+            self.retry_generation = generation;
+            queue.retry_cursor = Some(GossipRetryCursor {
+                first_rejected,
+                generation,
+            });
+        } else {
+            queue.retry_cursor = None;
+        }
+        true
+    }
+
+    /// Removes all queued and in-flight state for one peer.
+    #[cfg(test)]
+    pub fn remove_peer(&mut self, peer: NodeId) -> bool {
+        self.peers.remove(&peer).is_some()
+    }
+
+    fn take_batch(
+        &mut self,
+        peer: NodeId,
+        now: Instant,
+        force: bool,
+    ) -> Result<Option<Arc<GossipBatch>>, GossipError> {
+        let Some(queue) = self.peers.get_mut(&peer) else {
+            return Ok(None);
+        };
+        if queue.in_flight.is_some() || queue.pending.is_empty() {
+            return Ok(None);
+        }
+        let batch_item_limit = queue
+            .learned_batch_items
+            .map_or(self.config.max_batch_items, |learned| {
+                learned.min(self.config.max_batch_items)
+            });
+        let threshold_reached = queue.pending.len() >= batch_item_limit
+            || queue.pending_bytes >= self.config.max_batch_bytes
+            || queue.deadline.is_some_and(|deadline| now >= deadline);
+        if !force && !threshold_reached {
+            return Ok(None);
+        }
+
+        let sequence = queue.next_sequence;
+        queue.next_sequence = queue
+            .next_sequence
+            .checked_add(1)
+            .ok_or(GossipError::SequenceOverflow)?;
+        let mut items = Vec::with_capacity(batch_item_limit);
+        let mut bytes = 0_usize;
+        while items.len() < batch_item_limit {
+            let Some(next) = queue.pending.front() else {
+                break;
+            };
+            let Some(next_bytes) = bytes.checked_add(next.canonical_len()) else {
+                break;
+            };
+            if next_bytes > self.config.max_batch_bytes {
+                break;
+            }
+            let Some(item) = queue.pending.pop_front() else {
+                break;
+            };
+            queue.pending_bytes -= item.canonical_len();
+            bytes = next_bytes;
+            items.push(item);
+        }
+        if queue.pending.is_empty() {
+            queue.deadline = None;
+        } else {
+            queue.deadline = Some(deadline_after(now, self.config.flush_interval));
+        }
+        let batch = Arc::new(GossipBatch {
+            peer,
+            sequence,
+            items,
+            bytes,
+        });
+        queue.in_flight = Some(Arc::clone(&batch));
+        Ok(Some(batch))
+    }
+}
+
+fn next_retry_generation(generation: &mut u128) -> Result<u128, GossipError> {
+    let next = generation
+        .checked_add(1)
+        .ok_or(GossipError::RetryTicketOverflow)?;
+    *generation = next;
+    Ok(next)
+}
+
+fn remember_retry_cursor(queue: &mut PeerQueue, first_rejected: TxId, generation: u128) {
+    queue.retry_cursor = Some(GossipRetryCursor {
+        first_rejected: queue.retry_cursor.map_or(first_rejected, |cursor| {
+            cursor.first_rejected.min(first_rejected)
+        }),
+        generation,
+    });
+}
+
+fn deadline_after(now: Instant, interval: Duration) -> Instant {
+    now.checked_add(interval).unwrap_or(now)
+}

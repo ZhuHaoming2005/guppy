@@ -1,0 +1,17 @@
+[package]
+name = "client-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+consensus-api = { path = "../../consensus/api" }
+crypto = { path = "../../core/crypto" }
+types = { path = "../../core/types" }
+thiserror.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

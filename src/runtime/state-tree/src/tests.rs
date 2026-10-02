@@ -1,0 +1,341 @@
+use super::*;
+use crypto::sparse_state_root;
+use proptest::prelude::*;
+use std::collections::BTreeMap;
+use types::StateSnapshotAccount;
+
+fn address(byte: u8) -> Address32 {
+    Address32([byte; 32])
+}
+
+fn state(balance: u128, nonce: u64) -> AccountState {
+    AccountState {
+        balance: Balance(balance),
+        next_nonce: Nonce(nonce),
+    }
+}
+
+fn oracle(accounts: &BTreeMap<Address32, AccountState>) -> Hash32 {
+    let accounts = accounts
+        .iter()
+        .map(|(address, state)| StateSnapshotAccount {
+            address: *address,
+            balance: state.balance,
+            next_nonce: state.next_nonce,
+        })
+        .collect::<Vec<_>>();
+    sparse_state_root(&accounts).unwrap()
+}
+
+#[test]
+fn bounded_disk_versions_and_iterators_survive_cache_eviction_and_collection() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StateStorage::temporary(directory.path(), 2, 1_048_576).unwrap();
+    let old = StateSnapshot::new([(address(1), state(10, 0)), (address(2), state(20, 0))])
+        .unwrap()
+        .backed_by(Arc::clone(&storage))
+        .unwrap();
+    let mut latest = old.clone();
+    for nonce in 1..250 {
+        latest = latest
+            .apply_batch([(address(1), state(10, nonce))])
+            .unwrap();
+        if nonce % 20 == 0 {
+            storage.collect().unwrap();
+        }
+    }
+    assert_eq!(old.try_account(address(1)).unwrap(), state(10, 0));
+    assert_eq!(latest.try_account(address(1)).unwrap(), state(10, 249));
+    let iterator = latest.try_iter_accounts(false);
+    drop(latest);
+    storage.collect().unwrap();
+    assert_eq!(
+        iterator.collect::<Result<Vec<_>, _>>().unwrap(),
+        vec![(address(1), state(10, 249)), (address(2), state(20, 0))]
+    );
+    assert!(storage.cached_nodes() <= 2);
+    assert_eq!(
+        old.root(),
+        StateSnapshot::new([(address(1), state(10, 0)), (address(2), state(20, 0))])
+            .unwrap()
+            .root()
+    );
+}
+
+#[test]
+fn disk_versions_match_the_full_state_oracle_and_reverse_traversal() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StateStorage::temporary(directory.path(), 3, 1_048_576).unwrap();
+    let mut snapshot = StateSnapshot::empty().backed_by(storage).unwrap();
+    let mut expected = BTreeMap::new();
+    for value in 0..100_u8 {
+        let account = state(u128::from(value), u64::from(value));
+        snapshot = snapshot.apply_batch([(address(value), account)]).unwrap();
+        expected.insert(address(value), account);
+    }
+    assert_eq!(snapshot.root(), oracle(&expected));
+    assert_eq!(
+        snapshot
+            .try_iter_accounts(true)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        expected.into_iter().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        snapshot.try_account(address(200)).unwrap(),
+        AccountState::default()
+    );
+}
+
+#[test]
+fn empty_and_explicit_zero_account_are_distinct_and_match_the_oracle() {
+    let empty = StateSnapshot::empty();
+    assert_eq!(
+        empty.root(),
+        sparse_state_root::<StateSnapshotAccount>(&[]).unwrap()
+    );
+    assert_eq!(empty.account(address(1)), AccountState::default());
+    assert!(!empty.contains_account(address(1)));
+
+    let explicit = StateSnapshot::new([(address(1), AccountState::default())]).unwrap();
+    assert_ne!(explicit.root(), empty.root());
+    assert!(explicit.contains_account(address(1)));
+}
+
+#[test]
+fn input_and_update_order_do_not_change_the_snapshot() {
+    let initial = [(address(3), state(30, 3)), (address(1), state(10, 1))];
+    let left = StateSnapshot::new(initial).unwrap();
+    let right = StateSnapshot::new(initial.into_iter().rev()).unwrap();
+    assert_eq!(left, right);
+
+    let updates = [
+        AccountUpdate {
+            address: address(4),
+            state: state(40, 4),
+        },
+        AccountUpdate {
+            address: address(1),
+            state: state(11, 2),
+        },
+    ];
+    assert_eq!(
+        left.apply_batch(updates).unwrap(),
+        right.apply_batch(updates.into_iter().rev()).unwrap()
+    );
+    let ordered = updates
+        .iter()
+        .map(|update| (update.address, update.state))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        left.apply_ordered(&ordered).unwrap(),
+        right.apply_batch(updates).unwrap()
+    );
+    assert!(
+        left.ordered_accounts()
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0)
+    );
+}
+
+#[test]
+fn duplicates_are_rejected_and_repeated_updates_across_versions_work() {
+    assert!(matches!(
+        StateSnapshot::new([
+            (address(1), state(1, 0)),
+            (address(1), state(2, 0)),
+        ]),
+        Err(StateError::DuplicateAccount(value)) if value == address(1)
+    ));
+    let snapshot = StateSnapshot::new([(address(1), state(1, 0))]).unwrap();
+    assert!(matches!(
+        snapshot.apply_batch([
+            AccountUpdate {
+                address: address(1),
+                state: state(2, 1),
+            },
+            AccountUpdate {
+                address: address(1),
+                state: state(3, 2),
+            },
+        ]),
+        Err(StateError::DuplicateUpdate(value)) if value == address(1)
+    ));
+    let once = snapshot
+        .apply_batch([AccountUpdate {
+            address: address(1),
+            state: state(2, 1),
+        }])
+        .unwrap();
+    let twice = once
+        .apply_batch([AccountUpdate {
+            address: address(1),
+            state: state(3, 2),
+        }])
+        .unwrap();
+    assert_eq!(twice.account(address(1)), state(3, 2));
+}
+
+#[test]
+fn sibling_forks_share_the_parent_without_mutating_it() {
+    let parent =
+        StateSnapshot::new([(address(1), state(10, 0)), (address(2), state(20, 0))]).unwrap();
+    let clone = parent.clone();
+    assert!(Arc::ptr_eq(&parent.inner, &clone.inner));
+
+    let left = parent
+        .apply_batch([AccountUpdate {
+            address: address(1),
+            state: state(9, 1),
+        }])
+        .unwrap();
+    let right = parent
+        .apply_batch([AccountUpdate {
+            address: address(2),
+            state: state(19, 1),
+        }])
+        .unwrap();
+
+    assert_eq!(parent.account(address(1)), state(10, 0));
+    assert_eq!(parent.account(address(2)), state(20, 0));
+    assert_eq!(left.account(address(1)), state(9, 1));
+    assert_eq!(left.account(address(2)), state(20, 0));
+    assert_eq!(right.account(address(1)), state(10, 0));
+    assert_eq!(right.account(address(2)), state(19, 1));
+    assert_eq!(parent, clone);
+    assert_ne!(left.root(), right.root());
+    assert!(parent.shared_resident_node_count(&left) > 0);
+    assert!(parent.shared_resident_node_count(&right) > 0);
+}
+
+#[test]
+fn compressed_forks_reuse_unchanged_patricia_subtrees() {
+    let addresses = [
+        Address32([0x00; 32]),
+        Address32([0x20; 32]),
+        Address32([0x80; 32]),
+        Address32([0xa0; 32]),
+    ];
+    let parent = StateSnapshot::new(addresses.into_iter().enumerate().map(|(index, address)| {
+        (
+            address,
+            state(u128::try_from(index).expect("small test index") + 1, 0),
+        )
+    }))
+    .unwrap();
+    assert_eq!(parent.resident_node_count(), 7);
+
+    let left = parent
+        .apply_batch([AccountUpdate {
+            address: addresses[0],
+            state: state(10, 1),
+        }])
+        .unwrap();
+    let right = parent
+        .apply_batch([AccountUpdate {
+            address: addresses[2],
+            state: state(20, 1),
+        }])
+        .unwrap();
+
+    assert_eq!(left.resident_node_count(), 7);
+    assert_eq!(right.resident_node_count(), 7);
+    assert!(parent.shared_resident_node_count(&left) >= 3);
+    assert!(parent.shared_resident_node_count(&right) >= 3);
+    assert_eq!(parent.account(addresses[0]), state(1, 0));
+    assert_eq!(parent.account(addresses[2]), state(3, 0));
+}
+
+#[test]
+fn deepest_split_and_insertion_history_match_the_frozen_oracle() {
+    let low = Address32([0; 32]);
+    let mut high_bytes = [0; 32];
+    high_bytes[31] = 1;
+    let high = Address32(high_bytes);
+
+    let low_then_high = StateSnapshot::empty()
+        .apply_batch([(low, state(1, 0))])
+        .unwrap()
+        .apply_batch([(high, state(2, 0))])
+        .unwrap();
+    let high_then_low = StateSnapshot::empty()
+        .apply_batch([(high, state(2, 0))])
+        .unwrap()
+        .apply_batch([(low, state(1, 0))])
+        .unwrap();
+    let expected = BTreeMap::from([(low, state(1, 0)), (high, state(2, 0))]);
+
+    assert_eq!(low_then_high, high_then_low);
+    assert_eq!(low_then_high.root(), oracle(&expected));
+    assert_eq!(low_then_high.resident_node_count(), 3);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn incremental_root_matches_full_sparse_root(
+        initial in prop::collection::btree_map(any::<[u8; 32]>(), (any::<u128>(), any::<u64>()), 0..24),
+        updates in prop::collection::btree_map(any::<[u8; 32]>(), (any::<u128>(), any::<u64>()), 0..16),
+        reverse in any::<bool>(),
+    ) {
+        let mut expected = initial
+            .iter()
+            .map(|(address, (balance, nonce))| {
+                (Address32(*address), state(*balance, *nonce))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let snapshot = StateSnapshot::new(expected.iter().map(|(address, state)| (*address, *state)))
+            .unwrap();
+        prop_assert_eq!(snapshot.root(), oracle(&expected));
+        prop_assert_eq!(
+            snapshot.resident_node_count(),
+            expected.len().saturating_mul(2).saturating_sub(usize::from(!expected.is_empty()))
+        );
+
+        let mut batch = updates
+            .iter()
+            .map(|(address, (balance, nonce))| AccountUpdate {
+                address: Address32(*address),
+                state: state(*balance, *nonce),
+            })
+            .collect::<Vec<_>>();
+        if reverse {
+            batch.reverse();
+        }
+        for update in &batch {
+            expected.insert(update.address, update.state);
+        }
+        let ordered = batch
+            .iter()
+            .map(|update| (update.address, update.state))
+            .collect::<BTreeMap<_, _>>();
+        let ordered_incremental = snapshot.apply_ordered(&ordered).unwrap();
+        let incremental = snapshot.apply_batch(batch).unwrap();
+        prop_assert_eq!(&incremental, &ordered_incremental);
+        prop_assert_eq!(incremental.root(), oracle(&expected));
+        prop_assert_eq!(
+            incremental.resident_node_count(),
+            expected.len().saturating_mul(2).saturating_sub(usize::from(!expected.is_empty()))
+        );
+        prop_assert_eq!(
+            incremental.ordered_accounts(),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn random_addresses_keep_the_resident_node_proxy_linear(
+        accounts in prop::collection::btree_map(any::<[u8; 32]>(), (any::<u128>(), any::<u64>()), 1..96),
+    ) {
+        let snapshot = StateSnapshot::new(accounts.iter().map(|(address, (balance, nonce))| {
+            (Address32(*address), state(*balance, *nonce))
+        }))
+        .unwrap();
+        let exact_bound = accounts.len().checked_mul(2).unwrap() - 1;
+        prop_assert_eq!(snapshot.resident_node_count(), exact_bound);
+        prop_assert_eq!(snapshot.root(), oracle(&accounts.into_iter().map(
+            |(address, (balance, nonce))| (Address32(address), state(balance, nonce))
+        ).collect()));
+    }
+}

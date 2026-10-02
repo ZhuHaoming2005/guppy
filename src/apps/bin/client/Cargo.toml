@@ -1,0 +1,36 @@
+[package]
+name = "guppy-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+all-verifiers = ["consensus-registry/all-verifiers"]
+
+[dependencies]
+app-logging = { path = "../../logging" }
+anyhow.workspace = true
+borsh.workspace = true
+clap.workspace = true
+client-sdk = { path = "../../client-sdk" }
+consensus-registry = { path = "../../../consensus/registry", default-features = false }
+hex.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+consensus-guppy = { path = "../../../consensus/guppy", default-features = false }
+consensus-registry = { path = "../../../consensus/registry", default-features = false, features = ["verifier-only-guppy"] }
+axum.workspace = true
+crypto = { path = "../../../core/crypto" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

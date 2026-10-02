@@ -1,0 +1,34 @@
+[package]
+name = "consensus-registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+all-protocols = [
+    "consensus-guppy",
+    "consensus-goldfish",
+]
+all-verifiers = [
+    "verifier-only-guppy",
+    "verifier-only-goldfish",
+]
+consensus-guppy = ["dep:consensus-guppy", "consensus-guppy/engine", "consensus-guppy/human-config"]
+consensus-goldfish = ["dep:consensus-goldfish", "consensus-goldfish/engine", "consensus-goldfish/human-config"]
+verifier-only-guppy = ["dep:consensus-guppy"]
+verifier-only-goldfish = ["dep:consensus-goldfish"]
+
+[dependencies]
+consensus-guppy = { path = "../guppy", optional = true, default-features = false }
+consensus-goldfish = { path = "../goldfish", optional = true, default-features = false }
+consensus-api = { path = "../api" }
+thiserror.workspace = true
+types = { path = "../../core/types" }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

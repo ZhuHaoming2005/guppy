@@ -1,0 +1,42 @@
+{
+  "chain_id": "0707070707070707070707070707070707070707070707070707070707070707",
+  "members": [
+    {
+      "node_id": 1,
+      "ed25519_public_key": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "x25519_public_key": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    }
+  ],
+  "initial_accounts": [
+    {
+      "address": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "balance": "1000000",
+      "next_nonce": "0"
+    }
+  ],
+  "consensus_critical_limits": {
+    "max_tx_bytes": 4096,
+    "max_memo_bytes": 256,
+    "max_transactions_per_block": 100,
+    "max_block_bytes": 1048576,
+    "max_tx_lifetime_blocks": "1000",
+    "max_certificate_signers": 1,
+    "max_protocol_payload_bytes": 1048576,
+    "max_sync_object_bytes": "4194304",
+    "max_sync_session_bytes": "8388608",
+    "max_sync_chunk_bytes": 65536,
+    "max_recovery_manifest_entries": 128
+  },
+  "manifest": {
+    "protocol_id": 7,
+    "epoch": "1",
+    "fault_bound_f": 0,
+    "sleep_bound_s": 0,
+    "protocol_params": {
+      "delta_ms": "500",
+      "confirmation_depth": "4",
+      "schedule_origin_unix_ms": "1",
+      "threshold_public_keys": "8c484fd4ad3f88fa832d286e368df2e61336f7e0ee235dd59e47c177814e938f90534b9480dd3825cd40660b5d9c740a"
+    }
+  }
+}
