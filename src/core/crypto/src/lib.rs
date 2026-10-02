@@ -9,6 +9,7 @@ pub mod random;
 pub mod signature;
 pub mod state_root;
 pub mod threshold;
+pub mod verification_cache;
 
 pub use hash::*;
 pub use pairwise::*;
@@ -17,6 +18,7 @@ pub use random::*;
 pub use signature::*;
 pub use state_root::*;
 pub use threshold::*;
+pub use verification_cache::*;
 
 use thiserror::Error;
 

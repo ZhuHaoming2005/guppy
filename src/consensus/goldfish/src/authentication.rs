@@ -4,8 +4,6 @@ use consensus_api::CodecError;
 use std::collections::BTreeMap;
 use types::{BlockValue, Hash32, NodeId, Validate};
 
-mod verified;
-
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn bad(error: impl ToString) -> CodecError {
     CodecError::Decode(error.to_string())
@@ -20,8 +18,10 @@ pub struct Authentication {
     keys: crypto::ThresholdPublicKeys,
     params: Params,
     genesis: BlockValue,
-    verified: verified::VerifiedStatements,
-    verified_proposals: verified::VerifiedStatements,
+    verified: crypto::VerifiedStatementCache,
+    verified_proposals: crypto::VerifiedStatementCache,
+    #[cfg(test)]
+    verifications: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Authentication {
@@ -51,8 +51,12 @@ impl Authentication {
         )
         .map_err(bad)?;
         Ok(Self {
-            verified: verified::VerifiedStatements::new(members.len()),
-            verified_proposals: verified::VerifiedStatements::new(members.len()),
+            verified: crypto::VerifiedStatementCache::new(members.len().saturating_mul(64)),
+            verified_proposals: crypto::VerifiedStatementCache::new(
+                members.len().saturating_mul(64),
+            ),
+            #[cfg(test)]
+            verifications: std::sync::Arc::default(),
             domain,
             members,
             keys,
@@ -96,6 +100,9 @@ impl Authentication {
     ) -> Result<(), CodecError> {
         let index = self.index(sender)?;
         self.verified.verify(sender, digest, *signature, || {
+            #[cfg(test)]
+            self.verifications
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.keys
                 .authenticate_share(index, digest.as_bytes(), signature)
                 .map(|_| ())
@@ -465,12 +472,15 @@ mod tests {
             )
             .unwrap();
         let p = auth.sign_proposal(&keys[1], block, view).unwrap();
-        let before = auth.verified.verification_count();
+        let before = auth
+            .verifications
+            .load(std::sync::atomic::Ordering::Relaxed);
         for _ in 0..3 {
             auth.verify_proposal(&p).unwrap();
         }
         assert_eq!(
-            auth.verified.verification_count(),
+            auth.verifications
+                .load(std::sync::atomic::Ordering::Relaxed),
             before,
             "identical long views must not repeat pairings"
         );

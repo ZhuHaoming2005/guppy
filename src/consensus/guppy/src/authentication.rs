@@ -4,8 +4,6 @@ use consensus_api::CodecError;
 use std::collections::BTreeSet;
 use types::{BlockValue, Hash32, NodeId, Validate};
 
-mod verified;
-
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn bad(error: impl ToString) -> CodecError {
     CodecError::Decode(error.to_string())
@@ -18,7 +16,7 @@ pub struct Authentication {
     domain: Hash32,
     members: Vec<NodeId>,
     keys: crypto::ThresholdPublicKeys,
-    verified: verified::VerifiedSignatures,
+    verified: crypto::VerifiedStatementCache,
 }
 
 impl Authentication {
@@ -47,7 +45,7 @@ impl Authentication {
         )
         .map_err(bad)?;
         Ok(Self {
-            verified: verified::VerifiedSignatures::new(members.len()),
+            verified: crypto::VerifiedStatementCache::new(members.len().saturating_mul(64)),
             domain,
             members,
             keys,
