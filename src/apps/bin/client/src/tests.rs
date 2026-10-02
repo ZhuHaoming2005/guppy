@@ -73,8 +73,13 @@ fn adapter_policy_preserves_matching_groups_and_ambiguous_evidence_rejection() {
     set.decision_evidence_objects.pop();
     let mut unreferenced = evidence;
     unreferenced.verified_decision_core.consensus_position.index += 1;
-    set.decision_evidence_objects
-        .extend([unreferenced.clone(), unreferenced]);
+    let mut invalid_unreferenced = unreferenced.clone();
+    invalid_unreferenced.logical_ancestry_headers[0].chain_id = ChainId([0x55; 32]);
+    set.decision_evidence_objects.extend([
+        unreferenced.clone(),
+        unreferenced,
+        invalid_unreferenced,
+    ]);
     assert_eq!(policy.evaluate(committee, &set), accepted);
 
     let mut conflicting = set.receipts[..2].to_vec();
@@ -92,6 +97,73 @@ fn adapter_policy_preserves_matching_groups_and_ambiguous_evidence_rejection() {
         policy.evaluate(committee, &set),
         ClientAcceptanceResult::Rejected { .. }
     ));
+}
+
+#[test]
+fn adapter_policy_keeps_protocol_constraints_above_common_receipt_validation() {
+    use client_sdk::{ClientAcceptanceResult, ResolvedReceiptSet};
+
+    let fixture = NetworkFixture::new();
+    let bundle =
+        consensus_registry::create_verifier_bundle(fixture.trust.context().clone()).unwrap();
+    let policy = bundle.client_acceptance_policy();
+    let committee = &fixture.trust.context().committee;
+    for case in 0..5 {
+        let (mut evidence, mut receipts) = fixture.finalized_receipts();
+        match case {
+            0 => {
+                evidence
+                    .verified_decision_core
+                    .consensus_position
+                    .position_kind = ConsensusPositionKind::Chain;
+                evidence.verified_decision_core.consensus_position.index = 0;
+            }
+            1 => evidence.verified_decision_core.consensus_position.index += 1,
+            4 => evidence.verified_decision_core.protocol_id = ProtocolId(9),
+            _ => {}
+        }
+        let evidence_id = decision_evidence_id(&evidence).unwrap();
+        let decision = &evidence.verified_decision_core;
+        for (receipt, key) in receipts.iter_mut().zip(&fixture.validator_keys) {
+            if case == 2 {
+                receipt.finality_reference.reference_kind = FinalityReferenceKind::Direct;
+            } else if case == 3 {
+                receipt.match_core.tx_index = 1;
+            }
+            let delivery = &mut receipt.evidence_bundle.delivery_core;
+            delivery.consensus_position = decision.consensus_position.clone();
+            delivery.protocol_id = decision.protocol_id;
+            delivery.decision_identity = decision_identity(decision).unwrap();
+            receipt.match_core.protocol_id = decision.protocol_id;
+            receipt.evidence_bundle.decision_evidence_id = evidence_id;
+            let reference = &mut receipt.finality_reference;
+            reference.consensus_position = decision.consensus_position.clone();
+            reference.decision_identity = delivery.decision_identity;
+            reference.delivery_id = delivery_id(delivery).unwrap();
+            reference.decision_evidence_id = evidence_id;
+            let digest = receipt_signature_digest(
+                receipt_match_digest(&receipt.match_core).unwrap(),
+                reference,
+            )
+            .unwrap();
+            receipt.signature = key.sign(digest.as_bytes());
+            let signer = &committee.members[usize::try_from(receipt.signer.0 - 1).unwrap()];
+            crypto::validate_replica_receipt_structure(receipt, &evidence, signer).unwrap();
+        }
+        assert!(
+            matches!(
+                policy.evaluate(
+                    committee,
+                    &ResolvedReceiptSet {
+                        receipts,
+                        decision_evidence_objects: vec![evidence],
+                    }
+                ),
+                ClientAcceptanceResult::Rejected { .. }
+            ),
+            "case {case}"
+        );
+    }
 }
 
 struct NetworkFixture {
