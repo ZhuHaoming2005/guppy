@@ -519,6 +519,33 @@ pub enum EngineActionIntent {
     } = 2,
 }
 
+#[must_use]
+pub fn regular_block_ref(block_id: types::BlockId) -> ActionObjectRef {
+    ActionObjectRef {
+        object_kind: ActionObjectKind::RegularBlock,
+        object_id: Hash32(block_id.0),
+    }
+}
+
+#[cfg(feature = "engine-support")]
+impl EngineActionIntent {
+    /// Constructs an absolute timer whose canonical scope is one u64 serial.
+    #[must_use]
+    pub fn absolute_timer(kind: u16, serial: u64, at: u64) -> Self {
+        Self::Direct {
+            declared_object_refs: Vec::new(),
+            body: CanonicalActionBody::Timer {
+                timer: types::TimerOperation::Schedule {
+                    timer_kind: kind,
+                    timer_scope_borsh: serial.to_le_bytes().to_vec(),
+                    deadline_kind: types::DeadlineKind::Absolute,
+                    deadline_value_ms: at,
+                },
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct EngineTransition {
     pub stable_delta: StableDelta,
@@ -527,6 +554,26 @@ pub struct EngineTransition {
 }
 
 impl EngineTransition {
+    /// Per-turn publication budget, not a limit on retained dependencies or history.
+    #[cfg(feature = "engine-support")]
+    #[must_use]
+    pub fn sync_has_capacity(&self) -> bool {
+        self.action_intents
+            .iter()
+            .filter(|intent| {
+                matches!(
+                    intent,
+                    EngineActionIntent::Direct {
+                        body: CanonicalActionBody::Sync { .. },
+                        ..
+                    }
+                )
+            })
+            .take(4)
+            .count()
+            < 4
+    }
+
     #[must_use]
     pub const fn empty() -> Self {
         Self {

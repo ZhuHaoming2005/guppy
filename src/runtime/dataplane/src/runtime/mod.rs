@@ -1,5 +1,7 @@
 //! Bounded validator runtime: one data-plane owner, one ledger owner, and one consensus host.
 
+use consensus_api::regular_block_ref;
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     mem::size_of,
@@ -2025,12 +2027,5 @@ fn block_value(executed: &ExecutedBlock) -> BlockValue {
         block_id: executed.block_id(),
         parent_block_id: executed.block().header.parent_block_id,
         height: executed.block().header.height,
-    }
-}
-
-fn regular_block_ref(block_id: BlockId) -> ActionObjectRef {
-    ActionObjectRef {
-        object_kind: ActionObjectKind::RegularBlock,
-        object_id: Hash32(block_id.0),
     }
 }

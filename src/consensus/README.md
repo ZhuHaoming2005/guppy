@@ -32,6 +32,9 @@ Engines are deterministic and host-neutral. They request `SEND`, `TIMER`,
 `SYNC`, `LOCAL_WORK`, or `DELIVERY`, then wait for the exact completion event.
 Asynchronous work is bound to its action and lifecycle generation; recovery
 also binds its session and request digest. Stale completions are no-ops.
+`consensus-api` shares regular-block references, canonical absolute timer scopes
+and the four-SYNC per-turn publication budget. Timer construction and publication
+helpers require `engine-support`; verifier-only builds omit them.
 
 Generic host work uses
 `WorkAuthorization { class, subject, authorization_digest }`. Snapshot work is

@@ -6,15 +6,15 @@ use consensus_api::{
     CandidateMap, CandidateVec, ConsensusEngine, EngineActionIntent, EngineBootstrap, EngineError,
     EngineEvent, EngineEventBody, EngineEventTiming, EngineRuntimeContext, EngineStatus,
     EngineTransition, FactoryError, ProtocolCodec, ProtocolFactory, ProtocolVerifierBundle,
-    WorkAuthorization,
+    WorkAuthorization, regular_block_ref,
 };
 use std::{collections::BTreeSet, sync::Arc};
 use types::{
-    ActionObjectKind, ActionObjectRef, AuthKind, BlockHeader, BlockId, BlockValue,
-    CanonicalActionBody, ConsensusPosition, ConsensusPositionKind, DeadlineKind, DecisionEvidence,
-    DecisionValue, DeliveryBatchCore, DeliveryCore, DeliveryIntent, FinalizedExecutionAnchor,
-    FullBlock, Hash32, LocalWorkBody, NodeId, ProtocolMessageCore, SyncObjectSelector,
-    TimerOperation, Validate, VerifiedDecisionCore, WorkClass, WorkSubject,
+    ActionObjectKind, AuthKind, BlockHeader, BlockId, BlockValue, CanonicalActionBody,
+    ConsensusPosition, ConsensusPositionKind, DeadlineKind, DecisionEvidence, DecisionValue,
+    DeliveryBatchCore, DeliveryCore, DeliveryIntent, FinalizedExecutionAnchor, FullBlock, Hash32,
+    LocalWorkBody, NodeId, ProtocolMessageCore, SyncObjectSelector, TimerOperation, Validate,
+    VerifiedDecisionCore, WorkClass, WorkSubject,
 };
 
 #[allow(clippy::needless_pass_by_value)]
@@ -465,7 +465,7 @@ impl Engine {
                 ..
             } => {
                 if let Some((slot, parent, parent_value)) = self.build.take() {
-                    if block_ref != block_ref_for(block_value.block_id)
+                    if block_ref != regular_block_ref(block_value.block_id)
                         || block_value.parent_block_id != parent_value.block_id
                         || parent_value.height.checked_add(1) != Some(block_value.height)
                     {
@@ -692,7 +692,9 @@ impl Engine {
                 .serial
                 .checked_add(1)
                 .ok_or(EngineError::Arithmetic("Goldfish continuation"))?;
-            transition.action_intents.push(timer(2, self.serial, at)?);
+            transition
+                .action_intents
+                .push(EngineActionIntent::absolute_timer(2, self.serial, at));
             self.continuation_timer = Some(self.serial);
         }
         Ok(())
@@ -741,7 +743,7 @@ impl Engine {
                 block_id: block.value.block_id,
             })?;
             transition.action_intents.push(EngineActionIntent::Direct {
-                declared_object_refs: vec![block_ref_for(block.value.block_id)],
+                declared_object_refs: vec![regular_block_ref(block.value.block_id)],
                 body: CanonicalActionBody::LocalWork {
                     work: LocalWorkBody::ValidateBlock {
                         block_id: block.value.block_id,
@@ -902,7 +904,7 @@ impl Engine {
         selector: SyncObjectSelector,
         transition: &mut EngineTransition,
     ) -> Result<(), EngineError> {
-        if self.fetches.contains_key(&id) || !sync_has_capacity(transition) {
+        if self.fetches.contains_key(&id) || !transition.sync_has_capacity() {
             return Ok(());
         }
         let subject = match selector {
@@ -960,7 +962,7 @@ impl Engine {
             .collect::<Vec<_>>();
         due.sort_unstable();
         for (_, id) in due {
-            if !sync_has_capacity(transition) {
+            if !transition.sync_has_capacity() {
                 break;
             }
             let mut fetch = self.fetches.remove(&id).expect("due fetch");
@@ -994,7 +996,9 @@ impl Engine {
                     .serial
                     .checked_add(1)
                     .ok_or(EngineError::Arithmetic("Goldfish fetch timer"))?;
-                transition.action_intents.push(timer(3, self.serial, at)?);
+                transition
+                    .action_intents
+                    .push(EngineActionIntent::absolute_timer(3, self.serial, at));
             }
             self.fetch_timer = next;
         }
@@ -1073,7 +1077,7 @@ impl Engine {
             SyncObjectSelector::Block { block_id } => {
                 let Some(object) = objects
                     .iter()
-                    .find(|o| o.object_ref == block_ref_for(*block_id))
+                    .find(|o| o.object_ref == regular_block_ref(*block_id))
                 else {
                     return Ok(());
                 };
@@ -1161,45 +1165,6 @@ impl Engine {
             .push(EngineActionIntent::DeliveryLogical { delivery });
         Ok(())
     }
-}
-
-fn block_ref_for(block_id: BlockId) -> ActionObjectRef {
-    ActionObjectRef {
-        object_kind: ActionObjectKind::RegularBlock,
-        object_id: Hash32(block_id.0),
-    }
-}
-
-// Per-turn publication budget, not a limit on retained dependencies or chain
-// length. Unpublished requests remain discoverable on the next completion/timer.
-fn sync_has_capacity(transition: &EngineTransition) -> bool {
-    transition
-        .action_intents
-        .iter()
-        .filter(|intent| {
-            matches!(
-                intent,
-                EngineActionIntent::Direct {
-                    body: CanonicalActionBody::Sync { .. },
-                    ..
-                }
-            )
-        })
-        .count()
-        < 4
-}
-fn timer(kind: u16, serial: u64, at: u64) -> Result<EngineActionIntent, EngineError> {
-    Ok(EngineActionIntent::Direct {
-        declared_object_refs: Vec::new(),
-        body: CanonicalActionBody::Timer {
-            timer: TimerOperation::Schedule {
-                timer_kind: kind,
-                timer_scope_borsh: encode(&serial).map_err(input)?,
-                deadline_kind: DeadlineKind::Absolute,
-                deadline_value_ms: at,
-            },
-        },
-    })
 }
 
 impl ConsensusEngine for Engine {
