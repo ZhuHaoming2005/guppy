@@ -130,6 +130,18 @@ fn assemble(
     arrival: u64,
 ) -> Result<Option<(Proposal, u64)>, EngineError> {
     let key = (sender, id);
+    if let Some((previous, first_arrival)) = assemblies
+        .get(&key)
+        .and_then(|assembly| assembly.parts.get(&part.offset))
+    {
+        if *previous != part.pieces {
+            assemblies.remove_discard(&key);
+            return Ok(None);
+        }
+        if arrival >= *first_arrival {
+            return Ok(None);
+        }
+    }
     let assembly = assemblies.entry(key).or_insert_with(|| ProposalAssembly {
         block: part.block,
         signature: part.signature,
@@ -138,14 +150,7 @@ fn assemble(
         received: 0,
         complete_arrival: None,
     });
-    if let Some((previous, first_arrival)) = assembly.parts.get_mut(&part.offset) {
-        if *previous != part.pieces {
-            assemblies.remove_discard(&key);
-            return Ok(None);
-        }
-        if arrival >= *first_arrival {
-            return Ok(None);
-        }
+    if let Some((_, first_arrival)) = assembly.parts.get_mut(&part.offset) {
         *first_arrival = arrival;
     } else {
         // Full views are strictly canonical. Check neighboring received ranges now,
@@ -291,6 +296,58 @@ mod tests {
             parts.last().unwrap().clone(),
             NodeId(3),
             1000,
+        );
+        let retained = assemblies.clone();
+        for arrival in [1000, 1001] {
+            assert!(
+                receive(
+                    &mut assemblies,
+                    codec,
+                    parts.last().unwrap().clone(),
+                    NodeId(3),
+                    arrival,
+                )
+                .is_none()
+            );
+            assert!(
+                assemblies.ptr_eq(&retained),
+                "duplicate keeps shared candidate storage"
+            );
+        }
+        assert!(
+            receive(
+                &mut assemblies,
+                codec,
+                parts.last().unwrap().clone(),
+                NodeId(3),
+                999,
+            )
+            .is_none()
+        );
+        assert!(!assemblies.ptr_eq(&retained));
+        assert_eq!(
+            retained
+                .values()
+                .next()
+                .unwrap()
+                .parts
+                .values()
+                .next()
+                .unwrap()
+                .1,
+            1000
+        );
+        assert_eq!(
+            assemblies
+                .values()
+                .next()
+                .unwrap()
+                .parts
+                .values()
+                .next()
+                .unwrap()
+                .1,
+            999
         );
         let mut completed = None;
         for part in parts[..parts.len() - 1].iter().rev() {
