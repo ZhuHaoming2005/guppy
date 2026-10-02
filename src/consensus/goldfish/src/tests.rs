@@ -1726,3 +1726,90 @@ fn cached_unbuffered_vote_target_requests_protocol_sync() {
         EngineActionIntent::Direct { body: CanonicalActionBody::Sync { selector: types::SyncObjectSelector::ProtocolObject { object_id, .. }, .. }, .. }
         if *object_id == parent_id)));
 }
+
+#[test]
+fn simulator_drives_real_engine_at_absolute_slot_boundary() {
+    struct Ports(Vec<consensus_api::EngineActionIntent>);
+    impl simulator::SimulationPorts for Ports {
+        fn persist(
+            &mut self,
+            _: u64,
+            delta: &consensus_api::StableDelta,
+        ) -> Result<(), consensus_api::EngineError> {
+            assert!(delta.operations.is_empty());
+            Ok(())
+        }
+        fn publish_content(
+            &mut self,
+            _: u64,
+            _: Vec<consensus_api::ContentAttachment>,
+        ) -> Result<(), consensus_api::EngineError> {
+            Ok(())
+        }
+        fn dispatch(
+            &mut self,
+            _: u64,
+            action: consensus_api::EngineActionIntent,
+        ) -> Result<Vec<(EngineEvent, EngineEventTiming)>, consensus_api::EngineError> {
+            self.0.push(action);
+            Ok(vec![])
+        }
+    }
+    let (context, keys) = fixture();
+    let bundle = VerifierBundle::new(context.clone()).unwrap();
+    let mut factory = Factory::new(NodeId(1), context).unwrap();
+    factory.bind_threshold_share(keys[0].clone()).unwrap();
+    let engine = factory.create(runtime(), bootstrap(&bundle)).unwrap();
+    let mut host = simulator::SimulationHost::new(engine, 1, 4, 16).unwrap();
+    let mut ports = Ports(vec![]);
+    host.enqueue(
+        event(EngineEventBody::Lifecycle {
+            lifecycle_kind: 2,
+            recovery_session_id: None,
+        }),
+        timing(800),
+    )
+    .unwrap();
+    assert_eq!(host.drive(&mut ports, 1).unwrap(), 1);
+    assert_eq!(host.engine().status().current_view, Some(0));
+    host.enqueue(
+        event(EngineEventBody::TransactionAvailable {
+            tx_id: types::TxId([1; 32]),
+        }),
+        timing(1000),
+    )
+    .unwrap();
+    assert_eq!(host.drive(&mut ports, 1).unwrap(), 1);
+    // Goldfish closes reception through the boundary before entering Propose.
+    assert_eq!(host.engine().status().current_view, Some(0));
+    host.enqueue(
+        event(EngineEventBody::TransactionAvailable {
+            tx_id: types::TxId([1; 32]),
+        }),
+        timing(1001),
+    )
+    .unwrap();
+    assert_eq!(host.drive(&mut ports, 1).unwrap(), 1);
+    assert_eq!(host.engine().status().current_view, Some(1));
+    // Wake first retains DREAMY reception through Confirm; the next slot builds.
+    for now in [1101, 1201, 1301, 1401] {
+        host.enqueue(
+            event(EngineEventBody::TransactionAvailable {
+                tx_id: types::TxId([1; 32]),
+            }),
+            timing(now),
+        )
+        .unwrap();
+        assert_eq!(host.drive(&mut ports, 1).unwrap(), 1);
+    }
+    assert_eq!(host.engine().status().current_view, Some(2));
+    assert!(ports.0.iter().any(|action| matches!(
+        action,
+        consensus_api::EngineActionIntent::Direct {
+            body: types::CanonicalActionBody::LocalWork {
+                work: types::LocalWorkBody::BuildProposal { .. }
+            },
+            ..
+        }
+    )));
+}

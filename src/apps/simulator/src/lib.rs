@@ -1,8 +1,8 @@
 //! Deterministic virtual network and global safety oracle.
 //!
 //! This crate deliberately has no Tokio, socket, database, or protocol-crate
-//! dependency. Its tests exercise the generic host, virtual network and safety
-//! oracle; the protocol crates do not currently integrate this simulator.
+//! dependency. Protocol crates test their real timestamped engines through
+//! this host using test-only dependency edges.
 
 #![forbid(unsafe_code)]
 

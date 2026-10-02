@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use consensus_api::{
     ConsensusEngine, ContentAttachment, EngineActionIntent, EngineError, EngineEvent,
-    EngineEventBody, EngineTransition, StableDelta,
+    EngineEventBody, EngineEventTiming, EngineTransition, StableDelta,
 };
 use types::{CanonicalActionPayload, Validate};
 
@@ -48,24 +48,24 @@ pub trait SimulationPorts {
         &mut self,
         generation: u64,
         action: EngineActionIntent,
-    ) -> Result<Vec<EngineEvent>, EngineError>;
+    ) -> Result<Vec<(EngineEvent, EngineEventTiming)>, EngineError>;
 }
 
 /// Single-owner simulation driver with bounded turns and lifecycle fencing.
-pub struct SimulationHost<E> {
-    engine: E,
+pub struct SimulationHost {
+    engine: Box<dyn ConsensusEngine>,
     generation: u64,
-    queue: VecDeque<EngineEvent>,
+    queue: VecDeque<(EngineEvent, EngineEventTiming)>,
     max_pending_events: usize,
     max_actions_per_turn: usize,
     failed: bool,
 }
 
-impl<E: ConsensusEngine> SimulationHost<E> {
+impl SimulationHost {
     /// # Errors
     /// Rejects a zero generation or unusable queue/action capacities.
     pub fn new(
-        engine: E,
+        engine: Box<dyn ConsensusEngine>,
         generation: u64,
         event_capacity: usize,
         action_capacity: usize,
@@ -86,14 +86,19 @@ impl<E: ConsensusEngine> SimulationHost<E> {
     }
 
     #[must_use]
-    pub const fn engine(&self) -> &E {
-        &self.engine
+    pub fn engine(&self) -> &dyn ConsensusEngine {
+        self.engine.as_ref()
     }
 
-    /// Queues one event. Completions from another lifecycle are inert.
+    /// Queues one event with its virtual reception, observation and ingress-close
+    /// times. Completions from another lifecycle are inert.
     /// # Errors
     /// Returns a capacity, invalid-event or terminal host failure.
-    pub fn enqueue(&mut self, event: EngineEvent) -> Result<(), EngineError> {
+    pub fn enqueue(
+        &mut self,
+        event: EngineEvent,
+        timing: EngineEventTiming,
+    ) -> Result<(), EngineError> {
         if self.failed {
             return Err(EngineError::InvalidInput("simulation host failed".into()));
         }
@@ -108,7 +113,7 @@ impl<E: ConsensusEngine> SimulationHost<E> {
                 "simulation event queue is full".into(),
             ));
         }
-        self.queue.push_back(event);
+        self.queue.push_back((event, timing));
         Ok(())
     }
 
@@ -125,24 +130,24 @@ impl<E: ConsensusEngine> SimulationHost<E> {
         }
         let mut turns = 0;
         while turns < max_turns {
-            let Some(event) = self.queue.pop_front() else {
+            let Some((event, timing)) = self.queue.pop_front() else {
                 break;
             };
             let mut invalid = None;
             let maximum = self.max_actions_per_turn;
-            let transition = self
-                .engine
-                .on_event_with_admission(event, &mut |transition, _| {
-                    let result = transition
-                        .validate()
-                        .map_err(|error| EngineError::InvalidInput(error.to_string()))
-                        .and_then(|()| validate_actions(&transition.action_intents));
-                    if let Err(error) = result {
-                        invalid = Some(error);
-                        return false;
-                    }
-                    transition.action_intents.len() <= maximum
-                })?;
+            let transition =
+                self.engine
+                    .on_event_with_timing(event, timing, &mut |transition, _| {
+                        let result = transition
+                            .validate()
+                            .map_err(|error| EngineError::InvalidInput(error.to_string()))
+                            .and_then(|()| validate_actions(&transition.action_intents));
+                        if let Err(error) = result {
+                            invalid = Some(error);
+                            return false;
+                        }
+                        transition.action_intents.len() <= maximum
+                    })?;
             let Some(EngineTransition {
                 stable_delta,
                 content_attachments,
@@ -157,8 +162,8 @@ impl<E: ConsensusEngine> SimulationHost<E> {
                 ports.persist(self.generation, &stable_delta)?;
                 ports.publish_content(self.generation, content_attachments)?;
                 for action in action_intents {
-                    for completion in ports.dispatch(self.generation, action)? {
-                        self.enqueue(completion)?;
+                    for (completion, timing) in ports.dispatch(self.generation, action)? {
+                        self.enqueue(completion, timing)?;
                     }
                 }
                 Ok(())
