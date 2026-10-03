@@ -254,6 +254,98 @@ fn wake(engine: &mut dyn ConsensusEngine) {
     );
 }
 
+#[test]
+fn wake_dependency_backlog_retries_keep_oldest_order_and_rejected_turns() {
+    let (mut engine, bundle, keys) = setup(1001);
+    let targets = (1_u8..=10)
+        .map(|id| Hash32([id; 32]))
+        .collect::<std::collections::BTreeSet<_>>();
+    for target in &targets {
+        let vote = bundle
+            .codec
+            .authentication()
+            .sign_vote(&keys[1], NodeId(2), 1, *target)
+            .unwrap();
+        let transition = apply(
+            &mut *engine,
+            peer_payload(&bundle, WirePayload::Vote(vote), 2),
+            800,
+        );
+        assert!(transition.action_intents.is_empty());
+    }
+    let mut first = Some(apply(
+        &mut *engine,
+        EngineEventBody::Lifecycle {
+            lifecycle_kind: 2,
+            recovery_session_id: None,
+        },
+        1000,
+    ));
+    for now in [1000, 1204] {
+        if now == 1204 {
+            for at in [1101, 1201] {
+                tick(&mut *engine, at);
+            }
+        }
+        let rejected = if now == 1204 {
+            let mut rejected = None;
+            let result = engine
+                .on_event_with_timing(
+                    event(EngineEventBody::TransactionAvailable {
+                        tx_id: TxId([1; 32]),
+                    }),
+                    timing(now),
+                    &mut |transition, _| {
+                        rejected = Some(transition.clone());
+                        false
+                    },
+                )
+                .unwrap();
+            assert!(result.is_none());
+            rejected
+        } else {
+            None
+        };
+        let mut requested = std::collections::BTreeSet::new();
+        for batch_index in 0..3 {
+            let transition = first.take().unwrap_or_else(|| tick(&mut *engine, now));
+            if batch_index == 0
+                && let Some(rejected) = &rejected
+            {
+                assert_eq!(
+                    &transition, rejected,
+                    "rejected retries leave no partial turn"
+                );
+            }
+            let batch = transition
+                .action_intents
+                .iter()
+                .filter_map(|intent| match intent {
+                    EngineActionIntent::Direct {
+                        body:
+                            CanonicalActionBody::Sync {
+                                selector:
+                                    types::SyncObjectSelector::ProtocolObject { object_id, .. },
+                                ..
+                            },
+                        ..
+                    } => Some(*object_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let expected = targets
+                .iter()
+                .filter(|id| !requested.contains(*id))
+                .take(4)
+                .copied()
+                .collect::<Vec<_>>();
+            assert_eq!(batch, expected, "oldest due ties keep their ID order");
+            requested.extend(batch);
+        }
+        assert_eq!(requested, targets);
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn peer_payload(bundle: &VerifierBundle, payload: WirePayload, member: u8) -> EngineEventBody {
     let codec = bundle.codec();

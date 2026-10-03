@@ -437,8 +437,27 @@ fn wake_dependency_backlog_and_retries_are_bounded_without_losing_targets() {
                     .unwrap();
             }
         }
+        let rejected = if now == 1204 {
+            let mut rejected = None;
+            let result = engine
+                .on_event_with_timing(
+                    event(EngineEventBody::TransactionAvailable {
+                        tx_id: types::TxId([1; 32]),
+                    }),
+                    timing(now),
+                    &mut |transition, _| {
+                        rejected = Some(transition.clone());
+                        false
+                    },
+                )
+                .unwrap();
+            assert!(result.is_none());
+            rejected
+        } else {
+            None
+        };
         let mut requested = BTreeSet::new();
-        for _ in 0..3 {
+        for batch_index in 0..3 {
             let transition = engine
                 .on_event_with_timing(
                     event(EngineEventBody::TransactionAvailable {
@@ -465,7 +484,21 @@ fn wake_dependency_backlog_and_retries_are_bounded_without_losing_targets() {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            assert!(batch.len() <= 4);
+            if batch_index == 0
+                && let Some(rejected) = &rejected
+            {
+                assert_eq!(
+                    &transition, rejected,
+                    "rejected retries leave no partial turn"
+                );
+            }
+            let expected = targets
+                .iter()
+                .filter(|id| !requested.contains(*id))
+                .take(4)
+                .copied()
+                .collect::<Vec<_>>();
+            assert_eq!(batch, expected, "oldest due ties keep their ID order");
             for id in batch {
                 assert!(requested.insert(id), "retry batches must rotate fairly");
             }

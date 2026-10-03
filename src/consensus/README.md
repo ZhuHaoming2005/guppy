@@ -35,6 +35,8 @@ also binds its session and request digest. Stale completions are no-ops.
 `consensus-api` shares regular-block references, canonical absolute timer scopes
 and the four-SYNC per-turn publication budget. Timer construction and publication
 helpers require `engine-support`; verifier-only builds omit them.
+Retry adapters select at most four oldest-due requests before sorting the batch;
+remaining dependencies stay retained for subsequent turns.
 
 Generic host work uses
 `WorkAuthorization { class, subject, authorization_digest }`. Snapshot work is

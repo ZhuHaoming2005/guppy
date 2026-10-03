@@ -960,6 +960,12 @@ impl Engine {
             .iter()
             .filter_map(|(id, f)| (f.retry_at <= now).then_some((f.retry_at, *id)))
             .collect::<Vec<_>>();
+        // Only four retries can be published; all other requests remain retained.
+        // ponytail: scan retained fetches; index deadlines if this remains hot.
+        if due.len() > 4 {
+            due.select_nth_unstable(4);
+            due.truncate(4);
+        }
         due.sort_unstable();
         for (_, id) in due {
             if !transition.sync_has_capacity() {
