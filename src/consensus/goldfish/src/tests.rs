@@ -974,6 +974,17 @@ fn proposal_receipts_preserve_cutoffs_across_duplicate_dispatch_order() {
         ),
         ("parts", vec![(2, FIRST, 1499), (2, LAST, 1499)], true),
         (
+            "cached repeated parts",
+            vec![
+                (2, FIRST, 1499),
+                (2, FIRST, 1499),
+                (2, FIRST, 1501),
+                (2, LAST, 1499),
+                (2, LAST, 1499),
+            ],
+            true,
+        ),
+        (
             "late parts first",
             vec![
                 (3, FIRST, 1501),
@@ -1128,18 +1139,36 @@ fn proposal_receipts_preserve_cutoffs_across_duplicate_dispatch_order() {
         packets.push(WirePayload::ProposalPart(altered));
         let mut validation = None;
         for (peer, packet, received) in schedule {
+            let event = event(peer_payload(&bundle, packets[packet].clone(), peer));
+            let timing = EngineEventTiming {
+                received_unix_ms: received,
+                observed_unix_ms: 1502,
+                ingress_closed_through_unix_ms: Some(1498),
+            };
+            let rejected =
+                if case == "duplicate after completion" && packet == FIRST && received == 1499 {
+                    let mut rejected = None;
+                    let result = engine
+                        .on_event_with_timing(event.clone(), timing, &mut |transition, _| {
+                            rejected = Some(transition.clone());
+                            false
+                        })
+                        .unwrap();
+                    assert!(result.is_none());
+                    rejected
+                } else {
+                    None
+                };
             let output = engine
-                .on_event_with_timing(
-                    event(peer_payload(&bundle, packets[packet].clone(), peer)),
-                    EngineEventTiming {
-                        received_unix_ms: received,
-                        observed_unix_ms: 1502,
-                        ingress_closed_through_unix_ms: Some(1498),
-                    },
-                    &mut |_, _| true,
-                )
+                .on_event_with_timing(event, timing, &mut |_, _| true)
                 .unwrap()
                 .unwrap();
+            if let Some(rejected) = rejected {
+                assert_eq!(
+                    output, rejected,
+                    "earlier duplicate receipt rolls back on rejection"
+                );
+            }
             if output.action_intents.iter().any(|intent| {
                 matches!(intent,
                     EngineActionIntent::Direct { body: CanonicalActionBody::LocalWork {

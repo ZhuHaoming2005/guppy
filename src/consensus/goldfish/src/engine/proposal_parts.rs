@@ -47,16 +47,18 @@ impl Engine {
     pub(super) fn receive_wire(
         &mut self,
         sender: types::NodeId,
-        payload: WirePayload,
+        payload: Arc<WirePayload>,
         arrival: u64,
         now: u64,
     ) -> Result<(), EngineError> {
         // The codec has authenticated this frame and its signed commitment.
-        let WirePayload::ProposalPart(p) = payload else {
+        let WirePayload::ProposalPart(p) = payload.as_ref() else {
             return self.apply_protocol(
                 now,
                 Event::Receive {
-                    payload: payload.complete().expect("complete frame"),
+                    payload: Arc::unwrap_or_clone(payload)
+                        .complete()
+                        .expect("complete frame"),
                     arrival_ms: arrival,
                 },
             );
@@ -127,7 +129,7 @@ fn assemble(
     assemblies: &mut CandidateMap<(types::NodeId, types::Hash32), ProposalAssembly>,
     sender: types::NodeId,
     id: types::Hash32,
-    part: ProposalPart,
+    part: &ProposalPart,
     arrival: u64,
 ) -> Result<Option<(Proposal, u64)>, EngineError> {
     let key = (sender, id);
@@ -144,7 +146,7 @@ fn assemble(
         }
     }
     let assembly = assemblies.entry(key).or_insert_with(|| ProposalAssembly {
-        block: part.block,
+        block: part.block.clone(),
         signature: part.signature,
         view_hash: part.view_hash,
         parts: CandidateMap::new(),
@@ -190,7 +192,7 @@ fn assemble(
         assembly.received += part.pieces.len();
         assembly
             .parts
-            .insert_discard(part.offset, (part.pieces, arrival));
+            .insert_discard(part.offset, (part.pieces.clone(), arrival));
     }
     if assembly.received != part.piece_count as usize {
         return Ok(None);
@@ -240,12 +242,15 @@ mod tests {
         sender: NodeId,
         arrival: u64,
     ) -> Option<(Proposal, u64)> {
-        codec
+        let payload = codec
             .decode_payload(
                 PROPOSAL_PART,
-                &borsh::to_vec(&WirePayload::ProposalPart(part.clone())).unwrap(),
+                &borsh::to_vec(&WirePayload::ProposalPart(part)).unwrap(),
             )
             .unwrap();
+        let WirePayload::ProposalPart(part) = payload else {
+            unreachable!()
+        };
         let id = Authentication::proposal_id(
             &part.block,
             part.piece_count,
@@ -253,7 +258,7 @@ mod tests {
             &part.signature,
         )
         .unwrap();
-        assemble(assemblies, sender, id, part, arrival).unwrap()
+        assemble(assemblies, sender, id, &part, arrival).unwrap()
     }
 
     #[test]

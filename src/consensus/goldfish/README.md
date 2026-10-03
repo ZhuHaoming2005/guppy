@@ -61,6 +61,8 @@ growing: per-frame bounds and signatures bound neither their total number nor
 their total unverified bytes.
 This resource-exhaustion boundary remains unresolved. Assembly and verification
 must fit the declared timing budget.
+Authenticated cached payloads are borrowed during assembly. Incoming pieces are
+copied only for a new range; duplicates still preserve their earliest receipt time.
 Each assembly accounts for canonical retained piece bytes, including partition
 Vec length prefixes. Duplicates add no bytes. The authenticated incomplete-view
 regression measures this growth; these counts are not heap/RSS measurements or

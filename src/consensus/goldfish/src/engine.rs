@@ -452,12 +452,7 @@ impl Engine {
                     .authenticate_message(&message, None)
                     .map_err(input)?;
                 self.record_console(ConsoleEvent::received(message_id, sender, &payload));
-                self.receive_wire(
-                    sender,
-                    Arc::unwrap_or_clone(payload),
-                    timing.received_unix_ms,
-                    now,
-                )?;
+                self.receive_wire(sender, payload, timing.received_unix_ms, now)?;
             }
             EngineEventBody::ProposalReady {
                 block_value,
