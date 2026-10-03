@@ -1,7 +1,10 @@
 use crate::{Block, Params, Payload, Piece, Proposal, Vote};
 use borsh::BorshSerialize;
 use consensus_api::CodecError;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
 use types::{BlockValue, Hash32, NodeId, Validate};
 
 #[allow(clippy::needless_pass_by_value)]
@@ -20,8 +23,15 @@ pub struct Authentication {
     genesis: BlockValue,
     verified: crypto::VerifiedStatementCache,
     verified_proposals: crypto::VerifiedStatementCache,
+    verified_views: Arc<Mutex<BTreeMap<NodeId, VerifiedView>>>,
     #[cfg(test)]
     verifications: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedView {
+    slot: u64,
+    pieces: Arc<BTreeSet<Hash32>>,
 }
 
 impl Authentication {
@@ -55,6 +65,7 @@ impl Authentication {
             verified_proposals: crypto::VerifiedStatementCache::new(
                 members.len().saturating_mul(64),
             ),
+            verified_views: Arc::default(),
             #[cfg(test)]
             verifications: std::sync::Arc::default(),
             domain,
@@ -364,7 +375,10 @@ impl Authentication {
     }
 
     /// Checks the complete view once per exact signed commitment. The bounded
-    /// cache stores verdicts, never historical payload copies or application validity.
+    /// caches store verdicts, never historical payload copies or application validity.
+    /// One latest complete view per fixed member retains exact piece verdicts;
+    /// their hashes may grow with valid history, independently of the small
+    /// transient signature cache. Every new view still checks ordering and ancestry.
     /// # Errors
     /// Rejects invalid signatures, lotteries, ordering or self-contained ancestry.
     pub fn verify_proposal(&self, p: &Proposal) -> Result<(), CodecError> {
@@ -377,6 +391,17 @@ impl Authentication {
             .verify(p.block.proposer, digest, p.signature, || {
                 self.prevalidate_block(&p.block)?;
                 self.verify(p.block.proposer, digest, &p.signature)?;
+                let verified_views = self
+                    .verified_views
+                    .lock()
+                    .map(|views| {
+                        views
+                            .values()
+                            .map(|view| Arc::clone(&view.pieces))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let mut verified_pieces = BTreeSet::new();
                 let genesis = Hash32(self.genesis.block_id.0);
                 let mut blocks = BTreeMap::new();
                 let mut previous: Option<Vec<u8>> = None;
@@ -388,13 +413,25 @@ impl Authentication {
                         return Err(bad("noncanonical or nonhistorical Goldfish view"));
                     }
                     previous = Some(bytes);
+                    // The exact canonical piece includes the signer, coordinates,
+                    // lottery and signature. Reuse only immutable authentication,
+                    // never target availability or application validity.
+                    let piece_id = self.digest("GOLDFISH_VERIFIED_PIECE", piece)?;
+                    let authenticated = verified_views.iter().any(|view| view.contains(&piece_id));
                     match piece {
                         Piece::Block(b) => {
-                            self.prevalidate_block(b)?;
+                            if !authenticated {
+                                self.prevalidate_block(b)?;
+                            }
                             blocks.insert(Self::block_id(b)?, b);
                         }
-                        Piece::Vote(v) => self.verify_vote(v)?,
+                        Piece::Vote(v) => {
+                            if !authenticated {
+                                self.verify_vote(v)?;
+                            }
+                        }
                     }
+                    verified_pieces.insert(piece_id);
                 }
                 let reference = |id: Hash32| {
                     if id == genesis {
@@ -421,7 +458,19 @@ impl Authentication {
                         return Err(bad("proposal omits vote target or votes before it exists"));
                     }
                 }
-
+                if let Ok(mut views) = self.verified_views.lock()
+                    && views
+                        .get(&p.block.proposer)
+                        .is_none_or(|view| view.slot < p.block.slot)
+                {
+                    views.insert(
+                        p.block.proposer,
+                        VerifiedView {
+                            slot: p.block.slot,
+                            pieces: Arc::new(verified_pieces),
+                        },
+                    );
+                }
                 Ok(())
             })
     }
@@ -429,6 +478,85 @@ impl Authentication {
 #[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn growing_views_reuse_exact_history_without_trusting_changed_pieces() {
+        let (context, keys) = crate::tests::fixture();
+        let bundle = crate::VerifierBundle::new(context).unwrap();
+        let auth = bundle.codec().authentication();
+        let mut value = auth.genesis.clone();
+        let mut parent = Hash32(value.block_id.0);
+        let mut view = Vec::new();
+        for slot in 1_u64..=40 {
+            let mut bytes = [7; 32];
+            bytes[..8].copy_from_slice(&slot.to_le_bytes());
+            let block = auth
+                .sign_block(
+                    &keys[0],
+                    NodeId(1),
+                    slot,
+                    parent,
+                    types::BlockValue {
+                        block_id: types::BlockId(bytes),
+                        parent_block_id: value.block_id,
+                        height: slot,
+                    },
+                )
+                .unwrap();
+            let before = auth
+                .verifications
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let proposal = auth
+                .sign_proposal(&keys[0], block.clone(), view.clone())
+                .unwrap();
+            let pairings = auth
+                .verifications
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - before;
+            assert!(
+                pairings <= 11,
+                "slot {slot} repeated historical pairings: {pairings}"
+            );
+            if slot == 40 {
+                let mut forged = proposal.clone();
+                let Piece::Block(old) = &mut forged.view[0] else {
+                    unreachable!()
+                };
+                old.signature[0] ^= 1;
+                let digest = auth
+                    .proposal_digest(
+                        &forged.block,
+                        u32::try_from(forged.view.len()).unwrap(),
+                        Authentication::view_hash(&forged.view).unwrap(),
+                    )
+                    .unwrap();
+                forged.signature = keys[0].sign(digest.as_bytes());
+                assert!(auth.verify_proposal(&forged).is_err());
+                auth.verify_proposal(&proposal).unwrap();
+                let views = auth.verified_views.lock().unwrap();
+                assert_eq!(views.len(), 1);
+                assert_eq!(views[&NodeId(1)].slot, slot);
+                assert_eq!(views[&NodeId(1)].pieces.len(), view.len());
+            }
+            let previous_parent = block.parent;
+            value = block.value.clone();
+            parent = Authentication::block_id(&block).unwrap();
+            view.push(Piece::Block(block));
+            for (index, key) in keys.iter().enumerate().skip(1) {
+                let sender = NodeId(u32::try_from(index).unwrap() + 1);
+                view.push(Piece::Block(
+                    auth.sign_block(key, sender, slot, previous_parent, value.clone())
+                        .unwrap(),
+                ));
+            }
+            for (index, key) in keys.iter().enumerate() {
+                let sender = NodeId(u32::try_from(index).unwrap() + 1);
+                view.push(Piece::Vote(
+                    auth.sign_vote(key, sender, slot, parent).unwrap(),
+                ));
+            }
+        }
+    }
 
     #[test]
     fn whole_view_verdict_survives_signature_eviction_and_never_trusts_a_manifest_alone() {

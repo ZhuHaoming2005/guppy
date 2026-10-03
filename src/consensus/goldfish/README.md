@@ -14,8 +14,9 @@ replicas merge the minimum-VRF proposal and eligible voters vote using the
 previous slot's votes. At 2 delta they merge Buffer and advance the fast head
 using `ceil(n * (3/4 + epsilon/2) * p_v)` distinct subtree supporters. At
 3 delta they merge again and output the longer compatible prefix of the fast
-head and the slot-depth head. Confirmation never rolls back; conflicting
-prefixes fail closed. Application height is independent of protocol slot.
+head and the slot-depth head. Confirmation never rolls back; incompatible
+ADVANCE candidates terminate only that handler. Non-contiguous application
+delivery still fails closed. Application height is independent of protocol slot.
 
 Incoming blocks require application validation relative to their parent.
 Future pieces, missing dependencies and incomplete proposals wait without
@@ -93,8 +94,13 @@ Identity provisioning uses threshold **f+1** so the declared faulty set cannot
 interpolate another member's signing key. There is no threshold finality proof.
 Exact authenticated frames reuse the shared message verification cache. A
 separate bounded cache retains successful whole-proposal verification verdicts,
-so repeated views do not rerun historical BLS checks; neither cache substitutes
-for application validation or mutable protocol eligibility.
+and the latest complete view per fixed member retains exact authenticated piece
+hashes. New views reuse those historical signature verdicts while rechecking
+canonical order, every parent and vote target, and the new signed commitment.
+Piece hashes grow with retained valid history; old proposals cannot replace a
+newer member's view. These verdicts never substitute for application validation
+or mutable protocol eligibility. A failed ADVANCE ancestry requirement ends only
+its phase handler, preserving fast and confirmed heads and future timers.
 Client acceptance uses **f+1 matching post-finalization receipts**, distinct
 from a local fast or depth confirmation. The native proof catalog is empty.
 

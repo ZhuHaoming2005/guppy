@@ -1004,7 +1004,10 @@ impl Protocol {
                     .collect::<Vec<_>>();
                 candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 if let Some((_, _, id)) = candidates.first() {
-                    self.fast = self.advance_head(self.fast, *id)?;
+                    let Some(head) = self.advance_head(self.fast, *id) else {
+                        return Ok(());
+                    };
+                    self.fast = head;
                 }
             }
             Phase::Confirm => {
@@ -1022,8 +1025,12 @@ impl Protocol {
                             .find(|id| self.block_slot(*id).is_some_and(|s| s <= cutoff))
                     })
                     .unwrap_or(self.genesis);
-                let candidate = self.advance_head(self.fast, depth_head)?;
-                let head = self.advance_head(self.confirmed, candidate)?;
+                let Some(candidate) = self.advance_head(self.fast, depth_head) else {
+                    return Ok(());
+                };
+                let Some(head) = self.advance_head(self.confirmed, candidate) else {
+                    return Ok(());
+                };
                 let rule = if head == self.fast {
                     FinalizationRule::Fast
                 } else {
@@ -1098,15 +1105,15 @@ impl Protocol {
         }
         descendant == ancestor
     }
-    fn advance_head(&self, old: Hash32, new: Hash32) -> Result<Hash32, EngineError> {
+    // ADVANCE's failed REQUIRE terminates this phase handler. Keep both
+    // confirmed heads and the ordered application prefix on rejection.
+    fn advance_head(&self, old: Hash32, new: Hash32) -> Option<Hash32> {
         if self.extends(old, new) {
-            Ok(new)
+            Some(new)
         } else if self.extends(new, old) {
-            Ok(old)
+            Some(old)
         } else {
-            Err(EngineError::SafetyInvariant(
-                "Goldfish ADVANCE encountered conflicting branches".into(),
-            ))
+            None
         }
     }
     #[must_use]
@@ -1701,6 +1708,73 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[test]
+    fn conflicting_advance_rejects_only_the_phase_and_preserves_delivery_heads() {
+        let (mut p, auth, keys) = fixture();
+        let a = child(&auth, &keys[1], p.genesis, &p.genesis_value, 1);
+        let b = auth
+            .sign_block(
+                &keys[2],
+                NodeId(3),
+                1,
+                p.genesis,
+                BlockValue {
+                    block_id: BlockId([43; 32]),
+                    parent_block_id: p.genesis_value.block_id,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let aid = Authentication::block_id(&a).unwrap();
+        let bid = Authentication::block_id(&b).unwrap();
+        for (id, block) in [(aid, a), (bid, b)] {
+            p.blocks.insert_discard(id, block);
+            p.buffered_blocks.insert(id);
+        }
+        p.fast = aid;
+        p.confirmed = aid;
+        for (index, key) in keys.iter().enumerate() {
+            let sender = NodeId(u32::try_from(index).unwrap() + 1);
+            let vote = auth.sign_vote(key, sender, 2, bid).unwrap();
+            p.buffer_votes.insert_discard((2, sender, bid), vote);
+        }
+        p.mode = Mode::Awake;
+        let mut out = Vec::new();
+        p.apply(
+            1601,
+            Event::Phase {
+                slot: 2,
+                phase: Phase::FastConfirm,
+                ingress_complete: true,
+            },
+        )
+        .unwrap();
+        assert!(p.processed.contains(&(2, Phase::FastConfirm)));
+        assert_eq!((p.fast, p.confirmed), (aid, aid));
+        // A slow head conflicting with fast also rejects only Confirm.
+        let confirm_slot = 2 + p.params.confirmation_depth;
+        for (index, key) in keys.iter().enumerate() {
+            let sender = NodeId(u32::try_from(index).unwrap() + 1);
+            let vote = auth.sign_vote(key, sender, confirm_slot, bid).unwrap();
+            p.buffer_votes
+                .insert_discard((confirm_slot, sender, bid), vote);
+        }
+        p.run_phase(confirm_slot, Phase::Confirm, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!((p.fast, p.confirmed), (aid, aid));
+        // Later compatible votes still advance the same live protocol.
+        p.buffer_votes.clear();
+        for (index, key) in keys.iter().enumerate() {
+            let sender = NodeId(u32::try_from(index).unwrap() + 1);
+            let vote = auth.sign_vote(key, sender, 3, aid).unwrap();
+            p.buffer_votes.insert_discard((3, sender, aid), vote);
+        }
+        p.run_phase(3, Phase::FastConfirm, &mut out).unwrap();
+        p.run_phase(3, Phase::Confirm, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!((p.fast, p.confirmed), (aid, aid));
     }
 
     #[test]

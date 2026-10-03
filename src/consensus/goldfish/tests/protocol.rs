@@ -557,7 +557,7 @@ fn invalid_application_proposal_never_leaks_its_partial_view_into_buffer() {
 }
 
 #[test]
-fn conflicting_fast_confirmation_rolls_back_the_whole_transition() {
+fn conflicting_fast_confirmation_rejects_the_handler_and_keeps_confirmed_heads() {
     let mut net = Network::new(4, 1, 64);
     net.round(2);
     let finalized = net.replicas[0].finalized_head();
@@ -589,10 +589,28 @@ fn conflicting_fast_confirmation_rolls_back_the_whole_transition() {
             ingress_complete: true,
         },
     );
-    assert!(matches!(
-        result,
-        Err(consensus_api::EngineError::SafetyInvariant(_))
-    ));
+    assert!(
+        result
+            .unwrap()
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Finalize { .. }))
+    );
     assert_eq!(net.replicas[0].fast_head(), finalized);
+    assert_eq!(net.replicas[0].finalized_head(), finalized);
+    let effects = net.replicas[0]
+        .apply(
+            net.params.phase_time(3, 3).unwrap(),
+            Event::Phase {
+                slot: 3,
+                phase: Phase::Confirm,
+                ingress_complete: true,
+            },
+        )
+        .unwrap();
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Finalize { .. }))
+    );
     assert_eq!(net.replicas[0].finalized_head(), finalized);
 }
