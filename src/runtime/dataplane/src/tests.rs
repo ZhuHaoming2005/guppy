@@ -357,7 +357,7 @@ fn restart_retention_keeps_ancestor_bodies_without_execution_or_rewrites() {
 }
 
 #[test]
-fn execution_eviction_keeps_live_bodies_and_finality_follows_them() {
+fn execution_eviction_keeps_both_live_branches_and_their_ancestry() {
     let transaction = signed_transfer(31);
     let sender = crypto::address_from_public_key(&transaction.unsigned.sender_public_key);
     let parent = execution::ParentState {
@@ -426,9 +426,12 @@ fn execution_eviction_keeps_live_bodies_and_finality_follows_them() {
     );
     assert_eq!(graph.len(), 1, "worker pins only its own execution");
     assert!(!graph.contains_key(&middle_id));
-    retain_executed_descendants(&mut graph, &mut bodies, head);
     assert_eq!(graph.len(), 1);
-    assert_eq!(bodies.len(), 2, "finality removes the sibling branch");
+    assert_eq!(
+        bodies.len(),
+        5,
+        "live historical branches remain replayable"
+    );
     assert!(bodies.contains_key(&middle_id));
     assert!(
         Arc::ptr_eq(&graph[&live.block_id()], &live),

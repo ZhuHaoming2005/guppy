@@ -5,7 +5,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use store::Head;
 use types::{BlockId, BlockValue, Hash32};
 
 #[derive(Clone, Debug)]
@@ -72,34 +71,4 @@ pub fn reclaim_executed_branches(
         graph.remove(&id);
     }
     before - graph.len()
-}
-
-/// Finality makes sibling branches obsolete, regardless of their height.
-/// Follow retained bodies because intermediate execution states may be evicted.
-pub fn retain_executed_descendants(
-    graph: &mut BTreeMap<BlockId, Arc<ExecutedBlock>>,
-    bodies: &mut BTreeMap<BlockId, RetainedBlock>,
-    head: Head,
-) {
-    let mut ordered = bodies
-        .values()
-        .filter(|block| block.value.height > head.height)
-        .map(|block| {
-            (
-                block.value.height,
-                block.value.block_id,
-                block.value.parent_block_id,
-            )
-        })
-        .collect::<Vec<_>>();
-    ordered.sort_unstable();
-    let mut retained = BTreeSet::from([head.block_id]);
-    for (_, id, parent) in ordered {
-        if retained.contains(&parent) {
-            retained.insert(id);
-        }
-    }
-    retained.remove(&head.block_id);
-    bodies.retain(|id, _| retained.contains(id));
-    graph.retain(|id, _| retained.contains(id));
 }

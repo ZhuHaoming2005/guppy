@@ -562,7 +562,6 @@ pub(super) enum BlockValidationResult {
 
 pub(super) enum BlockValidationCapture {
     Complete(BlockValidationResult),
-    Finalized,
     Execute {
         parent: ParentState,
         parent_execution: Option<Arc<ExecutedBlock>>,
@@ -1102,6 +1101,7 @@ pub(super) struct CoordinatorState {
     pool: AdmissionPool,
     cursor: FinalizedCursor,
     finalized_parent: ParentState,
+    genesis_parent: ParentState,
     accepted_admission_epoch: u64,
     next_proposal_sweep_id: u64,
     proposal_sweep: Option<ProposalSweep>,
@@ -1373,6 +1373,19 @@ pub(super) fn spawn_coordinator_with_fatal(
         height: cursor.head.height,
         state,
     };
+    let mut genesis_state = StateSnapshot::from_accounts(&genesis.genesis.initial_accounts)?;
+    if let Some(storage) = &state_storage {
+        genesis_state = genesis_state.backed_by(Arc::clone(storage))?;
+    }
+    ensure!(
+        genesis_state.root() == genesis.genesis.initial_state_root,
+        "genesis accounts do not match the initial state root"
+    );
+    let genesis_parent = ParentState {
+        block_id: genesis_block_id,
+        height: 0,
+        state: genesis_state,
+    };
     let mut retained_blocks = BTreeMap::<BlockId, RetainedBlock>::new();
     for retained in restart_bodies {
         if retained.height <= cursor.head.height {
@@ -1484,6 +1497,7 @@ pub(super) fn spawn_coordinator_with_fatal(
         pool,
         cursor,
         finalized_parent,
+        genesis_parent,
         accepted_admission_epoch: 0,
         next_proposal_sweep_id: 1,
         proposal_sweep: None,

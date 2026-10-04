@@ -47,6 +47,17 @@ pub enum Event {
         payload: Payload,
         arrival_ms: u64,
     },
+    // Quarantined transport fragments never enter Buffer, T or forwarding.
+    StageFragment {
+        id: Hash32,
+        pieces: Vec<Piece>,
+    },
+    ReleaseFragment {
+        id: Hash32,
+    },
+    StageDependency {
+        block: Block,
+    },
     Validated {
         block: Hash32,
         valid: bool,
@@ -93,6 +104,13 @@ type VoteKey = (u64, NodeId, Hash32);
 struct WaitingBlock {
     block: Block,
     requested: bool,
+    timed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StagedFragment {
+    dependencies: CandidateMap<Hash32, u64>,
+    rejected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +171,7 @@ pub struct Protocol {
     ready_validations: CandidateSet<Hash32>,
     available_validations: CandidateSet<Hash32>,
     proposal_waiters: CandidateMap<Hash32, CandidateSet<Hash32>>,
+    staged_dependencies: CandidateMap<Hash32, StagedFragment>,
     rejected_blocks: CandidateSet<Hash32>,
     messages: CandidateMap<Hash32, Message>,
     queued: CandidateMap<Hash32, Message>,
@@ -214,6 +233,7 @@ impl Protocol {
             ready_validations: CandidateSet::new(),
             available_validations: CandidateSet::new(),
             proposal_waiters: CandidateMap::new(),
+            staged_dependencies: CandidateMap::new(),
             rejected_blocks: CandidateSet::new(),
             messages: CandidateMap::new(),
             queued: CandidateMap::new(),
@@ -296,6 +316,14 @@ impl Protocol {
                 && !self.waiting_blocks.contains_key(id)
                 && !received.contains(id)
         });
+        missing.extend(
+            self.staged_dependencies
+                .values()
+                .filter(|fragment| !fragment.rejected)
+                .flat_map(|fragment| fragment.dependencies.keys())
+                .copied()
+                .filter(|id| self.value(*id).is_none() && !self.waiting_blocks.contains_key(id)),
+        );
         missing
     }
 
@@ -412,6 +440,9 @@ impl Protocol {
                 if arrival_ms > now {
                     return Err(input("Goldfish arrival is in the future"));
                 }
+                if let Payload::Block(block) = &payload {
+                    self.observe_dependency(block)?;
+                }
                 let message = Message::new(payload, arrival_ms);
                 if self.awake() && self.pending.is_none_or(|t| arrival_ms <= t.cutoff) {
                     self.receive(message)?;
@@ -420,6 +451,36 @@ impl Protocol {
                     let queued = self.queued.entry(id).or_insert(message);
                     queued.arrival = queued.arrival.min(arrival_ms);
                 }
+            }
+            Event::StageFragment { id, pieces } => {
+                let mut dependencies = CandidateMap::<Hash32, u64>::new();
+                for piece in &pieces {
+                    let dependency = match piece {
+                        Piece::Block(b) => Authentication::block_id(b).map_err(input)?,
+                        Piece::Vote(v) => v.target,
+                    };
+                    let slot = dependencies.entry(dependency).or_insert(piece.slot());
+                    *slot = (*slot).min(piece.slot());
+                }
+                self.staged_dependencies.insert_discard(
+                    id,
+                    StagedFragment {
+                        dependencies,
+                        rejected: false,
+                    },
+                );
+                for piece in &pieces {
+                    if let Piece::Block(b) = piece {
+                        self.queue_staged_block(b)?;
+                    }
+                }
+            }
+            Event::ReleaseFragment { id } => {
+                self.staged_dependencies.remove_discard(&id);
+                self.retire_orphaned_validations();
+            }
+            Event::StageDependency { block } => {
+                self.queue_staged_block(&block)?;
             }
             Event::Validated { block, valid } => {
                 if self.awake() {
@@ -532,10 +593,73 @@ impl Protocol {
     }
     fn valid_child(&self, b: &Block) -> bool {
         self.value(b.parent).is_some_and(|v| {
-            v.block_id == b.value.parent_block_id
-                && v.height.checked_add(1) == Some(b.value.height)
-                && self.block_slot(b.parent).is_some_and(|q| q < b.slot)
+            self.block_slot(b.parent)
+                .is_some_and(|slot| Self::valid_link(b, v, slot))
         })
+    }
+    fn valid_link(child: &Block, parent: &BlockValue, parent_slot: u64) -> bool {
+        parent.block_id == child.value.parent_block_id
+            && parent.height.checked_add(1) == Some(child.value.height)
+            && parent_slot < child.slot
+    }
+    pub(crate) fn fragment_rejected(&self, id: Hash32) -> bool {
+        self.staged_dependencies
+            .get(&id)
+            .is_some_and(|fragment| fragment.rejected)
+    }
+    pub(crate) fn fragment_ready(&self, pieces: &[Piece]) -> Option<bool> {
+        let mut ready = true;
+        for piece in pieces {
+            if piece.slot() > self.slot {
+                ready = false;
+                continue;
+            }
+            let (id, vote_slot) = match piece {
+                Piece::Block(b) => (Authentication::block_id(b).ok()?, None),
+                Piece::Vote(v) => (v.target, Some(v.slot)),
+            };
+            if self.rejected_blocks.contains(&id) {
+                return Some(false);
+            }
+            let Some(slot) = self.block_slot(id) else {
+                ready = false;
+                continue;
+            };
+            if vote_slot.is_some_and(|v| slot > v) {
+                return Some(false);
+            }
+        }
+        ready.then_some(true)
+    }
+    pub(crate) fn orphaned_fragments(&self, active: &BTreeSet<Hash32>) -> Vec<Hash32> {
+        self.staged_dependencies
+            .keys()
+            .filter(|id| !active.contains(id))
+            .copied()
+            .collect()
+    }
+    pub(crate) fn staged_dependency(&self, id: Hash32) -> bool {
+        if self.staged_dependencies.is_empty() {
+            return false;
+        }
+        // A normal handler owns its public fetch even if quarantine also needs it.
+        if self.proposal_waiters.contains_key(&id) {
+            return false;
+        }
+        for message in self.messages.values() {
+            let normal = match message.payload.as_ref() {
+                Payload::Block(b) => b.parent == id || Authentication::block_id(b).ok() == Some(id),
+                Payload::Vote(v) => v.target == id,
+                Payload::Propose(_) => false,
+            };
+            if normal {
+                return false;
+            }
+        }
+        !self
+            .waiting_blocks
+            .values()
+            .any(|b| b.timed && b.block.parent == id)
     }
     fn receive(&mut self, message: Message) -> Result<(), EngineError> {
         let id = Self::message_id(&message.payload)?;
@@ -585,9 +709,85 @@ impl Protocol {
         Ok(())
     }
     fn queue_block(&mut self, b: &Block) -> Result<(), EngineError> {
+        self.queue_block_with_timing(b, true)
+    }
+    fn queue_staged_block(&mut self, b: &Block) -> Result<(), EngineError> {
+        let id = Authentication::block_id(b).map_err(input)?;
+        self.observe_dependency(b)?;
+        // Reject a bad reference, not its potentially valid parent or vote target.
+        // A fetched ancestor with no remaining owner must not extend quarantine.
+        if !self.waiting_children.contains_key(&id)
+            && !self
+                .staged_dependencies
+                .values()
+                .any(|fragment| !fragment.rejected && fragment.dependencies.contains_key(&id))
+        {
+            return Ok(());
+        }
+        let parent = if b.parent == self.genesis {
+            Some((&self.genesis_value, 0))
+        } else {
+            self.blocks
+                .get(&b.parent)
+                .or_else(|| {
+                    self.waiting_blocks
+                        .get(&b.parent)
+                        .map(|waiting| &waiting.block)
+                })
+                .map(|parent| (&parent.value, parent.slot))
+        };
+        if parent.is_some_and(|(value, slot)| !Self::valid_link(b, value, slot)) {
+            self.reject_blocks(vec![id]);
+            return Ok(());
+        }
+        self.queue_block_with_timing(b, false)
+    }
+    fn observe_dependency(&mut self, b: &Block) -> Result<(), EngineError> {
+        let id = Authentication::block_id(b).map_err(input)?;
+        let mut rejected_fragment = false;
+        for fragment_id in self.staged_dependencies.keys().copied().collect::<Vec<_>>() {
+            let fragment = self
+                .staged_dependencies
+                .get_mut(&fragment_id)
+                .expect("staged fragment");
+            if !fragment.rejected
+                && fragment
+                    .dependencies
+                    .get(&id)
+                    .is_some_and(|slot| b.slot > *slot)
+            {
+                fragment.rejected = true;
+                rejected_fragment = true;
+            }
+        }
+        // Signed coordinates are immutable: invalid links can be rejected before
+        // external execution, without treating a waiting parent as validated.
+        let rejected = self
+            .waiting_children
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|child| {
+                self.waiting_blocks
+                    .get(child)
+                    .filter(|waiting| !Self::valid_link(&waiting.block, &b.value, b.slot))
+                    .map(|_| *child)
+            })
+            .collect::<Vec<_>>();
+        if !rejected.is_empty() {
+            self.reject_blocks(rejected);
+        } else if rejected_fragment {
+            self.retire_orphaned_validations();
+        }
+        Ok(())
+    }
+    fn queue_block_with_timing(&mut self, b: &Block, timed: bool) -> Result<(), EngineError> {
         #[cfg(test)]
         self.validation_steps.set(self.validation_steps.get() + 1);
         let id = Authentication::block_id(b).map_err(input)?;
+        if timed {
+            self.mark_timed_validation(id);
+        }
         if self.blocks.contains_key(&id) || self.waiting_blocks.contains_key(&id) {
             return Ok(());
         }
@@ -596,12 +796,16 @@ impl Protocol {
             WaitingBlock {
                 block: b.clone(),
                 requested: false,
+                timed,
             },
         );
         self.missing_parents.remove(&id);
         if self.value(b.parent).is_some() {
             self.ready_validations.insert(id);
         } else {
+            if timed {
+                self.mark_timed_validation(b.parent);
+            }
             self.waiting_children
                 .entry(b.parent)
                 .or_default()
@@ -611,6 +815,15 @@ impl Protocol {
             }
         }
         Ok(())
+    }
+    fn mark_timed_validation(&mut self, mut id: Hash32) {
+        while let Some(waiting) = self.waiting_blocks.get_mut(&id) {
+            if waiting.timed {
+                break;
+            }
+            waiting.timed = true;
+            id = waiting.block.parent;
+        }
     }
     fn remove_waiting_block(&mut self, id: Hash32) -> Option<WaitingBlock> {
         let waiting = self.waiting_blocks.remove(&id)?;
@@ -698,24 +911,47 @@ impl Protocol {
         }
         self.queued
             .retain(|_, m| !Self::rejected_payload(&m.payload, &self.rejected_blocks));
+        for id in self.staged_dependencies.keys().copied().collect::<Vec<_>>() {
+            let fragment = self
+                .staged_dependencies
+                .get_mut(&id)
+                .expect("staged fragment");
+            fragment.rejected |= fragment
+                .dependencies
+                .keys()
+                .any(|id| self.rejected_blocks.contains(id));
+        }
+        self.retire_orphaned_validations();
+    }
+    fn retire_orphaned_validations(&mut self) {
         // A rejected proposal may also have introduced unrelated, valid branches.
         // Retire only their orphaned work; another pending handler can still own it.
         let mut needed = BTreeSet::new();
+        needed.extend(self.proposal_waiters.keys().copied());
+        needed.extend(
+            self.staged_dependencies
+                .values()
+                .filter(|fragment| !fragment.rejected)
+                .flat_map(|fragment| fragment.dependencies.keys())
+                .copied(),
+        );
         for message in self.messages.values() {
             match message.payload.as_ref() {
                 Payload::Block(b) => {
                     needed.extend(Authentication::block_id(b));
                 }
-                Payload::Propose(p) => {
-                    needed.extend(Authentication::block_id(&p.block));
-                    for piece in &p.view {
-                        if let Piece::Block(b) = piece {
-                            needed.extend(Authentication::block_id(b));
-                        }
-                    }
-                }
+                Payload::Propose(_) => {}
                 Payload::Vote(v) => {
                     needed.insert(v.target);
+                }
+            }
+        }
+        // Ancestors still serve a retained child validation.
+        for mut id in needed.clone() {
+            while let Some(waiting) = self.waiting_blocks.get(&id) {
+                id = waiting.block.parent;
+                if !needed.insert(id) {
+                    break;
                 }
             }
         }
@@ -858,7 +1094,12 @@ impl Protocol {
         let Some(t) = self.pending else {
             return Ok(());
         };
-        if !t.ingress_complete || !self.available_validations.is_empty() {
+        if !t.ingress_complete
+            || self
+                .available_validations
+                .iter()
+                .any(|id| self.waiting_blocks.get(id).is_some_and(|b| b.timed))
+        {
             return Ok(());
         }
         self.pending = None;
@@ -1355,6 +1596,301 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn quarantine_rejects_invalid_ancestry_before_fetching_more_blocks() {
+        for length in [64_u64, 256] {
+            let (_, bundle, keys) = crate::tests::setup(822);
+            let codec = bundle.codec();
+            let root = codec.genesis_block;
+            let auth = codec.authentication().clone();
+            let mut p = Protocol::new(
+                codec.params.clone(),
+                auth.clone(),
+                keys[0].clone(),
+                NodeId(1),
+                1,
+                Hash32(root.0),
+                BlockValue {
+                    block_id: root,
+                    parent_block_id: root,
+                    height: 0,
+                },
+            )
+            .unwrap();
+            let now = 1500;
+            p.apply(now, Event::Wake).unwrap();
+            let mut parent = p.genesis;
+            let mut value = p.genesis_value.clone();
+            let mut chain = Vec::new();
+            for height in 1..=length {
+                let mut bytes = [9; 32];
+                bytes[..8].copy_from_slice(&height.to_le_bytes());
+                let b = auth
+                    .sign_block(
+                        &keys[1],
+                        NodeId(2),
+                        1,
+                        parent,
+                        BlockValue {
+                            block_id: BlockId(bytes),
+                            parent_block_id: value.block_id,
+                            height,
+                        },
+                    )
+                    .unwrap();
+                parent = Authentication::block_id(&b).unwrap();
+                value = b.value.clone();
+                chain.push(b);
+            }
+            let raw = chain.pop().unwrap();
+            let raw_id = Authentication::block_id(&raw).unwrap();
+            let proposal_block = child(&auth, &keys[1], p.genesis, &p.genesis_value, 2);
+            let piece_count = u32::MAX;
+            let view_hash = Hash32([212; 32]);
+            let digest = crypto::hash_borsh(
+                "GOLDFISH_PROPOSAL",
+                &(
+                    crate::PROTOCOL_ID,
+                    codec.genesis_hash,
+                    (&proposal_block, piece_count, view_hash),
+                ),
+            )
+            .unwrap();
+            let part = crate::ProposalPart {
+                block: proposal_block,
+                signature: keys[1].sign(digest.as_bytes()),
+                piece_count,
+                view_hash,
+                offset: 0,
+                pieces: vec![Piece::Block(raw.clone())],
+            };
+            codec.verify_part(&part).unwrap();
+            assert_eq!(
+                borsh::object_length(&crate::WirePayload::ProposalPart(part)).unwrap(),
+                822
+            );
+            let fragment = Hash32([88; 32]);
+            p.apply(
+                now,
+                Event::StageFragment {
+                    id: fragment,
+                    pieces: vec![Piece::Block(raw)],
+                },
+            )
+            .unwrap();
+            assert_eq!(p.waiting_blocks.len(), 1);
+            let fetched = chain.pop().unwrap();
+            let parent_id = Authentication::block_id(&fetched).unwrap();
+            auth.prevalidate_block(&fetched).unwrap();
+            assert!(p.missing_blocks().contains(&parent_id));
+            let event = Event::StageDependency { block: fetched };
+            assert!(
+                p.apply_with_admission(now, event.clone(), &mut |_| false)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!p.fragment_rejected(fragment));
+            assert_eq!(p.waiting_blocks.len(), 1);
+            assert!(p.apply(now, event).unwrap().is_empty());
+            assert!(p.fragment_rejected(fragment));
+            assert!(p.rejected_blocks.contains(&raw_id));
+            assert!(!p.rejected_blocks.contains(&parent_id));
+            assert!(p.waiting_blocks.is_empty());
+            assert!(p.missing_blocks().is_empty());
+            assert!(p.available_validations.is_empty());
+            for block in chain.into_iter().rev() {
+                assert!(
+                    p.apply(now, Event::StageDependency { block })
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(p.waiting_blocks.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn quarantine_checks_parent_coordinates_without_rejecting_shared_parents() {
+        for parent_first in [false, true] {
+            for fault in 0..3 {
+                let (mut p, auth, keys) = fixture();
+                let now = 1900;
+                p.apply(now, Event::Wake).unwrap();
+                let parent = child(&auth, &keys[1], p.genesis, &p.genesis_value, 1);
+                let parent_id = Authentication::block_id(&parent).unwrap();
+                let bad = auth
+                    .sign_block(
+                        &keys[1],
+                        NodeId(2),
+                        if fault == 0 { 1 } else { 2 },
+                        parent_id,
+                        BlockValue {
+                            block_id: BlockId([71; 32]),
+                            parent_block_id: if fault == 1 {
+                                p.genesis_value.block_id
+                            } else {
+                                parent.value.block_id
+                            },
+                            height: if fault == 2 { 3 } else { 2 },
+                        },
+                    )
+                    .unwrap();
+                let bad_id = Authentication::block_id(&bad).unwrap();
+                let good_fragment = Hash32([72; 32]);
+                let bad_fragment = Hash32([73; 32]);
+                let good = Event::StageFragment {
+                    id: good_fragment,
+                    pieces: vec![Piece::Block(parent)],
+                };
+                let bad = Event::StageFragment {
+                    id: bad_fragment,
+                    pieces: vec![Piece::Block(bad)],
+                };
+                let events = if parent_first {
+                    [good, bad]
+                } else {
+                    [bad, good]
+                };
+                for event in events {
+                    p.apply(now, event).unwrap();
+                }
+                assert!(p.fragment_rejected(bad_fragment));
+                assert!(!p.fragment_rejected(good_fragment));
+                assert!(p.rejected_blocks.contains(&bad_id));
+                assert!(!p.rejected_blocks.contains(&parent_id));
+                assert_eq!(p.waiting_blocks.len(), 1);
+                assert!(p.validation_pending(parent_id));
+                p.apply(
+                    now,
+                    Event::Validated {
+                        block: parent_id,
+                        valid: true,
+                    },
+                )
+                .unwrap();
+                assert!(p.blocks.contains_key(&parent_id));
+                assert!(p.buffered_blocks.is_empty());
+                assert_eq!(p.tree.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn quarantine_rejects_future_vote_references_without_poisoning_the_target() {
+        for normal_receive in [false, true] {
+            let (mut p, auth, keys) = fixture();
+            p.apply(1100, Event::Wake).unwrap();
+            let target = child(&auth, &keys[1], p.genesis, &p.genesis_value, 2);
+            let target_id = Authentication::block_id(&target).unwrap();
+            let old_fragment = Hash32([74; 32]);
+            let old_vote = auth.sign_vote(&keys[1], NodeId(2), 1, target_id).unwrap();
+            p.apply(
+                1100,
+                Event::StageFragment {
+                    id: old_fragment,
+                    pieces: vec![Piece::Vote(old_vote)],
+                },
+            )
+            .unwrap();
+            let event = if normal_receive {
+                Event::Receive {
+                    payload: Payload::Block(target.clone()),
+                    arrival_ms: 1100,
+                }
+            } else {
+                Event::StageDependency {
+                    block: target.clone(),
+                }
+            };
+            assert!(p.apply(1100, event).unwrap().is_empty());
+            assert!(p.fragment_rejected(old_fragment));
+            assert!(!p.rejected_blocks.contains(&target_id));
+            assert!(p.waiting_blocks.is_empty());
+            assert!(p.available_validations.is_empty());
+            let vote = auth.sign_vote(&keys[1], NodeId(2), 2, target_id).unwrap();
+            let new_fragment = Hash32([75; 32]);
+            p.apply(
+                1500,
+                Event::StageFragment {
+                    id: new_fragment,
+                    pieces: vec![Piece::Vote(vote.clone())],
+                },
+            )
+            .unwrap();
+            p.apply(1500, Event::StageDependency { block: target })
+                .unwrap();
+            assert!(p.validation_pending(target_id));
+            p.apply(
+                1500,
+                Event::Validated {
+                    block: target_id,
+                    valid: true,
+                },
+            )
+            .unwrap();
+            assert!(!p.fragment_rejected(new_fragment));
+            assert_eq!(p.fragment_ready(&[Piece::Vote(vote)]), Some(true));
+            assert!(p.blocks.contains_key(&target_id));
+        }
+    }
+
+    #[test]
+    fn quarantine_keeps_valid_history_untruncated_and_outside_buffer() {
+        let (mut p, auth, keys) = fixture();
+        let mut parent = p.genesis;
+        let mut value = p.genesis_value.clone();
+        let mut chain = Vec::new();
+        for slot in 1..=64 {
+            let b = child(&auth, &keys[1], parent, &value, slot);
+            parent = Authentication::block_id(&b).unwrap();
+            value = b.value.clone();
+            chain.push(b);
+        }
+        let now = p.params.boundary(65).unwrap();
+        p.apply(now, Event::Wake).unwrap();
+        let piece = Piece::Block(chain.pop().unwrap());
+        let fragment = Hash32([76; 32]);
+        p.apply(
+            now,
+            Event::StageFragment {
+                id: fragment,
+                pieces: vec![piece.clone()],
+            },
+        )
+        .unwrap();
+        let mut effects = Vec::new();
+        for block in chain.into_iter().rev() {
+            effects.extend(p.apply(now, Event::StageDependency { block }).unwrap());
+        }
+        assert_eq!(p.waiting_blocks.len(), 64);
+        let mut validations = 0;
+        while let Some(id) = effects.iter().find_map(|effect| match effect {
+            Effect::ValidateBlock { id, .. } => Some(*id),
+            _ => None,
+        }) {
+            validations += 1;
+            effects = p
+                .apply(
+                    now,
+                    Event::Validated {
+                        block: id,
+                        valid: true,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(validations, 64);
+        assert_eq!(p.blocks.len(), 64);
+        assert_eq!(p.fragment_ready(&[piece]), Some(true));
+        assert!(p.waiting_blocks.is_empty());
+        assert!(p.buffered_blocks.is_empty());
+        assert!(p.buffer_votes.is_empty());
+        assert_eq!(p.tree.len(), 1);
+        p.apply(now, Event::ReleaseFragment { id: fragment })
+            .unwrap();
+        assert_eq!(p.blocks.len(), 64);
     }
 
     #[test]

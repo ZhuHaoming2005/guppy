@@ -85,35 +85,6 @@ impl CoordinatorHandle {
         };
         let (parent, parent_execution, cached_bytes) = match captured {
             BlockValidationCapture::Complete(result) => return Ok(result),
-            BlockValidationCapture::Finalized => {
-                // A different completion may already have delivered this
-                // exact block and retired its speculative parent. Only an
-                // authoritative finalized row can replace replay here.
-                let request = self.ledger.try_load_recent_chain_page(
-                    value.height,
-                    None,
-                    1,
-                    self.max_chain_page_bytes,
-                );
-                if matches!(&request, Err(crate::LedgerSubmitError::Overloaded)) {
-                    return Ok(BlockValidationResult::Unavailable);
-                }
-                let stored = request?.wait_async().await??;
-                return Ok(match stored.first() {
-                    Some(block)
-                        if block.block_id == value.block_id
-                            && block.parent_block_id == value.parent_block_id
-                            && block.height == value.height =>
-                    {
-                        BlockValidationResult::Valid {
-                            block_value: value,
-                            execution: None,
-                        }
-                    }
-                    Some(block) if block.height == value.height => BlockValidationResult::Invalid,
-                    _ => BlockValidationResult::Unavailable,
-                });
-            }
             BlockValidationCapture::Execute {
                 parent,
                 parent_execution,

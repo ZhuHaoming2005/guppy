@@ -656,13 +656,13 @@ fn protocol_send_reservation_keeps_progress_headroom_and_shared_exact_ack() {
     ));
     first.acknowledgement.bind_registration(2);
     first.acknowledgement.bind_registration(1);
-    first.acknowledgement.acknowledge(1);
+    first.acknowledgement.acknowledge(1, false);
     assert!(
         !first.is_acknowledged(),
         "a delayed old-session waiter cannot replace the reconnect binding"
     );
-    first.acknowledgement.acknowledge(2);
-    first.acknowledgement.acknowledge(2);
+    first.acknowledgement.acknowledge(2, false);
+    first.acknowledgement.acknowledge(2, false);
     assert!(
         first.is_acknowledged(),
         "duplicate acknowledgement is idempotent for the active SEND"
@@ -1147,7 +1147,7 @@ async fn duplicate_ack_interrupts_a_send_blocked_on_protocol_queue_capacity() {
     })
     .await
     .expect("SEND did not block on the full protocol queue");
-    peers.accept_protocol_ack(NodeId(2), peer.sender.session_id(), message_id);
+    peers.accept_protocol_ack(NodeId(2), peer.sender.session_id(), message_id, false);
     tokio::time::timeout(Duration::from_secs(1), task)
         .await
         .expect("duplicate ACK did not interrupt queue reservation")
@@ -1239,6 +1239,56 @@ async fn debug_startup_filter_forwards_ack_and_releases_exact_send_ownership() {
 }
 
 #[tokio::test]
+async fn refused_protocol_frame_retries_at_fifo_tail_on_the_same_session() {
+    let mut peer = slow_peer::PausedPeer::with_retrying_ingress().await;
+    let peers = peer.peers.clone();
+    let first = peer.protocol_send();
+    let first_id = Hash32(first.message_id().0);
+    let next = peer.protocol_send_variant(1);
+    let next_id = Hash32(next.message_id().0);
+    let first_reservation = peers.reserve_protocol_send(NodeId(2), &first).unwrap();
+    let duplicate = peers.reserve_protocol_send(NodeId(2), &first).unwrap();
+    let next_reservation = peers.reserve_protocol_send(NodeId(2), &next).unwrap();
+    let session = peer.sender.session_id();
+    peer.resume();
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            peers.send_reserved_protocol(&first_reservation, &first),
+        )
+        .await
+        .expect("retry feedback must release the sender"),
+        Err(P2pSendError::RemoteBackpressured(NodeId(2)))
+    ));
+    drop(first_reservation);
+    let retry = peers.reserve_protocol_send(NodeId(2), &first).unwrap();
+    assert!(!Arc::ptr_eq(
+        &duplicate.acknowledgement.acknowledgement,
+        &retry.acknowledgement.acknowledgement,
+    ));
+    drop(duplicate);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (next_result, retry_result) = tokio::join!(
+            peers.send_reserved_protocol(&next_reservation, &next),
+            peers.send_reserved_protocol(&retry, &first),
+        );
+        next_result.unwrap();
+        retry_result.unwrap();
+    })
+    .await
+    .expect("a refused frame must not block subsequent input");
+    assert_eq!(peer.sender.session_id(), session);
+    assert_eq!(peers.sender(NodeId(2)).unwrap().session_id(), session);
+    assert_eq!(
+        *peer.received_protocol_ids.lock().unwrap(),
+        vec![first_id, next_id, first_id],
+        "retry must preserve the exact original message after the queued dependency"
+    );
+    drop((retry, next_reservation));
+    assert!(protocol_send_state_is_empty(&peers, NodeId(2)));
+}
+
+#[tokio::test]
 async fn unacknowledged_protocol_send_reconnects_and_rejects_stale_session_ack() {
     let old_peer = slow_peer::PausedPeer::new().await;
     let mut replacement = slow_peer::PausedPeer::new().await;
@@ -1280,7 +1330,7 @@ async fn unacknowledged_protocol_send_reconnects_and_rejects_stale_session_ack()
         .install(NodeId(2), replacement.sender.clone(), || {})
         .expect("replacement session registration");
 
-    peers.accept_protocol_ack(NodeId(2), old_session_id, message_id);
+    peers.accept_protocol_ack(NodeId(2), old_session_id, message_id, true);
     tokio::task::yield_now().await;
     assert!(
         !sending.is_finished(),
@@ -1295,7 +1345,12 @@ async fn unacknowledged_protocol_send_reconnects_and_rejects_stale_session_ack()
     })
     .await
     .expect("exact protocol resend reached replacement session");
-    peers.accept_protocol_ack(NodeId(2), replacement.sender.session_id(), message_id);
+    peers.accept_protocol_ack(
+        NodeId(2),
+        replacement.sender.session_id(),
+        message_id,
+        false,
+    );
     tokio::time::timeout(Duration::from_secs(1), sending)
         .await
         .expect("replacement admission ACK timeout")

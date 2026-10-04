@@ -611,6 +611,11 @@ pub enum EngineError {
         "consensus engine is backpressured: a bounded turn requires {required} slots ({available} available)"
     )]
     Backpressured { required: usize, available: usize },
+    /// Refuse this peer frame and release ingress; the sender must retry it.
+    /// Unlike publication backpressure, waiting on this frame can deadlock
+    /// reception of its remaining fragments or dependencies.
+    #[error("protocol ingress needs sender retry")]
+    IngressBackpressured,
     #[error("protocol safety invariant failed: {0}")]
     SafetyInvariant(String),
     /// Optional diagnostic evidence, not a prerequisite for safety rejection.

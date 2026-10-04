@@ -1,11 +1,11 @@
 //! Per-peer SEND scheduling.
 
 use super::{
-    ActionCompletion, Arc, BTreeMap, BTreeSet, CompletionDisposition, CoordinatorHandle,
-    EngineEventBody, HostHandle, LocalProtocolAuthenticator, MessageId, NodeId, P2pHandle,
-    P2pSendError, ProtocolFactory, ProtocolMessage, Result, SendPeerTask, TRANSPORT_ACKED,
-    TRANSPORT_QUEUED, TRANSPORT_RETRYABLE_FAILURE, TransportOutcome, VecDeque, anyhow, ensure,
-    external_event, require_applied, submit_local_with_backpressure,
+    ActionCompletion, Arc, BTreeMap, BTreeSet, CoordinatorHandle, EngineEventBody, HostHandle,
+    LocalProtocolAuthenticator, MessageId, NodeId, P2pHandle, P2pSendError, ProtocolFactory,
+    ProtocolMessage, Result, SendPeerTask, TRANSPORT_ACKED, TRANSPORT_RETRYABLE_FAILURE,
+    TransportOutcome, VecDeque, anyhow, ensure, external_event, require_applied,
+    submit_local_with_backpressure,
 };
 use crate::ContentInsertError;
 use crate::peers::ProtocolSendReservation;
@@ -288,47 +288,26 @@ pub(super) async fn send_one(
 
     let reservation =
         reservation.ok_or_else(|| anyhow!("remote SEND is missing its FIFO reservation"))?;
-    let completion = host
-        .complete_with_backpressure(ActionCompletion::SendPeer {
-            ticket: task.context.ticket,
-            outcome: TransportOutcome::new(TRANSPORT_QUEUED)
-                .map_err(|_| anyhow!("invalid transport outcome"))?,
-        })
-        .await;
-    match completion {
-        Ok(CompletionDisposition::Applied) => {}
-        Ok(CompletionDisposition::StaleGeneration | CompletionDisposition::Retired) => {
-            drop(reservation);
-            coordinator
-                .release_content(task.context.ticket.lifecycle_generation, leased_refs)
-                .await?;
-            return Ok(());
-        }
-        Err(error) => {
-            drop(reservation);
-            let release = coordinator
-                .release_content(task.context.ticket.lifecycle_generation, leased_refs)
-                .await;
-            release?;
-            return Err(error.into());
-        }
-    }
-
-    let delivery: Result<()> = async {
+    let delivery: Result<Option<u8>> = async {
         loop {
             if *shutdown.borrow() {
-                return Ok(());
+                return Ok(None);
             }
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => return Ok(()),
+                _ = shutdown.changed() => return Ok(None),
                 delivery = p2p.send_reserved_protocol(&reservation, &send) => match delivery {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(Some(TRANSPORT_ACKED)),
                     Err(P2pSendError::Transport(
                         runtime_transport::TransportError::Limit(_)
                         | runtime_transport::TransportError::Wire(_),
                     )) if send.sidecar().is_some() => {
                         send = send.without_sidecar();
+                    }
+                    Err(P2pSendError::RemoteBackpressured(_)) => {
+                        // Correlated feedback retains the frame in the engine's
+                        // outbox and releases this worker so dependencies can run.
+                        return Ok(Some(TRANSPORT_RETRYABLE_FAILURE));
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -339,10 +318,23 @@ pub(super) async fn send_one(
     // ACK retirement frees the peer's exact window before any unrelated
     // asynchronous content-cache release can delay the next SEND.
     drop(reservation);
+    let completion = match delivery {
+        Ok(Some(outcome)) => host
+            .complete_with_backpressure(ActionCompletion::SendPeer {
+                ticket: task.context.ticket,
+                outcome: TransportOutcome::new(outcome)
+                    .map_err(|_| anyhow!("invalid transport outcome"))?,
+            })
+            .await
+            .map(drop)
+            .map_err(Into::into),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
     let release = coordinator
         .release_content(task.context.ticket.lifecycle_generation, leased_refs)
         .await;
-    delivery?;
+    completion?;
     release?;
     Ok(())
 }

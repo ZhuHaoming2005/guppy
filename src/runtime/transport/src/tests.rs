@@ -209,7 +209,7 @@ impl PeerIngress for TestPeerIngress {
         self.sender
             .send((remote_node_id, event))
             .await
-            .map_err(|_| PeerIngressError("test receiver closed"))
+            .map_err(|_| PeerIngressError::Rejected("test receiver closed"))
     }
 }
 
@@ -226,13 +226,13 @@ impl PeerIngress for BlockingCandidateIngress {
             self.candidate_release
                 .acquire()
                 .await
-                .map_err(|_| PeerIngressError("candidate release closed"))?
+                .map_err(|_| PeerIngressError::Rejected("candidate release closed"))?
                 .forget();
         }
         self.sender
             .send((remote_node_id, event))
             .await
-            .map_err(|_| PeerIngressError("test receiver closed"))
+            .map_err(|_| PeerIngressError::Rejected("test receiver closed"))
     }
 }
 
@@ -259,14 +259,14 @@ impl PeerIngress for BlockingProtocolIngress {
                 self.protocol_release
                     .acquire()
                     .await
-                    .map_err(|_| PeerIngressError("protocol release closed"))?
+                    .map_err(|_| PeerIngressError::Rejected("protocol release closed"))?
                     .forget();
             }
         }
         self.sender
             .send((remote_node_id, event))
             .await
-            .map_err(|_| PeerIngressError("test receiver closed"))
+            .map_err(|_| PeerIngressError::Rejected("test receiver closed"))
     }
 }
 
@@ -1651,6 +1651,7 @@ async fn debug_startup_ignore_is_shared_one_shot_and_emits_bounded_overload() {
 
     let admission_ack = InboundEvent::Control(ControlEvent::MessageAck(MessageAck {
         message_id: Hash32([91; 32]),
+        retry: false,
     }));
     assert!(matches!(
         startup_ignore

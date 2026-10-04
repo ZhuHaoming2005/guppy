@@ -117,6 +117,8 @@ pub enum HostError {
         "pending action correlation is backpressured: a bounded turn requires {required} slots ({available} available)"
     )]
     PendingBackpressured { required: usize, available: usize },
+    #[error("protocol ingress needs sender retry")]
+    IngressBackpressured,
     #[error(
         "action attachment bytes are backpressured: a bounded turn requires {required} bytes ({available} available)"
     )]
@@ -694,6 +696,13 @@ mod turn_sequence_tests {
             }
         );
     }
+
+    #[test]
+    fn refused_ingress_is_nonfatal_and_requires_sender_retry() {
+        let error = map_engine_error(EngineError::IngressBackpressured);
+        assert_eq!(error, HostError::IngressBackpressured);
+        assert!(!error.is_fatal());
+    }
 }
 
 fn map_engine_error(error: EngineError) -> HostError {
@@ -706,6 +715,7 @@ fn map_engine_error(error: EngineError) -> HostError {
             claimed_summary: *claimed_summary,
         })),
         EngineError::InvalidInput(message) => HostError::EngineRejected(message),
+        EngineError::IngressBackpressured => HostError::IngressBackpressured,
         EngineError::Backpressured {
             required,
             available,

@@ -177,6 +177,8 @@ impl Validate for TxGossipResult {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct MessageAck {
     pub message_id: Hash32,
+    /// True refuses admission and asks for an exact resend; false accepts it.
+    pub retry: bool,
 }
 
 impl Validate for MessageAck {

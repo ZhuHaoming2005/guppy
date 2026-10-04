@@ -40,10 +40,6 @@ pub(super) enum ConsoleEvent {
         slot: u64,
         at: u64,
     },
-    BuildUnavailable {
-        slot: u64,
-        parent_height: u64,
-    },
     Confirmed {
         slot: u64,
         block_slot: u64,
@@ -153,14 +149,6 @@ impl Engine {
                     tracing::info!(target: "consensus_console",
                         "GUPPY node {} scheduled wake (view=-, slot={}, boundary_unix_ms={})",
                         self.local.0, slot, at);
-                }
-                ConsoleEvent::BuildUnavailable {
-                    slot,
-                    parent_height,
-                } => {
-                    tracing::warn!(target: "consensus_console",
-                        "GUPPY node {} skipped proposal: parent does not extend finalized prefix; awaiting votes and peer proposals (view=-, slot={}, parent_height={})",
-                        self.local.0, slot, parent_height);
                 }
                 ConsoleEvent::Confirmed {
                     slot,

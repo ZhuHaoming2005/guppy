@@ -122,6 +122,7 @@ impl StartupIgnore {
                 // sender cannot repair the intended protocol-message loss.
                 Ok(StartupIgnoreDecision::AcknowledgeAndIgnore(MessageAck {
                     message_id: Hash32(protocol.message_id.0),
+                    retry: false,
                 }))
             }
             InboundEvent::TransactionCandidates(candidates) => {

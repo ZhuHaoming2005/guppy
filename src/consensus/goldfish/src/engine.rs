@@ -32,7 +32,7 @@ const MAX_ACTIVE_VALIDATIONS: usize = 8;
 mod console;
 mod proposal_parts;
 use console::{ConsoleEvent, ProtocolStatus};
-use proposal_parts::{Outbound, ProposalAssembly};
+use proposal_parts::{Outbound, PooledPiece, ProposalAssembly};
 
 #[derive(Clone, Debug)]
 pub struct Factory {
@@ -152,6 +152,7 @@ impl ProtocolFactory for Factory {
             sends: CandidateMap::new(),
             continuation_timer: None,
             proposal_assemblies: CandidateMap::new(),
+            proposal_pieces: CandidateMap::new(),
             fetch_timer: None,
             now: 0,
             console_dedup: consensus_api::ConsoleDedup::default(),
@@ -200,6 +201,7 @@ pub struct Engine {
     sends: CandidateMap<(NodeId, types::MessageId), Arc<WirePayload>>,
     continuation_timer: Option<u64>,
     proposal_assemblies: CandidateMap<(NodeId, Hash32), ProposalAssembly>,
+    proposal_pieces: CandidateMap<Hash32, PooledPiece>,
     fetch_timer: Option<u64>,
     now: u64,
     console_dedup: consensus_api::ConsoleDedup,
@@ -211,6 +213,7 @@ impl Engine {
     fn apply_protocol(&mut self, now: u64, event: Event) -> Result<(), EngineError> {
         let before = ProtocolStatus::of(&self.protocol);
         let rejected = self.protocol.rejected_block_count();
+        let released_fragment = matches!(&event, Event::ReleaseFragment { .. });
         let received = match &event {
             Event::Receive {
                 payload: payload @ Payload::Propose(_),
@@ -231,10 +234,11 @@ impl Engine {
                     .filter_map(|(id, message)| message.is_none().then_some(*id)),
             )
             .collect::<BTreeSet<_>>();
+        let codec = Arc::clone(&self.codec);
         for id in completed {
             if !self.protocol.has_queued_message(id) {
-                for sender in &self.codec.domain().members {
-                    self.proposal_assemblies.remove_discard(&(*sender, id));
+                for sender in &codec.domain().members {
+                    self.remove_proposal_assembly((*sender, id))?;
                 }
             }
         }
@@ -257,7 +261,7 @@ impl Engine {
                 Effect::Finalize { block, .. } => self.deliveries.push_back(block),
             }
         }
-        if self.protocol.rejected_block_count() != rejected {
+        if released_fragment || self.protocol.rejected_block_count() != rejected {
             self.validations
                 .retain(|id, _| self.protocol.validation_pending(*id));
             self.queued_validations
@@ -569,6 +573,7 @@ impl Engine {
             }
             _ => {}
         }
+        self.drive_proposal_parts(now)?;
         self.advance(now, timing.ingress_closed_through_unix_ms)?;
         self.drain_outbox(now, !ingress, &mut transition)?;
         self.drive_validations(now, &mut transition)?;
@@ -831,19 +836,6 @@ impl Engine {
             {
                 return Ok(());
             }
-            if !self
-                .protocol
-                .extends(self.protocol.finalized_head(), parent)
-            {
-                // Missing votes can make this slot's GHOST parent unexecutable.
-                // Skip only that build; retain the slot, inbox and timers so
-                // late votes and peer proposals can restore normal progress.
-                self.console_events.push(ConsoleEvent::BuildUnavailable {
-                    slot,
-                    parent_height: value.height,
-                });
-                return Ok(());
-            }
             transition.action_intents.push(EngineActionIntent::Direct {
                 declared_object_refs: Vec::new(),
                 body: CanonicalActionBody::LocalWork {
@@ -1067,6 +1059,10 @@ impl Engine {
                 }
                 let block: Block = decode(&object.canonical_bytes, limit).map_err(input)?;
                 self.fetches.remove_discard(&id);
+                if self.protocol.staged_dependency(*object_id) {
+                    self.apply_protocol(now, Event::StageDependency { block })?;
+                    return Ok(());
+                }
                 self.apply_protocol(
                     now,
                     Event::Receive {

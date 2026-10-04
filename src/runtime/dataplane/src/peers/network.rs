@@ -686,26 +686,37 @@ impl PeerIngress for NodePeerIngress {
         event: InboundEvent,
     ) -> Result<(), PeerIngressError> {
         if !self.runtime.is_live() {
-            return Err(PeerIngressError("validator runtime stopped"));
+            return Err(PeerIngressError::Rejected("validator runtime stopped"));
         }
         match event {
             InboundEvent::Protocol(protocol) => {
                 self.runtime
                     .submit_authenticated_protocol(protocol)
                     .await
-                    .map_err(|_| PeerIngressError("consensus protocol ingress rejected"))?;
+                    .map_err(|error| {
+                        if matches!(
+                            error.downcast_ref::<runtime_host::HostError>(),
+                            Some(runtime_host::HostError::IngressBackpressured)
+                        ) {
+                            PeerIngressError::Retry
+                        } else {
+                            PeerIngressError::Rejected("consensus protocol ingress rejected")
+                        }
+                    })?;
             }
             InboundEvent::TransactionCandidates(candidates) => {
                 let results = self
                     .runtime
                     .admit_remote(candidates)
                     .await
-                    .map_err(|_| PeerIngressError("transaction admission stopped"))?;
+                    .map_err(|_| PeerIngressError::Rejected("transaction admission stopped"))?;
                 if !results.is_empty() {
                     self.peers
                         .send_transaction_results_backpressured(remote_node_id, &results)
                         .await
-                        .map_err(|_| PeerIngressError("transaction result queue rejected"))?;
+                        .map_err(|_| {
+                            PeerIngressError::Rejected("transaction result queue rejected")
+                        })?;
                 }
             }
             InboundEvent::Sync(SyncEvent::Request(request)) => {
@@ -713,14 +724,18 @@ impl PeerIngress for NodePeerIngress {
                 let Some(permit) = self.peers.try_acquire_sync_response(remote_node_id) else {
                     self.peers
                         .try_send_sync_overloaded(remote_node_id, scope)
-                        .map_err(|_| PeerIngressError("sync overload response rejected"))?;
+                        .map_err(|_| {
+                            PeerIngressError::Rejected("sync overload response rejected")
+                        })?;
                     return Ok(());
                 };
                 let Some(byte_lease) = self.peers.try_reserve_outgoing_sync_bytes(remote_node_id)
                 else {
                     self.peers
                         .try_send_sync_overloaded(remote_node_id, scope)
-                        .map_err(|_| PeerIngressError("sync overload response rejected"))?;
+                        .map_err(|_| {
+                            PeerIngressError::Rejected("sync overload response rejected")
+                        })?;
                     return Ok(());
                 };
                 // Capture before detaching object resolution, so a delayed old
@@ -728,7 +743,9 @@ impl PeerIngress for NodePeerIngress {
                 let Ok(sender) = self.peers.sender(remote_node_id) else {
                     self.peers
                         .try_send_sync_overloaded(remote_node_id, scope)
-                        .map_err(|_| PeerIngressError("sync overload response rejected"))?;
+                        .map_err(|_| {
+                            PeerIngressError::Rejected("sync overload response rejected")
+                        })?;
                     return Ok(());
                 };
                 let runtime = Arc::clone(&self.runtime);
@@ -770,7 +787,7 @@ impl PeerIngress for NodePeerIngress {
             ) => {
                 self.peers
                     .accept_sync_response(remote_node_id, event)
-                    .map_err(|_| PeerIngressError("sync response correlation failed"))?;
+                    .map_err(|_| PeerIngressError::Rejected("sync response correlation failed"))?;
             }
             InboundEvent::Sync(event @ (SyncEvent::Complete(_) | SyncEvent::Cancel(_))) => {
                 P2pHandle::accept_sync_terminal(remote_node_id, event);
@@ -779,10 +796,10 @@ impl PeerIngress for NodePeerIngress {
                 self.peers
                     .send_control_backpressured(remote_node_id, &ControlEvent::Pong(Pong { nonce }))
                     .await
-                    .map_err(|_| PeerIngressError("PONG queue rejected"))?;
+                    .map_err(|_| PeerIngressError::Rejected("PONG queue rejected"))?;
             }
             InboundEvent::Control(ControlEvent::Close(_) | ControlEvent::Error(_)) => {
-                return Err(PeerIngressError("remote closed the session"));
+                return Err(PeerIngressError::Rejected("remote closed the session"));
             }
             InboundEvent::TransactionResults(results) => {
                 self.peers.accept_gossip_results(remote_node_id, &results);
@@ -792,6 +809,7 @@ impl PeerIngress for NodePeerIngress {
                     remote_node_id,
                     session_id,
                     acknowledgement.message_id,
+                    acknowledgement.retry,
                 );
             }
             InboundEvent::Control(ControlEvent::Pong(_)) => {}

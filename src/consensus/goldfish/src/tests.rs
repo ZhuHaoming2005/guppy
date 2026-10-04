@@ -894,7 +894,7 @@ fn continuation_survives_sleep_and_shares_send_retries() {
 }
 
 #[test]
-fn unrelated_votes_do_not_scan_proposal_assemblies() {
+fn unrelated_votes_do_not_rescan_proposal_message_history() {
     for assemblies in [0_u64, 32, 128] {
         let (mut engine, bundle, keys) = setup(822);
         wake(&mut *engine);
@@ -935,11 +935,19 @@ fn unrelated_votes_do_not_scan_proposal_assemblies() {
                 offset: 0,
                 pieces: vec![p.view[0].clone()],
             };
-            apply(
-                &mut *engine,
-                peer_payload(&bundle, WirePayload::ProposalPart(part), 2),
-                1410,
+            let result = engine.on_event_with_timing(
+                event(peer_payload(&bundle, WirePayload::ProposalPart(part), 2)),
+                timing(1410),
+                &mut |_, _| true,
             );
+            if i == 0 {
+                assert!(result.unwrap().is_some());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(consensus_api::EngineError::IngressBackpressured)
+                ));
+            }
         }
         let vote = WirePayload::Vote(
             auth.sign_vote(&keys[3], NodeId(4), 1, Hash32(root.0))
@@ -1159,10 +1167,16 @@ fn proposal_receipts_preserve_cutoffs_across_duplicate_dispatch_order() {
                 } else {
                     None
                 };
-            let output = engine
-                .on_event_with_timing(event, timing, &mut |_, _| true)
-                .unwrap()
-                .unwrap();
+            let output = match engine.on_event_with_timing(event, timing, &mut |_, _| true) {
+                Ok(Some(output)) => output,
+                Err(consensus_api::EngineError::IngressBackpressured)
+                    if packet == LAST
+                        && (case == "altered view" || case == "altered source isolated") =>
+                {
+                    continue;
+                }
+                result => panic!("{case}: unexpected reception result {result:?}"),
+            };
             if let Some(rejected) = rejected {
                 assert_eq!(
                     output, rejected,
@@ -1309,6 +1323,111 @@ fn host_sleep_dreamy_deadline_and_admission_preserve_the_contract() {
 }
 
 #[test]
+fn fork_choice_builds_outside_confirmed_prefix_without_replacing_its_parent() {
+    let (mut engine, bundle, keys) = setup(1100);
+    wake(&mut *engine);
+    for now in [1001, 1101, 1201, 1301, 1401] {
+        tick(&mut *engine, now);
+    }
+    let value = BlockValue {
+        block_id: BlockId([201; 32]),
+        parent_block_id: bundle.codec.genesis_block,
+        height: 1,
+    };
+    let output = apply(&mut *engine, proposal_ready(value), 1403);
+    let proposed = frames(&output)
+        .into_iter()
+        .find_map(|p| match p {
+            WirePayload::Propose(p) => Some(p.block),
+            _ => None,
+        })
+        .unwrap();
+    let target = Authentication::block_id(&proposed).unwrap();
+    tick(&mut *engine, 1501);
+    for member in 2..=4_u8 {
+        let vote = bundle
+            .codec
+            .authentication
+            .sign_vote(
+                &keys[usize::from(member - 1)],
+                NodeId(u32::from(member)),
+                2,
+                target,
+            )
+            .unwrap();
+        apply(
+            &mut *engine,
+            peer_payload(&bundle, WirePayload::Vote(vote), member),
+            1501 + u64::from(member),
+        );
+    }
+    tick(&mut *engine, 1601);
+    tick(&mut *engine, 1701);
+    let fork = bundle
+        .codec
+        .authentication
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            1,
+            Hash32(bundle.codec.genesis_block.0),
+            BlockValue {
+                block_id: BlockId([202; 32]),
+                parent_block_id: bundle.codec.genesis_block,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let output = apply(
+        &mut *engine,
+        peer_payload(&bundle, WirePayload::Block(fork.clone()), 2),
+        1710,
+    );
+    validate(&mut *engine, &output, &fork.value, 1711);
+    tick(&mut *engine, 1801);
+    apply(
+        &mut *engine,
+        EngineEventBody::ProposalUnavailable {
+            work_request_id: WorkRequestId([1; 32]),
+            source_action_id: ActionId([1; 32]),
+        },
+        1802,
+    );
+    tick(&mut *engine, 1901);
+    for member in 2..=4_u8 {
+        let vote = bundle
+            .codec
+            .authentication
+            .sign_vote(
+                &keys[usize::from(member - 1)],
+                NodeId(u32::from(member)),
+                3,
+                Authentication::block_id(&fork).unwrap(),
+            )
+            .unwrap();
+        apply(
+            &mut *engine,
+            peer_payload(&bundle, WirePayload::Vote(vote), member),
+            1901 + u64::from(member),
+        );
+    }
+    for now in [2001, 2101] {
+        tick(&mut *engine, now);
+    }
+    let output = tick(&mut *engine, 2201);
+    assert!(
+        output
+            .action_intents
+            .iter()
+            .any(|i| matches!(i, EngineActionIntent::Direct {
+        body: CanonicalActionBody::LocalWork { work: LocalWorkBody::BuildProposal {
+            parent_block_id, target_height: 2, ..
+        } }, ..
+    } if *parent_block_id == fork.value.block_id))
+    );
+}
+
+#[test]
 fn partitions_are_bounded_isolate_forwarders_and_authenticate_the_whole_view() {
     for poisoned in [false, true] {
         let (mut engine, bundle, keys) = setup(822);
@@ -1375,6 +1494,33 @@ fn partitions_are_bounded_isolate_forwarders_and_authenticate_the_whole_view() {
             assert!(bytes.len() <= 822);
             bundle.codec.decode_payload(PROPOSAL_PART, &bytes).unwrap();
         }
+        // A future cold view holds one bounded unverified frame. Later frames
+        // receive explicit retry feedback, rather than an ACK followed by eviction.
+        let first = peer_payload(&bundle, parts[0].clone(), 3);
+        assert!(
+            engine
+                .on_event_with_timing(event(first.clone()), timing(1001), &mut |_, _| false)
+                .unwrap()
+                .is_none()
+        );
+        let t = apply(&mut *engine, first, 1001);
+        assert!(!t.action_intents.iter().any(|i| matches!(
+            i,
+            EngineActionIntent::Direct {
+                body: CanonicalActionBody::LocalWork { .. },
+                ..
+            }
+        )));
+        for part in &parts[1..] {
+            assert!(matches!(
+                engine.on_event_with_timing(
+                    event(peer_payload(&bundle, part.clone(), 3)),
+                    timing(1001),
+                    &mut |_, _| true
+                ),
+                Err(consensus_api::EngineError::IngressBackpressured)
+            ));
+        }
         if poisoned {
             let last = parts.last().unwrap();
             let mut corrupt = last.clone();
@@ -1389,34 +1535,48 @@ fn partitions_are_bounded_isolate_forwarders_and_authenticate_the_whole_view() {
                 .decode_payload(PROPOSAL_PART, &borsh::to_vec(&corrupt).unwrap())
                 .unwrap();
             apply(&mut *engine, peer_payload(&bundle, corrupt, 4), 1001);
-            // The honest forwarder's first piece must survive both the corrupt piece
-            // and completion/rejection of the malicious forwarder's full assembly.
-            apply(&mut *engine, peer_payload(&bundle, last.clone(), 3), 1001);
-            for part in &parts[..parts.len() - 1] {
-                apply(&mut *engine, peer_payload(&bundle, part.clone(), 4), 1001);
-            }
         }
-        let honest_parts = if poisoned {
-            &parts[..parts.len() - 1]
-        } else {
-            &parts[..]
-        };
-        // Future proposal is retained; it cannot trigger application validation yet.
-        for part in honest_parts.iter().rev().chain(honest_parts.iter().take(1)) {
-            let t = apply(&mut *engine, peer_payload(&bundle, part.clone(), 3), 1001);
-            assert!(!t.action_intents.iter().any(|i| matches!(
-                i,
-                EngineActionIntent::Direct {
-                    body: CanonicalActionBody::LocalWork { .. },
-                    ..
-                }
-            )));
-        }
+        apply(
+            &mut *engine,
+            EngineEventBody::Lifecycle {
+                lifecycle_kind: 1,
+                recovery_session_id: None,
+            },
+            1002,
+        );
+        apply(
+            &mut *engine,
+            EngineEventBody::Lifecycle {
+                lifecycle_kind: 2,
+                recovery_session_id: None,
+            },
+            1100,
+        );
         tick(&mut *engine, 1101);
         tick(&mut *engine, 1201);
         tick(&mut *engine, 1301);
         let t = tick(&mut *engine, 1401);
-        let t = validate(&mut *engine, &t, &b.value, 1402);
+        validate(&mut *engine, &t, &b.value, 1402);
+        if poisoned {
+            // A valid block at two incompatible canonical offsets retires only
+            // the malicious source; the honest source's accepted first frame survives.
+            let t = apply(
+                &mut *engine,
+                peer_payload(&bundle, parts[0].clone(), 4),
+                1402,
+            );
+            assert!(!t.action_intents.iter().any(|i| matches!(i, EngineActionIntent::Direct {
+                body: CanonicalActionBody::LocalWork { work: LocalWorkBody::ValidateBlock { block_id, .. } }, ..
+            } if *block_id == child.value.block_id)));
+        }
+        let mut complete = None;
+        for part in parts[1..].iter().rev().chain(parts.iter().take(1)) {
+            let t = apply(&mut *engine, peer_payload(&bundle, part.clone(), 3), 1402);
+            if t.action_intents.iter().any(|i| matches!(i, EngineActionIntent::Direct {
+                body: CanonicalActionBody::LocalWork { work: LocalWorkBody::ValidateBlock { block_id, .. } }, ..
+            } if *block_id == child.value.block_id)) { assert!(complete.replace(t).is_none()); }
+        }
+        let t = complete.expect("all retried valid fragments complete the untruncated cold view");
         let t = validate(&mut *engine, &t, &child.value, 1403);
         assert!(
             frames(&t)

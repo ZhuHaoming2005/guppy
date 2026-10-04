@@ -12,13 +12,13 @@ use anyhow::{Context, Result, bail, ensure};
 use consensus_api::AvailableObject;
 use crypto::{
     decision_evidence_id, delivery_batch_evidence_id, delivery_batch_id, finality_evidence_id,
-    protocol_object_id, sync_chunk_hash, sync_manifest_id, sync_object_hash,
+    sync_chunk_hash, sync_manifest_id, sync_object_hash,
 };
 use types::{
     ActionObjectKind, ActionObjectRef, ConsensusCriticalLimits, DecisionEvidence,
-    DeliveryBatchCore, DeliveryBatchEvidence, Epoch, FinalityEvidenceBundle, Hash32, NodeId,
-    SyncChunk, SyncManifestCore, SyncManifestObjectKind, SyncObjectManifestEntry,
-    SyncObjectSelector, SyncRequestCore, Validate,
+    DeliveryBatchCore, DeliveryBatchEvidence, FinalityEvidenceBundle, Hash32, NodeId, SyncChunk,
+    SyncManifestCore, SyncManifestObjectKind, SyncObjectManifestEntry, SyncObjectSelector,
+    SyncRequestCore, Validate,
 };
 
 /// One process-local, non-blocking budget for one direction of SYNC canonical
@@ -713,28 +713,14 @@ fn validate_projection(
                 "snapshot object kind"
             );
         }
-        SyncObjectSelector::ProtocolObject {
-            protocol_object_kind,
-            object_id,
-        } => {
+        SyncObjectSelector::ProtocolObject { object_id, .. } => {
             let [object] = objects else {
                 bail!("PROTOCOL response cardinality")
             };
-            let computed = match trust {
-                ProjectionTrust::LocalSource => *object_id,
-                ProjectionTrust::UntrustedRemote => Hash32(
-                    protocol_object_id(
-                        request.scope.protocol_id,
-                        Epoch(request.scope.epoch),
-                        *protocol_object_kind,
-                        &object.canonical_bytes,
-                    )?
-                    .0,
-                ),
-            };
+            // Private identity is defined by ProtocolCodec. The runtime import
+            // boundary checks it before admitting bytes to its content cache.
             ensure!(
                 object.object_ref.object_kind == ActionObjectKind::ProtocolObject
-                    && object.object_ref.object_id == computed
                     && object.object_ref.object_id == *object_id,
                 "PROTOCOL response projection mismatch"
             );
@@ -960,6 +946,31 @@ mod tests {
                 .finish(&request)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn private_object_identity_is_deferred_to_the_protocol_codec() {
+        let limits = limits();
+        let id = Hash32([0x61; 32]);
+        let object = AvailableObject {
+            object_ref: ActionObjectRef {
+                object_kind: ActionObjectKind::ProtocolObject,
+                object_id: id,
+            },
+            canonical_bytes: vec![0x62; 200],
+        };
+        let request = request(SyncObjectSelector::ProtocolObject {
+            protocol_object_kind: 4,
+            object_id: id,
+        });
+        let plan = SyncResponsePlan::new(&request, vec![object.clone()], &limits).unwrap();
+        let response = complete_reassembler(&plan, &limits)
+            .finish(&request)
+            .unwrap();
+        assert_eq!(response.objects, vec![object]);
+        let mut wrong = response.objects[0].clone();
+        wrong.object_ref.object_id = Hash32([0x63; 32]);
+        assert!(SyncResponsePlan::new(&request, vec![wrong], &limits).is_err());
     }
 
     #[test]

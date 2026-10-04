@@ -32,6 +32,7 @@ enum ProtocolIngressBehavior {
     Accept,
     Block,
     Reject,
+    RetryOnce,
 }
 
 impl PausedPeer {
@@ -87,6 +88,17 @@ impl PausedPeer {
         .await
     }
 
+    pub(crate) async fn with_retrying_ingress() -> Self {
+        Self::with_options(
+            NodeId(2),
+            PausedPeerOptions {
+                ingress: ProtocolIngressBehavior::RetryOnce,
+                ..PausedPeerOptions::default()
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn with_ack_target(target: P2pHandle) -> Self {
         Self::with_options(
             NodeId(2),
@@ -120,6 +132,7 @@ impl PausedPeer {
         } = options;
         let block_ingress = ingress == ProtocolIngressBehavior::Block;
         let reject_protocol = ingress == ProtocolIngressBehavior::Reject;
+        let retry_protocol = ingress == ProtocolIngressBehavior::RetryOnce;
         tokio::task::spawn_blocking(move || {
             let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
             let (resume_tx, resume_rx) = std_mpsc::channel();
@@ -230,6 +243,7 @@ impl PausedPeer {
                                 protocol_ids: protocol_id_sink,
                                 gate: receive_ingress_gate,
                                 reject_protocol,
+                                retry_protocol: AtomicBool::new(retry_protocol),
                             }),
                         )
                         .await;
@@ -410,6 +424,7 @@ pub(super) struct DiscardIngress {
     protocol_ids: Arc<Mutex<Vec<Hash32>>>,
     gate: Option<Arc<IngressGate>>,
     reject_protocol: bool,
+    retry_protocol: AtomicBool,
 }
 
 struct IngressGate {
@@ -445,11 +460,15 @@ impl PeerIngress for ProtocolAckIngress {
                 gate.permits
                     .acquire()
                     .await
-                    .map_err(|_| PeerIngressError("protocol ACK gate closed"))?
+                    .map_err(|_| PeerIngressError::Rejected("protocol ACK gate closed"))?
                     .forget();
             }
-            self.target
-                .accept_protocol_ack(remote, session_id, acknowledgement.message_id);
+            self.target.accept_protocol_ack(
+                remote,
+                session_id,
+                acknowledgement.message_id,
+                acknowledgement.retry,
+            );
         }
         Ok(())
     }
@@ -470,7 +489,7 @@ impl PeerIngress for DiscardIngress {
             gate.permits
                 .acquire()
                 .await
-                .map_err(|_| PeerIngressError("protocol ingress gate closed"))?
+                .map_err(|_| PeerIngressError::Rejected("protocol ingress gate closed"))?
                 .forget();
         }
         self.count.fetch_add(1, Ordering::SeqCst);
@@ -480,7 +499,10 @@ impl PeerIngress for DiscardIngress {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Hash32(protocol.message_id.0));
             if self.reject_protocol {
-                return Err(PeerIngressError("deliberate protocol ACK loss"));
+                return Err(PeerIngressError::Rejected("deliberate protocol ACK loss"));
+            }
+            if self.retry_protocol.swap(false, Ordering::AcqRel) {
+                return Err(PeerIngressError::Retry);
             }
         }
         Ok(())

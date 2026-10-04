@@ -800,19 +800,6 @@ impl Engine {
             {
                 return Ok(());
             }
-            if !self
-                .protocol
-                .extends(self.protocol.finalized_head(), parent)
-            {
-                // Missing votes can make this slot's GHOST parent unexecutable.
-                // Skip only that build; retain the slot, inbox and timers so
-                // late votes and peer proposals can restore normal progress.
-                self.console_events.push(ConsoleEvent::BuildUnavailable {
-                    slot,
-                    parent_height: value.height,
-                });
-                return Ok(());
-            }
             transition.action_intents.push(EngineActionIntent::Direct {
                 declared_object_refs: Vec::new(),
                 body: CanonicalActionBody::LocalWork {

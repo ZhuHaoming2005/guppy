@@ -33,9 +33,7 @@ pub(crate) use ledger::{
     LedgerBlockingError, LedgerHandle, LedgerReadResponse, LedgerSubmitError, LedgerWorker,
 };
 pub(crate) use restart::{RestartBlocks, RestartReferences};
-pub(crate) use speculative::{
-    RetainedBlock, reclaim_executed_branches, retain_executed_descendants,
-};
+pub(crate) use speculative::{RetainedBlock, reclaim_executed_branches};
 
 #[cfg(test)]
 mod tests;

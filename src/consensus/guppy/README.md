@@ -158,10 +158,11 @@ gate. They do not measure cross-node synchronization or establish the paper's
 ideal shared-clock assumption. A backwards observed clock fails closed.
 
 If a voting round is missed, paper GHOST-Eph can return genesis because it
-prunes subtrees with no votes for that round. Once blocks have been finalized,
-the host cannot execute a proposal that abandons that prefix. The adapter skips
-that slot's unavailable local build and reports the slot and parent height.
-It keeps processing votes, peer proposals and deadlines. A previous-slot vote
+prunes subtrees with no votes for that round. The adapter requests that exact
+parent even after confirmation. The host retains public block bodies and replays
+historical parent state from trusted genesis when its resident execution was
+evicted. This builds and validates historical branches without changing the
+finalized cursor, ledger rows or application state. A previous-slot vote
 can still enter the vote set through the current voting deadline, allowing
 later fork choice to return to the finalized branch. No substitute proposal
 parent or finalized-head fork-choice lock is introduced. A genuinely conflicting
@@ -260,7 +261,7 @@ An additional four-member Debug case uses the demo's delta=500 ms and depth=64,
 leaves all console pipes unread, verifies two signed transfers with matching
 receipts while output is blocked, then resumes readers and verifies a third.
 Logging unit tests check independent filters and append-only file output. An adapter
-regression skips a post-finalization parent rollback after a missing even round,
+regression builds on genesis after a missing post-finalization even round,
 accepts late votes and a peer proposal, resumes voting/building, and preserves
 failure on conflicting finalization. Codec regressions compare fused validation
 with the generic path; cache tests cover exact bindings, eviction and invalid inputs.

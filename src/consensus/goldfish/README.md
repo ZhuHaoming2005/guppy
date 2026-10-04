@@ -47,27 +47,42 @@ Received ranges must preserve strict canonical order, including across gaps.
 Parts remain isolated per forwarder until their complete view matches the signed
 hash and passes structural validation. A complete copy queued beyond a phase
 cutoff retains other copies and each part's earliest receipt time. Reception or
-rejection releases that proposal's assemblies by committee member; unrelated
-events do not scan incomplete assemblies. Repeated parts cannot recreate an
-already received proposal. Genesis is implicit in the view. Individual
+rejection releases that proposal's assemblies by committee member. Unrelated
+events inspect only committee-bounded pending fragments. Repeated parts cannot
+recreate an already received proposal. Genesis is implicit in the view. Individual
 frame limits never truncate a chain, view or quorum. Historical and future
 partitions have no slot-age cutoff. The payload minimum is
 822 bytes, enough for a partition containing one block. Complete history is
 retained as required by the pseudocode. Full proposal views are released after
 their slot's vote; their distinct blocks/votes and forwarding identities remain.
 Subtree support is computed once per phase using only that slot's votes, and
-confirmation emits only the new suffix. This is not a long-duration memory or
-throughput bound. Authenticated proposers can also keep incomplete assemblies
-growing: per-frame bounds and signatures bound neither their total number nor
-their total unverified bytes.
-This resource-exhaustion boundary remains unresolved. Assembly and verification
-must fit the declared timing budget.
-Authenticated cached payloads are borrowed during assembly. Incoming pieces are
-copied only for a new range; duplicates still preserve their earliest receipt time.
-Each assembly accounts for canonical retained piece bytes, including partition
-Vec length prefixes. Duplicates add no bytes. The authenticated incomplete-view
-regression measures this growth; these counts are not heap/RSS measurements or
-an admission bound.
+confirmation emits only the new suffix. Complete history remains unbounded with
+run duration, as required by the pseudocode; assembly and verification must fit
+the declared timing budget.
+
+Each authenticated forwarder/proposer pair owns at most one unfinished commitment,
+so a committee of `n` members admits at most `n²` assemblies. Each assembly retains
+at most one unverified bounded frame. Unknown block dependencies undergo external
+validation in quarantine: neither those pieces nor their votes enter Buffer, T,
+leader selection or forwarding before whole-view validation. Incomplete quarantine
+does not hold a timed phase open. A complete signed view transfers to the ordinary
+atomic proposal handler, preserving receipt cutoffs and its validation drain.
+Fetched dependencies are checked against signed parent/child coordinates and
+fragment reference slots before their ancestry is expanded. Invalid references
+retire only their dependent branches; a valid shared parent or target remains
+usable by other handlers. Future targets cannot bypass reception's slot wait.
+Verified historical pieces share immutable allocations across assemblies; retained
+range references can still grow with valid history. The pending unverified frame
+payload budget is at most `n² * max_protocol_payload_bytes`; verified ranges and
+their dependencies can grow with valid history. This is not a bound on protocol
+history, host queues or process RSS. Overloaded admission returns explicit sender
+retry feedback and releases its ingress slot without evicting accepted fragments.
+The sender retains the exact frame and retries behind other queued frames. A
+stalled proposer cannot consume another proposer's quota. Sleep retains both the
+accepted ranges and pending frame. Duplicates retain
+their earliest receipt time, and invalid canonical ranges release only their source.
+All assembly retirement paths release shared-piece index references in the current
+candidate, including when an older snapshot still owns the immutable payload.
 
 Pending proposals share their immutable payloads. Their unvalidated block
 dependencies are registered once, and each validated parent enables only its

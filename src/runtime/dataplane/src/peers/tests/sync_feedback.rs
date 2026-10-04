@@ -20,8 +20,12 @@ impl PeerIngress for AcknowledgingIngress {
     ) -> Result<(), PeerIngressError> {
         self.received.fetch_add(1, Ordering::Release);
         if let InboundEvent::Control(ControlEvent::MessageAck(acknowledgement)) = event {
-            self.peers
-                .accept_protocol_ack(remote, session_id, acknowledgement.message_id);
+            self.peers.accept_protocol_ack(
+                remote,
+                session_id,
+                acknowledgement.message_id,
+                acknowledgement.retry,
+            );
         }
         Ok(())
     }

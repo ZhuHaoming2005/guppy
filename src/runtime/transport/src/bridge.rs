@@ -181,9 +181,9 @@ where
 /// A bounded host-facing sink for fully validated established-session input.
 ///
 /// Implementations normally route protocol input to the consensus host and
-/// transaction candidates to the admission pool. A sink rejection or protocol
-/// dispatch saturation is terminal for the peer session, so authenticated
-/// protocol input is never silently discarded.
+/// transaction candidates to the admission pool. Refused protocol admission
+/// sends explicit retry feedback and releases the dispatch slot. Other sink
+/// rejections and protocol dispatch saturation are terminal for the session.
 #[async_trait]
 pub trait PeerIngress: Send + Sync + 'static {
     /// Accepts one authenticated event. Protocol input and transaction
@@ -200,10 +200,14 @@ pub trait PeerIngress: Send + Sync + 'static {
     async fn disconnected(&self, _remote_node_id: NodeId) {}
 }
 
-/// A host-ingress rejection which terminates the associated peer session.
+/// A host-ingress rejection, or a retry which keeps the session available.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
-#[error("peer ingress rejected input: {0}")]
-pub struct PeerIngressError(pub &'static str);
+pub enum PeerIngressError {
+    #[error("peer ingress rejected input: {0}")]
+    Rejected(&'static str),
+    #[error("peer ingress needs sender retry")]
+    Retry,
+}
 
 /// Immutable construction inputs for one already-handshaken peer session.
 pub struct PeerSessionConfig {
@@ -795,13 +799,20 @@ pub fn spawn_peer_session(
                     return Err(TransportError::Domain("protocol dispatch event"));
                 };
                 let message_id = Hash32(protocol.message_id.0);
-                protocol_ingress
+                let retry = match protocol_ingress
                     .accept(remote_node_id, session_id, event)
                     .await
-                    .map_err(|_| TransportError::Domain("peer host ingress"))?;
+                {
+                    Ok(()) => false,
+                    Err(PeerIngressError::Retry) => true,
+                    Err(PeerIngressError::Rejected(_)) => {
+                        return Err(TransportError::Domain("peer host ingress"));
+                    }
+                };
                 protocol_response_sender
                     .send(control_body(&ControlEvent::MessageAck(MessageAck {
                         message_id,
+                        retry,
                     }))?)
                     .await?;
                 dispatch.complete();

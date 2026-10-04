@@ -133,10 +133,17 @@ impl ConsensusEngine for ValidationProbe {
 }
 
 fn coordinator_for(genesis: &GenesisContext) -> (tempfile::TempDir, CoordinatorHandle) {
+    coordinator_in_mode(genesis, test_mode())
+}
+
+fn coordinator_in_mode(
+    genesis: &GenesisContext,
+    mode: NodeRunMode,
+) -> (tempfile::TempDir, CoordinatorHandle) {
     let directory = tempfile::tempdir().unwrap();
     let coordinator = spawn_coordinator_with_fatal(
         NodeId(1),
-        test_mode(),
+        mode,
         genesis,
         crypto::genesis_hash(&genesis.genesis).unwrap(),
         directory.path(),
@@ -237,6 +244,263 @@ fn object(block: &ExecutedBlock) -> AvailableObject {
         object_ref: regular_block_ref(block.block_id()),
         canonical_bytes: block.canonical_block_bytes().to_vec(),
     }
+}
+
+#[tokio::test]
+async fn malformed_peer_protocol_object_is_rejected_before_cache_admission() {
+    let genesis = retained_genesis();
+    let (_directory, coordinator) = coordinator_for(&genesis);
+    let object_ref = ActionObjectRef {
+        object_kind: ActionObjectKind::ProtocolObject,
+        object_id: Hash32([0x61; 32]),
+    };
+    let selector = SyncObjectSelector::ProtocolObject {
+        protocol_object_kind: 4,
+        object_id: object_ref.object_id,
+    };
+    for bytes in [vec![0x62; 200], Vec::new()] {
+        assert!(
+            coordinator
+                .import_peer_sync(
+                    None,
+                    STARTUP_GENERATION,
+                    selector.clone(),
+                    vec![AvailableObject {
+                        object_ref: object_ref.clone(),
+                        canonical_bytes: bytes,
+                    }],
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            coordinator
+                .resolve_sync(STARTUP_GENERATION, selector.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
+    let mut genesis = retained_genesis();
+    let key = crypto::Ed25519KeyPair::from_seed([91; 32]).unwrap();
+    let address = crypto::address_from_public_key(&key.public_key());
+    genesis.genesis.initial_accounts = vec![types::InitialAccount {
+        address,
+        balance: types::Balance::new(100),
+        next_nonce: types::Nonce::new(0),
+    }];
+    genesis.genesis.initial_state_root =
+        crypto::sparse_state_root(&genesis.genesis.initial_accounts).unwrap();
+    let genesis_hash = crypto::genesis_hash(&genesis.genesis).unwrap();
+    for mode in [NodeRunMode::Default, test_mode()] {
+        let (_directory, coordinator) = coordinator_in_mode(&genesis, mode);
+        let parent = ParentState {
+            block_id: coordinator.genesis_block_id,
+            height: 0,
+            state: StateSnapshot::from_accounts(&genesis.genesis.initial_accounts).unwrap(),
+        };
+        let first = execution::build_block(
+            execution_config(&genesis, genesis_hash),
+            &parent,
+            [key.sign_transfer(types::UnsignedTransfer {
+                chain_id: genesis.genesis.chain_id,
+                sender_public_key: key.public_key(),
+                recipient: Address32([92; 32]),
+                amount: types::Amount::new(7),
+                nonce: Nonce::new(0),
+                valid_until_height: 10,
+                memo: Vec::new(),
+            })
+            .unwrap()],
+            1,
+            1_000_000,
+        )
+        .unwrap();
+        let mut chain = vec![first];
+        for _ in 0..2 {
+            let previous = chain.last().unwrap();
+            let parent = ParentState {
+                block_id: previous.block_id(),
+                height: previous.block().header.height,
+                state: previous.post_state().clone(),
+            };
+            chain.push(
+                build_block_from_verified_allowing_empty(
+                    execution_config(&genesis, genesis_hash),
+                    &parent,
+                    [],
+                    1,
+                    1_000_000,
+                )
+                .unwrap(),
+            );
+        }
+        for block in &chain {
+            coordinator
+                .import_peer_sync(
+                    None,
+                    STARTUP_GENERATION,
+                    SyncObjectSelector::Block {
+                        block_id: block.block_id(),
+                    },
+                    vec![object(block)],
+                )
+                .await
+                .unwrap();
+        }
+        let head = chain.last().unwrap();
+        let decision = types::VerifiedDecisionCore {
+            chain_id: genesis.genesis.chain_id,
+            genesis_hash,
+            protocol_id: genesis.manifest.protocol_id,
+            epoch: genesis.manifest.epoch,
+            membership_hash: genesis.genesis.membership_hash,
+            consensus_position: types::ConsensusPosition {
+                position_kind: types::ConsensusPositionKind::Slot,
+                instance: 0,
+                index: 3,
+            },
+            decision_value: DecisionValue::Block(block_value(head)),
+        };
+        let identity = crypto::decision_identity(&decision).unwrap();
+        let intent = types::DeliveryIntent {
+            protocol_objects: Vec::new(),
+            logical_deliveries: chain
+                .iter()
+                .map(|block| types::DeliveryCore {
+                    chain_id: decision.chain_id,
+                    genesis_hash: decision.genesis_hash,
+                    protocol_id: decision.protocol_id,
+                    epoch: decision.epoch,
+                    membership_hash: decision.membership_hash,
+                    consensus_position: decision.consensus_position.clone(),
+                    decision_identity: identity,
+                    decision_offset: u32::try_from(3 - block.block().header.height).unwrap(),
+                    delivered_value: DecisionValue::Block(block_value(block)),
+                })
+                .collect(),
+            decision_evidence: types::DecisionEvidence {
+                verified_decision_core: decision,
+                logical_ancestry_headers: chain.iter().map(|b| b.block().header.clone()).collect(),
+                native_proof_evidence: None,
+            },
+        };
+        let prepared = coordinator
+            .prepare_delivery(types::AuthorityOperationId([91; 32]), intent)
+            .await
+            .unwrap();
+        coordinator
+            .finalize_prepared(STARTUP_GENERATION, prepared)
+            .await
+            .unwrap();
+        let confirmed = coordinator.snapshot().await.unwrap().cursor;
+        assert_eq!(confirmed.head.height, 3);
+        let ledger = coordinator.recent_chain(3, 3).await.unwrap();
+        let accounts = load_accounts(&coordinator, &genesis).await;
+        assert_eq!(
+            accounts[0].as_ref().unwrap().balance,
+            types::Balance::new(93)
+        );
+        assert_ne!(
+            confirmed.head.state_root,
+            genesis.genesis.initial_state_root
+        );
+
+        // A valid sibling below the confirmed height must be externally validated
+        // against its own historical parent, rather than rejected by ledger lookup.
+        let fork = empty_chain(&genesis, 1).pop().unwrap();
+        let mut running = test_host(Box::new(ValidationProbe::new(vec![block_value(&fork)])));
+        hint(&running.handle, 1).await;
+        let task = running.lanes.local_work.recv().await.unwrap();
+        let result = coordinator
+            .execute_block_validation(
+                running.handle.clone(),
+                task.context.ticket,
+                block_value(&fork),
+                Some(fork.canonical_block_bytes().into()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, BlockValidationResult::Valid { .. }));
+        assert_eq!(coordinator.snapshot().await.unwrap().cursor, confirmed);
+        running.handle.shutdown().await.unwrap();
+        running.task.await.unwrap().unwrap();
+
+        // Finalization evicts resident ancestor execution states. Public retained
+        // bodies must replay from genesis, with the requested parent kept exactly.
+        for (parent, height) in [
+            (coordinator.genesis_block_id, 1),
+            (chain[0].block_id(), 2),
+            (chain[1].block_id(), 3),
+        ] {
+            let result = coordinator
+                .build_proposal(
+                    None,
+                    STARTUP_GENERATION,
+                    parent,
+                    height,
+                    genesis
+                        .genesis
+                        .consensus_critical_limits
+                        .max_transactions_per_block,
+                    genesis.genesis.consensus_critical_limits.max_block_bytes,
+                )
+                .await
+                .unwrap();
+            let ProposalResult::Ready {
+                block_value,
+                execution,
+                ..
+            } = result
+            else {
+                panic!("historical parent build unavailable: {result:?}");
+            };
+            assert_eq!(
+                (block_value.parent_block_id, block_value.height),
+                (parent, height)
+            );
+            assert_eq!(
+                execution.post_state().root(),
+                if height == 1 {
+                    genesis.genesis.initial_state_root
+                } else {
+                    confirmed.head.state_root
+                }
+            );
+            assert_eq!(coordinator.snapshot().await.unwrap().cursor, confirmed);
+        }
+        assert_eq!(coordinator.recent_chain(3, 3).await.unwrap(), ledger);
+        assert_eq!(load_accounts(&coordinator, &genesis).await, accounts);
+        assert!(
+            coordinator
+                .build_proposal(
+                    None,
+                    STARTUP_GENERATION + 1,
+                    coordinator.genesis_block_id,
+                    1,
+                    1,
+                    1_000_000
+                )
+                .await
+                .is_err()
+        );
+    }
+}
+
+async fn load_accounts(
+    coordinator: &CoordinatorHandle,
+    genesis: &GenesisContext,
+) -> Vec<Option<store::StoredAccount>> {
+    let mut accounts = Vec::new();
+    for account in &genesis.genesis.initial_accounts {
+        accounts.push(coordinator.account(account.address).await.unwrap());
+    }
+    accounts
 }
 
 async fn wait_progress(observed: &Mutex<Progress>, ready: impl Fn(&Progress) -> bool) {

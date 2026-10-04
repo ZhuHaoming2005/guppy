@@ -343,6 +343,7 @@ impl ProtocolPeerWriteOrder {
 
 impl ProtocolAcknowledgement {
     const ACKNOWLEDGED: u64 = u64::MAX;
+    const RETRY: u64 = u64::MAX - 1;
 
     fn new() -> Self {
         Self {
@@ -352,16 +353,20 @@ impl ProtocolAcknowledgement {
     }
 
     fn bind_registration(&self, registration: u64) {
-        // Registration tokens only increase and never reach the ACK sentinel.
+        // Registration tokens only increase and never reach either result sentinel.
         self.state.fetch_max(registration, Ordering::AcqRel);
     }
 
-    fn acknowledge(&self, registration: u64) {
+    fn acknowledge(&self, registration: u64, retry: bool) {
         if self
             .state
             .compare_exchange(
                 registration,
-                Self::ACKNOWLEDGED,
+                if retry {
+                    Self::RETRY
+                } else {
+                    Self::ACKNOWLEDGED
+                },
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -372,7 +377,14 @@ impl ProtocolAcknowledgement {
     }
 
     fn is_acknowledged(&self) -> bool {
-        self.state.load(Ordering::Acquire) == Self::ACKNOWLEDGED
+        self.state.load(Ordering::Acquire) >= Self::RETRY
+    }
+    fn result(&self, peer: NodeId) -> Result<(), P2pSendError> {
+        if self.state.load(Ordering::Acquire) == Self::RETRY {
+            Err(P2pSendError::RemoteBackpressured(peer))
+        } else {
+            Ok(())
+        }
     }
 
     async fn wait(&self) {
@@ -445,6 +457,9 @@ impl Drop for PendingProtocolAckGuard {
 }
 
 impl ProtocolSendReservation {
+    fn acknowledgement_result(&self) -> Result<(), P2pSendError> {
+        self.acknowledgement.acknowledgement.result(self.peer)
+    }
     fn is_acknowledged(&self) -> bool {
         self.acknowledgement.is_acknowledged()
     }
@@ -788,6 +803,8 @@ pub use network::P2pNetwork;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum P2pSendError {
+    #[error("peer {0:?} requested an exact protocol resend")]
+    RemoteBackpressured(NodeId),
     #[error("peer {0:?} has no established session")]
     Unavailable(NodeId),
     #[error("{0}")]

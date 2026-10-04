@@ -403,6 +403,27 @@ impl CoordinatorHandle {
             SyncObjectSelector::Block { .. } | SyncObjectSelector::BlockAncestry { .. }
         ) {
             return tokio::task::spawn_blocking(move || {
+                if let SyncObjectSelector::ProtocolObject {
+                    protocol_object_kind,
+                    object_id,
+                } = &selector
+                {
+                    let [object] = objects.as_slice() else {
+                        bail!("protocol SYNC must return one object");
+                    };
+                    ensure!(
+                        object.object_ref.object_kind == types::ActionObjectKind::ProtocolObject
+                            && object.object_ref.object_id == *object_id,
+                        "peer protocol object does not match selector"
+                    );
+                    ensure!(
+                        this.protocol_bundle
+                            .codec()
+                            .identify_protocol_object(*object_id, &object.canonical_bytes)?
+                            == *protocol_object_kind,
+                        "peer protocol object kind differs from selector"
+                    );
+                }
                 this.call(false, |reply| CoordinatorCommand::ImportPeerObject {
                     lifecycle_generation,
                     selector,

@@ -72,7 +72,7 @@ fn build_parent(transition: &EngineTransition) -> Option<BlockId> {
 }
 
 #[test]
-fn missing_even_round_skips_only_build_and_late_votes_restore_progress() {
+fn missing_even_round_builds_on_genesis_and_late_votes_restore_progress() {
     let (mut engine, bundle, keys, head) = finalized_prefix();
     // A rejected host candidate must not consume the slot transition or its work.
     assert!(
@@ -90,9 +90,14 @@ fn missing_even_round_skips_only_build_and_late_votes_restore_progress() {
     assert_eq!(engine.status().current_view, Some(4));
     let transition = tick(&mut *engine, 1801);
     assert_eq!(engine.status().current_view, Some(5));
-    assert!(
-        build_parent(&transition).is_none(),
-        "cannot build below finalized prefix"
+    assert_eq!(build_parent(&transition), Some(bundle.codec.genesis_block));
+    apply(
+        &mut *engine,
+        EngineEventBody::ProposalUnavailable {
+            work_request_id: WorkRequestId([1; 32]),
+            source_action_id: ActionId([1; 32]),
+        },
+        1803,
     );
     assert!(
         transition.action_intents.iter().any(|intent| matches!(
@@ -144,7 +149,7 @@ fn missing_even_round_skips_only_build_and_late_votes_restore_progress() {
             "do not replace this slot's frozen fork choice"
         );
     }
-    // A timely peer proposal lets this replica vote despite its skipped local build.
+    // A timely proposal on the voted branch remains eligible.
     let block = bundle
         .codec
         .authentication
@@ -199,11 +204,35 @@ fn missing_even_round_skips_only_build_and_late_votes_restore_progress() {
             2110 + u64::from(member),
         );
     }
-    // With no slot-six votes this would select genesis and skip again.
+    // With no slot-six votes this would select genesis again.
     assert_eq!(
         build_parent(&tick(&mut *engine, 2201)),
         Some(built.block.value.block_id)
     );
+}
+
+#[test]
+fn post_finalization_genesis_build_publishes_the_requested_parent() {
+    let (mut engine, bundle, _, _) = finalized_prefix();
+    assert_eq!(
+        build_parent(&tick(&mut *engine, 1801)),
+        Some(bundle.codec.genesis_block)
+    );
+    let built = build(
+        &mut *engine,
+        BlockValue {
+            block_id: BlockId([55; 32]),
+            parent_block_id: bundle.codec.genesis_block,
+            height: 1,
+        },
+        1803,
+    );
+    assert_eq!(built.block.parent, Hash32(bundle.codec.genesis_block.0));
+    bundle
+        .codec
+        .authentication
+        .verify_payload(&Payload::Propose(built))
+        .unwrap();
 }
 
 #[test]

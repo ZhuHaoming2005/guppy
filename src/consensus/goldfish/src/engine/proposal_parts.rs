@@ -37,10 +37,17 @@ pub(super) struct ProposalAssembly {
     block: Block,
     signature: crypto::ThresholdSignature,
     view_hash: types::Hash32,
-    parts: CandidateMap<u32, (Vec<Piece>, u64)>,
+    parts: CandidateMap<u32, (Vec<Arc<Piece>>, u64)>,
+    pending: Option<(ProposalPart, u64, bool)>,
     received: usize,
     canonical_piece_bytes: usize,
     complete_arrival: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PooledPiece {
+    piece: Arc<Piece>,
+    references: usize,
 }
 
 impl Engine {
@@ -68,8 +75,149 @@ impl Engine {
         if self.protocol.has_message(id) {
             return Ok(());
         }
-        let Some((proposal, arrival_ms)) =
-            assemble(&mut self.proposal_assemblies, sender, id, p, arrival)?
+        let key = (sender, id);
+        ensure_assembly(&mut self.proposal_assemblies, sender, id, p)?;
+        let assembly = self
+            .proposal_assemblies
+            .get_mut(&key)
+            .expect("admitted assembly");
+        if let Some((pending, at, _)) = &mut assembly.pending
+            && pending.offset == p.offset
+        {
+            if pending == p {
+                *at = (*at).min(arrival);
+            } else {
+                self.remove_proposal_assembly(key)?;
+            }
+            return Ok(());
+        }
+        if assembly.parts.contains_key(&p.offset) {
+            return self.accept_verified_part(sender, id, p, arrival, now);
+        }
+        if assembly.received + p.pieces.len() == p.piece_count as usize {
+            // At most this last frame is unverified. A complete signed view
+            // transfers to the ordinary atomic proposal validation handler,
+            // which owns timed validation and retains the full receipt cutoff.
+            return self.accept_verified_part(sender, id, p, arrival, now);
+        }
+        // Known dependencies require no asynchronous quarantine and preserve
+        // receipt cutoffs even when host dispatch happens after the deadline.
+        match self.protocol.fragment_ready(&p.pieces) {
+            Some(true) => return self.accept_verified_part(sender, id, p, arrival, now),
+            Some(false) => {
+                self.remove_proposal_assembly(key)?;
+                return Ok(());
+            }
+            None => {}
+        }
+        if assembly.pending.is_some() {
+            return Err(EngineError::IngressBackpressured);
+        }
+        assembly.pending = Some((p.clone(), arrival, false));
+        Ok(())
+    }
+
+    pub(super) fn drive_proposal_parts(&mut self, now: u64) -> Result<(), EngineError> {
+        self.release_orphaned_fragments(now)?;
+        if !self.protocol.awake() {
+            return Ok(());
+        }
+        let pending = self
+            .proposal_assemblies
+            .iter()
+            .filter_map(|(key, a)| a.pending.as_ref().map(|p| (*key, p.clone())))
+            .collect::<Vec<_>>();
+        for ((sender, id), (part, arrival, staged)) in pending {
+            if !self.proposal_assemblies.contains_key(&(sender, id)) {
+                continue;
+            }
+            if part.block.slot > self.protocol.slot() {
+                continue;
+            }
+            if self
+                .protocol
+                .pending_deadline()
+                .is_some_and(|(cutoff, _)| arrival > cutoff)
+            {
+                continue;
+            }
+            let stage_id = crypto::hash_borsh("GOLDFISH_FRAGMENT", &(sender, id, part.offset))
+                .map_err(input)?;
+            if !staged {
+                self.apply_protocol(
+                    now,
+                    Event::StageFragment {
+                        id: stage_id,
+                        pieces: part.pieces.clone(),
+                    },
+                )?;
+                self.proposal_assemblies
+                    .get_mut(&(sender, id))
+                    .expect("pending assembly")
+                    .pending
+                    .as_mut()
+                    .expect("pending part")
+                    .2 = true;
+            }
+            let ready = if self.protocol.fragment_rejected(stage_id) {
+                Some(false)
+            } else {
+                self.protocol.fragment_ready(&part.pieces)
+            };
+            let Some(valid) = ready else {
+                continue;
+            };
+            self.proposal_assemblies
+                .get_mut(&(sender, id))
+                .expect("pending assembly")
+                .pending = None;
+            if valid {
+                self.accept_verified_part(sender, id, &part, arrival, now)?;
+            } else {
+                self.remove_proposal_assembly((sender, id))?;
+            }
+            self.apply_protocol(now, Event::ReleaseFragment { id: stage_id })?;
+        }
+        self.release_orphaned_fragments(now)?;
+        Ok(())
+    }
+
+    fn release_orphaned_fragments(&mut self, now: u64) -> Result<(), EngineError> {
+        let active = self
+            .proposal_assemblies
+            .iter()
+            .filter_map(|((sender, id), a)| {
+                a.pending
+                    .as_ref()
+                    .filter(|(_, _, staged)| *staged)
+                    .map(|(p, _, _)| {
+                        crypto::hash_borsh("GOLDFISH_FRAGMENT", &(*sender, *id, p.offset))
+                            .map_err(input)
+                    })
+            })
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        for id in self.protocol.orphaned_fragments(&active) {
+            self.apply_protocol(now, Event::ReleaseFragment { id })?;
+        }
+        Ok(())
+    }
+
+    fn accept_verified_part(
+        &mut self,
+        sender: types::NodeId,
+        id: types::Hash32,
+        part: &ProposalPart,
+        arrival: u64,
+        now: u64,
+    ) -> Result<(), EngineError> {
+        let Some((proposal, arrival_ms)) = assemble(
+            &mut self.proposal_assemblies,
+            &mut self.proposal_pieces,
+            sender,
+            id,
+            part,
+            arrival,
+        )?
         else {
             return Ok(());
         };
@@ -79,7 +227,7 @@ impl Engine {
             .verify_proposal(&proposal)
             .is_err()
         {
-            self.proposal_assemblies.remove_discard(&(sender, id));
+            self.remove_proposal_assembly((sender, id))?;
             return Ok(());
         }
         self.apply_protocol(
@@ -88,6 +236,17 @@ impl Engine {
                 arrival_ms,
                 payload: Payload::Propose(proposal),
             },
+        )
+    }
+
+    pub(super) fn remove_proposal_assembly(
+        &mut self,
+        key: (types::NodeId, types::Hash32),
+    ) -> Result<(), EngineError> {
+        remove_assembly(
+            &mut self.proposal_assemblies,
+            &mut self.proposal_pieces,
+            key,
         )
     }
 
@@ -123,10 +282,65 @@ impl Engine {
     }
 }
 
+fn ensure_assembly(
+    assemblies: &mut CandidateMap<(types::NodeId, types::Hash32), ProposalAssembly>,
+    sender: types::NodeId,
+    id: types::Hash32,
+    part: &ProposalPart,
+) -> Result<(), EngineError> {
+    if assemblies.contains_key(&(sender, id)) {
+        return Ok(());
+    }
+    // Every authenticated forwarder/proposer pair owns one commitment. A Byzantine
+    // proposer cannot consume another proposer's quota; refusal requires explicit retry.
+    if assemblies
+        .iter()
+        .any(|((source, _), a)| *source == sender && a.block.proposer == part.block.proposer)
+    {
+        return Err(EngineError::IngressBackpressured);
+    }
+    assemblies.insert_discard(
+        (sender, id),
+        ProposalAssembly {
+            block: part.block.clone(),
+            signature: part.signature,
+            view_hash: part.view_hash,
+            parts: CandidateMap::new(),
+            pending: None,
+            received: 0,
+            canonical_piece_bytes: 0,
+            complete_arrival: None,
+        },
+    );
+    Ok(())
+}
+
+fn remove_assembly(
+    assemblies: &mut CandidateMap<(types::NodeId, types::Hash32), ProposalAssembly>,
+    pool: &mut CandidateMap<types::Hash32, PooledPiece>,
+    key: (types::NodeId, types::Hash32),
+) -> Result<(), EngineError> {
+    let Some(assembly) = assemblies.remove(&key) else {
+        return Ok(());
+    };
+    for piece in assembly.parts.values().flat_map(|(pieces, _)| pieces) {
+        let id = crypto::hash_borsh("GOLDFISH_FRAGMENT_PIECE", piece.as_ref()).map_err(input)?;
+        let pooled = pool.get_mut(&id).expect("pooled assembly piece");
+        pooled.references -= 1;
+        if pooled.references == 0 {
+            pool.remove_discard(&id);
+        }
+    }
+    // Counts belong to this candidate's assemblies. Older snapshots may still
+    // own Arcs, but cannot keep a retired entry in the current candidate's index.
+    Ok(())
+}
+
 // Successfully received fragments cannot be evicted: the sender has no missing-
 // fragment notification or acknowledgement of complete proposal reception.
 fn assemble(
     assemblies: &mut CandidateMap<(types::NodeId, types::Hash32), ProposalAssembly>,
+    pool: &mut CandidateMap<types::Hash32, PooledPiece>,
     sender: types::NodeId,
     id: types::Hash32,
     part: &ProposalPart,
@@ -137,23 +351,16 @@ fn assemble(
         .get(&key)
         .and_then(|assembly| assembly.parts.get(&part.offset))
     {
-        if *previous != part.pieces {
-            assemblies.remove_discard(&key);
+        if !previous.iter().map(Arc::as_ref).eq(part.pieces.iter()) {
+            remove_assembly(assemblies, pool, key)?;
             return Ok(None);
         }
         if arrival >= *first_arrival {
             return Ok(None);
         }
     }
-    let assembly = assemblies.entry(key).or_insert_with(|| ProposalAssembly {
-        block: part.block.clone(),
-        signature: part.signature,
-        view_hash: part.view_hash,
-        parts: CandidateMap::new(),
-        received: 0,
-        canonical_piece_bytes: 0,
-        complete_arrival: None,
-    });
+    ensure_assembly(assemblies, sender, id, part)?;
+    let assembly = assemblies.get_mut(&key).expect("admitted assembly");
     if let Some((_, first_arrival)) = assembly.parts.get_mut(&part.offset) {
         *first_arrival = arrival;
     } else {
@@ -168,7 +375,7 @@ fn assemble(
             .range(..part.offset)
             .next_back()
             .and_then(|(_, (pieces, _))| pieces.last())
-            .map(borsh::to_vec)
+            .map(|piece| borsh::to_vec(piece.as_ref()))
             .transpose()
             .map_err(input)?;
         let after = assembly
@@ -176,11 +383,11 @@ fn assemble(
             .range(part.offset..)
             .next()
             .and_then(|(_, (pieces, _))| pieces.first())
-            .map(borsh::to_vec)
+            .map(|piece| borsh::to_vec(piece.as_ref()))
             .transpose()
             .map_err(input)?;
         if before.is_some_and(|b| b >= first) || after.is_some_and(|a| a <= last) {
-            assemblies.remove_discard(&key);
+            remove_assembly(assemblies, pool, key)?;
             return Ok(None);
         }
         // Serialized retained pieces, including each partition's Vec length.
@@ -190,9 +397,29 @@ fn assemble(
             .checked_add(borsh::object_length(&part.pieces).map_err(input)?)
             .ok_or_else(|| input("retained proposal piece byte count overflow"))?;
         assembly.received += part.pieces.len();
+        let pieces = part
+            .pieces
+            .iter()
+            .map(|piece| {
+                let id = crypto::hash_borsh("GOLDFISH_FRAGMENT_PIECE", piece).map_err(input)?;
+                if let Some(pooled) = pool.get_mut(&id) {
+                    pooled.references += 1;
+                    return Ok(Arc::clone(&pooled.piece));
+                }
+                let piece = Arc::new(piece.clone());
+                pool.insert_discard(
+                    id,
+                    PooledPiece {
+                        piece: Arc::clone(&piece),
+                        references: 1,
+                    },
+                );
+                Ok(piece)
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
         assembly
             .parts
-            .insert_discard(part.offset, (part.pieces.clone(), arrival));
+            .insert_discard(part.offset, (pieces, arrival));
     }
     if assembly.received != part.piece_count as usize {
         return Ok(None);
@@ -216,11 +443,11 @@ fn assemble(
             .parts
             .values()
             .flat_map(|(pieces, _)| pieces)
-            .cloned()
+            .map(|piece| piece.as_ref().clone())
             .collect(),
     };
     if Authentication::view_hash(&proposal.view).map_err(input)? != assembly.view_hash {
-        assemblies.remove_discard(&key);
+        remove_assembly(assemblies, pool, key)?;
         return Ok(None);
     }
     // Host dispatch may reorder receipts. A queued complete copy cannot discard
@@ -237,6 +464,7 @@ mod tests {
 
     fn receive(
         assemblies: &mut CandidateMap<(NodeId, Hash32), ProposalAssembly>,
+        pool: &mut CandidateMap<Hash32, PooledPiece>,
         codec: &Codec,
         part: ProposalPart,
         sender: NodeId,
@@ -258,11 +486,11 @@ mod tests {
             &part.signature,
         )
         .unwrap();
-        assemble(assemblies, sender, id, &part, arrival).unwrap()
+        assemble(assemblies, pool, sender, id, &part, arrival).unwrap()
     }
 
     #[test]
-    fn authenticated_incomplete_commitments_account_for_retained_piece_bytes() {
+    fn authenticated_incomplete_commitments_backpressure_without_eviction() {
         let (_, bundle, keys) = crate::tests::setup(822);
         let codec = bundle.codec();
         let auth = codec.authentication();
@@ -286,6 +514,7 @@ mod tests {
         )];
         let piece_bytes = borsh::object_length(&pieces).unwrap();
         let mut assemblies = CandidateMap::new();
+        let mut pool = CandidateMap::new();
         for count in 1..=128_u32 {
             let piece_count = u32::MAX - count;
             let view_hash = types::Hash32([81; 32]);
@@ -308,15 +537,32 @@ mod tests {
                 offset: 0,
                 pieces: pieces.clone(),
             };
-            assert!(receive(&mut assemblies, codec, part.clone(), NodeId(4), 1000).is_none());
-            assert!(receive(&mut assemblies, codec, part, NodeId(4), 1001).is_none());
-            assert_eq!(assemblies.len(), count as usize);
+            let id = Authentication::proposal_id(
+                &part.block,
+                part.piece_count,
+                part.view_hash,
+                &part.signature,
+            )
+            .unwrap();
+            codec.verify_part(&part).unwrap();
+            let before = assemblies.clone();
+            let result = assemble(&mut assemblies, &mut pool, NodeId(4), id, &part, 1000);
+            if count == 1 {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(matches!(result, Err(EngineError::IngressBackpressured)));
+                assert!(
+                    assemblies.ptr_eq(&before),
+                    "denied admission preserves accepted fragments"
+                );
+            }
+            assert_eq!(assemblies.len(), 1);
             assert_eq!(
                 assemblies
                     .values()
                     .map(|a| a.canonical_piece_bytes)
                     .sum::<usize>(),
-                count as usize * piece_bytes,
+                piece_bytes,
             );
             assert!(
                 assemblies
@@ -324,10 +570,235 @@ mod tests {
                     .all(|a| a.received == 1 && a.complete_arrival.is_none())
             );
         }
-        println!(
-            "retained incomplete assemblies=128, canonical piece bytes={}, duplicates add zero bytes",
-            128 * piece_bytes
+    }
+
+    #[test]
+    fn committee_quotas_isolate_proposers_and_share_verified_piece_storage() {
+        let (_, bundle, keys) = crate::tests::setup(822);
+        let codec = bundle.codec();
+        let auth = codec.authentication();
+        let root = codec.genesis_block;
+        let piece = Piece::Vote(
+            auth.sign_vote(&keys[1], NodeId(2), 1, Hash32(root.0))
+                .unwrap(),
         );
+        let mut assemblies = CandidateMap::new();
+        let mut pool = CandidateMap::new();
+        for proposer in 1..=4_u8 {
+            let block = auth
+                .sign_block(
+                    &keys[usize::from(proposer - 1)],
+                    NodeId(u32::from(proposer)),
+                    2,
+                    Hash32(root.0),
+                    BlockValue {
+                        block_id: BlockId([proposer; 32]),
+                        parent_block_id: root,
+                        height: 1,
+                    },
+                )
+                .unwrap();
+            let count = u32::MAX;
+            let view_hash = Hash32([99; 32]);
+            let digest = crypto::hash_borsh(
+                "GOLDFISH_PROPOSAL",
+                &(
+                    crate::PROTOCOL_ID,
+                    codec.genesis_hash,
+                    (&block, count, view_hash),
+                ),
+            )
+            .unwrap();
+            let part = ProposalPart {
+                block,
+                signature: keys[usize::from(proposer - 1)].sign(digest.as_bytes()),
+                piece_count: count,
+                view_hash,
+                offset: 0,
+                pieces: vec![piece.clone()],
+            };
+            codec.verify_part(&part).unwrap();
+            let id = Authentication::proposal_id(&part.block, count, view_hash, &part.signature)
+                .unwrap();
+            for sender in 1..=4 {
+                assert!(
+                    assemble(&mut assemblies, &mut pool, NodeId(sender), id, &part, 1000)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        assert_eq!(assemblies.len(), 16);
+        assert_eq!(
+            pool.len(),
+            1,
+            "committee fanout retains one verified payload allocation"
+        );
+        let first = &assemblies.values().next().unwrap().parts[&0].0[0];
+        assert!(
+            assemblies
+                .values()
+                .all(|a| Arc::ptr_eq(first, &a.parts[&0].0[0]))
+        );
+        let retained = assemblies.clone();
+        let retained_pool = pool.clone();
+        let keys = assemblies.keys().copied().collect::<Vec<_>>();
+        for key in &keys[..keys.len() - 1] {
+            remove_assembly(&mut assemblies, &mut pool, *key).unwrap();
+        }
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.values().next().unwrap().references, 1);
+        remove_assembly(&mut assemblies, &mut pool, *keys.last().unwrap()).unwrap();
+        assert!(assemblies.is_empty());
+        assert!(
+            pool.is_empty(),
+            "old snapshots cannot retain a current index entry"
+        );
+        assert_eq!(retained.len(), 16);
+        assert_eq!(retained_pool.values().next().unwrap().references, 16);
+    }
+
+    #[test]
+    fn conflicting_pending_parts_release_piece_indexes_across_candidate_snapshots() {
+        use consensus_api::{CandidateVec, EngineRuntimeContext};
+        use types::{BootId, FinalizedExecutionAnchor};
+        let (_, bundle, keys) = crate::tests::setup(822);
+        let codec = bundle.codec.clone();
+        let auth = codec.authentication.clone();
+        let root = codec.genesis_block;
+        let protocol = crate::Protocol::new(
+            codec.params.clone(),
+            auth.clone(),
+            keys[0].clone(),
+            NodeId(1),
+            1,
+            Hash32(root.0),
+            BlockValue {
+                block_id: root,
+                parent_block_id: root,
+                height: 0,
+            },
+        )
+        .unwrap();
+        let mut engine = Engine {
+            codec,
+            protocol,
+            local: NodeId(1),
+            generation: 1,
+            runtime: EngineRuntimeContext::new(BootId([77; 32]), None),
+            next: None,
+            scheduled: None,
+            build: None,
+            waiting_build: None,
+            validations: CandidateMap::new(),
+            queued_validations: CandidateVec::new(),
+            deferred_validations: CandidateMap::new(),
+            prefer_validation_retry: false,
+            fetches: CandidateMap::new(),
+            headers: CandidateMap::new(),
+            finalized: FinalizedExecutionAnchor {
+                genesis_hash: bundle.codec.genesis_hash,
+                block_id: root,
+                height: 0,
+                state_root: bundle.codec.context.genesis.initial_state_root,
+            },
+            delivery: None,
+            deliveries: CandidateVec::new(),
+            serial: 0,
+            outbox: CandidateVec::new(),
+            sends: CandidateMap::new(),
+            continuation_timer: None,
+            proposal_assemblies: CandidateMap::new(),
+            proposal_pieces: CandidateMap::new(),
+            fetch_timer: None,
+            now: 0,
+            console_dedup: consensus_api::ConsoleDedup::default(),
+            console_events: Vec::new(),
+        };
+        let now = 51_800;
+        engine.protocol.apply(now, Event::Wake).unwrap();
+        assert_eq!(engine.protocol.slot(), 128);
+        for slot in 1..=32_u64 {
+            let mut block_id = [81; 32];
+            block_id[..8].copy_from_slice(&slot.to_le_bytes());
+            let block = auth
+                .sign_block(
+                    &keys[3],
+                    NodeId(4),
+                    129,
+                    Hash32(root.0),
+                    BlockValue {
+                        block_id: BlockId(block_id),
+                        parent_block_id: root,
+                        height: 1,
+                    },
+                )
+                .unwrap();
+            let piece_count = u32::MAX;
+            let view_hash = Hash32([81; 32]);
+            let digest = crypto::hash_borsh(
+                "GOLDFISH_PROPOSAL",
+                &(
+                    crate::PROTOCOL_ID,
+                    engine.codec.genesis_hash,
+                    (&block, piece_count, view_hash),
+                ),
+            )
+            .unwrap();
+            let mut part = ProposalPart {
+                block,
+                signature: keys[3].sign(digest.as_bytes()),
+                piece_count,
+                view_hash,
+                offset: 0,
+                pieces: vec![Piece::Vote(
+                    auth.sign_vote(&keys[1], NodeId(2), slot, Hash32(root.0))
+                        .unwrap(),
+                )],
+            };
+            engine.codec.verify_part(&part).unwrap();
+            engine
+                .receive_wire(
+                    NodeId(4),
+                    Arc::new(WirePayload::ProposalPart(part.clone())),
+                    now,
+                    now,
+                )
+                .unwrap();
+            part.offset = 1;
+            part.pieces = vec![Piece::Vote(
+                auth.sign_vote(&keys[3], NodeId(4), slot, Hash32([202; 32]))
+                    .unwrap(),
+            )];
+            engine.codec.verify_part(&part).unwrap();
+            engine
+                .receive_wire(
+                    NodeId(4),
+                    Arc::new(WirePayload::ProposalPart(part.clone())),
+                    now,
+                    now,
+                )
+                .unwrap();
+            let mut next = engine.clone();
+            part.pieces = vec![Piece::Vote(
+                auth.sign_vote(&keys[3], NodeId(4), slot, Hash32([203; 32]))
+                    .unwrap(),
+            )];
+            engine.codec.verify_part(&part).unwrap();
+            next.receive_wire(
+                NodeId(4),
+                Arc::new(WirePayload::ProposalPart(part)),
+                now,
+                now,
+            )
+            .unwrap();
+            next.drive_proposal_parts(now).unwrap();
+            assert!(next.proposal_assemblies.is_empty());
+            assert!(next.proposal_pieces.is_empty());
+            assert_eq!(engine.proposal_assemblies.len(), 1);
+            assert_eq!(engine.proposal_pieces.len(), 1);
+            engine = next;
+        }
     }
 
     #[test]
@@ -372,8 +843,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut assemblies = CandidateMap::new();
+        let mut pool = CandidateMap::new();
         receive(
             &mut assemblies,
+            &mut pool,
             codec,
             parts.last().unwrap().clone(),
             NodeId(3),
@@ -384,6 +857,7 @@ mod tests {
             assert!(
                 receive(
                     &mut assemblies,
+                    &mut pool,
                     codec,
                     parts.last().unwrap().clone(),
                     NodeId(3),
@@ -399,6 +873,7 @@ mod tests {
         assert!(
             receive(
                 &mut assemblies,
+                &mut pool,
                 codec,
                 parts.last().unwrap().clone(),
                 NodeId(3),
@@ -433,7 +908,14 @@ mod tests {
         );
         let mut completed = None;
         for part in parts[..parts.len() - 1].iter().rev() {
-            completed = receive(&mut assemblies, codec, part.clone(), NodeId(3), 1400);
+            completed = receive(
+                &mut assemblies,
+                &mut pool,
+                codec,
+                part.clone(),
+                NodeId(3),
+                1400,
+            );
         }
         let (received, _) = completed.expect("reordered history completes");
         assert_eq!(received, proposal);
@@ -457,14 +939,32 @@ mod tests {
         );
         for conflicting_offset in [0, parts[1].offset] {
             let mut isolated = CandidateMap::new();
-            receive(&mut isolated, codec, parts[0].clone(), NodeId(4), 1600);
+            let mut isolated_pool = CandidateMap::new();
+            receive(
+                &mut isolated,
+                &mut isolated_pool,
+                codec,
+                parts[0].clone(),
+                NodeId(4),
+                1600,
+            );
             let mut corrupt = if conflicting_offset == 0 {
                 parts[1].clone()
             } else {
                 parts[0].clone()
             };
             corrupt.offset = conflicting_offset;
-            assert!(receive(&mut isolated, codec, corrupt, NodeId(4), 1601).is_none());
+            assert!(
+                receive(
+                    &mut isolated,
+                    &mut isolated_pool,
+                    codec,
+                    corrupt,
+                    NodeId(4),
+                    1601
+                )
+                .is_none()
+            );
             assert!(
                 isolated.is_empty(),
                 "conflicting or repeated ranges retire only this source's assembly"
@@ -472,7 +972,7 @@ mod tests {
         }
     }
     #[test]
-    fn all_valid_interleaved_parts_complete_without_retransmission() {
+    fn competing_valid_commitments_complete_after_explicit_retry() {
         let (_, bundle, keys) = crate::tests::setup(822);
         let codec = bundle.codec();
         let auth = codec.authentication();
@@ -530,25 +1030,61 @@ mod tests {
             );
         }
         let mut assemblies = CandidateMap::new();
-        let mut completed = 0;
-        let mut arrival = 1400;
-        for offset in 0..2 {
-            for p in &parts {
-                arrival += 1;
-                completed += usize::from(
-                    receive(
-                        &mut assemblies,
-                        codec,
-                        p[offset].clone(),
-                        NodeId(3),
-                        arrival,
-                    )
-                    .is_some(),
-                );
-            }
+        let mut pool = CandidateMap::new();
+        receive(
+            &mut assemblies,
+            &mut pool,
+            codec,
+            parts[0][0].clone(),
+            NodeId(3),
+            1400,
+        );
+        for p in &parts[1..] {
+            let id = Authentication::proposal_id(&p[0].block, 2, p[0].view_hash, &p[0].signature)
+                .unwrap();
+            assert!(matches!(
+                assemble(&mut assemblies, &mut pool, NodeId(3), id, &p[0], 1401),
+                Err(EngineError::IngressBackpressured)
+            ));
         }
-        assert_eq!(completed, 5);
-        assert_eq!(assemblies.len(), 5);
-        assert!(assemblies.values().all(|a| a.complete_arrival.is_some()));
+        assert!(
+            receive(
+                &mut assemblies,
+                &mut pool,
+                codec,
+                parts[0][1].clone(),
+                NodeId(3),
+                1402
+            )
+            .is_some()
+        );
+        // The protocol removes a processed complete commitment. Every denied
+        // commitment can then retry both fragments without truncated evidence.
+        for p in &parts[1..] {
+            assemblies.clear();
+            pool.clear();
+            assert!(
+                receive(
+                    &mut assemblies,
+                    &mut pool,
+                    codec,
+                    p[1].clone(),
+                    NodeId(3),
+                    1403
+                )
+                .is_none()
+            );
+            assert!(
+                receive(
+                    &mut assemblies,
+                    &mut pool,
+                    codec,
+                    p[0].clone(),
+                    NodeId(3),
+                    1404
+                )
+                .is_some()
+            );
+        }
     }
 }

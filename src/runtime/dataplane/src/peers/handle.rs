@@ -403,7 +403,7 @@ impl P2pHandle {
         let peer = reservation.peer;
         loop {
             if reservation.is_acknowledged() {
-                return Ok(());
+                return reservation.acknowledgement_result();
             }
             if !self.supervisor_alive() {
                 return Err(P2pSendError::Unavailable(peer));
@@ -417,7 +417,7 @@ impl P2pHandle {
                 Ok(registered) => registered,
                 Err(P2pSendError::Unavailable(_)) => {
                     tokio::select! {
-                        () = reservation.wait_for_acknowledgement() => return Ok(()),
+                        () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
                         () = &mut session_changed => continue,
                         () = &mut supervisor_stopped => {
                             return Err(P2pSendError::Unavailable(peer));
@@ -432,7 +432,7 @@ impl P2pHandle {
                 .bind_registration(registration);
             let write_turn = tokio::select! {
                 turn = reservation.acquire_write_turn(registration) => turn,
-                () = reservation.wait_for_acknowledgement() => return Ok(()),
+                () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
                 () = &mut session_changed => continue,
                 () = &mut supervisor_stopped => {
                     return Err(P2pSendError::Unavailable(peer));
@@ -442,7 +442,7 @@ impl P2pHandle {
                 biased;
                 () = reservation.wait_for_acknowledgement() => {
                     drop(write_turn);
-                    return Ok(());
+                    return reservation.acknowledgement_result();
                 }
                 () = &mut supervisor_stopped => {
                     drop(write_turn);
@@ -462,7 +462,7 @@ impl P2pHandle {
                 ) => {
                     drop(write_turn);
                     tokio::select! {
-                        () = reservation.wait_for_acknowledgement() => return Ok(()),
+                        () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
                         () = &mut session_changed => {}
                         () = &mut supervisor_stopped => {
                             return Err(P2pSendError::Unavailable(peer));
@@ -477,7 +477,7 @@ impl P2pHandle {
             };
             let written = tokio::select! {
                 biased;
-                () = reservation.wait_for_acknowledgement() => return Ok(()),
+                () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
                 () = &mut supervisor_stopped => {
                     return Err(P2pSendError::Unavailable(peer));
                 }
@@ -488,7 +488,7 @@ impl P2pHandle {
             ) = written
             {
                 tokio::select! {
-                    () = reservation.wait_for_acknowledgement() => return Ok(()),
+                    () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
                     () = &mut session_changed => {}
                     () = &mut supervisor_stopped => {
                         return Err(P2pSendError::Unavailable(peer));
@@ -501,7 +501,7 @@ impl P2pHandle {
             }
             tokio::select! {
                 biased;
-                () = reservation.wait_for_acknowledgement() => return Ok(()),
+                () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
                 () = &mut supervisor_stopped => {
                     return Err(P2pSendError::Unavailable(peer));
                 }
@@ -527,7 +527,10 @@ impl P2pHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = (peer, message_id);
-        if let Some(existing) = pending.get_mut(&key) {
+        if let Some(existing) = pending.get_mut(&key)
+            && existing.acknowledgement.state.load(Ordering::Acquire)
+                != ProtocolAcknowledgement::RETRY
+        {
             existing.users += 1;
             return Ok(PendingProtocolAckGuard {
                 registry: Arc::clone(&self.inner),
@@ -555,6 +558,7 @@ impl P2pHandle {
         peer: NodeId,
         session_id: SessionId,
         message_id: Hash32,
+        retry: bool,
     ) {
         let Some(registration) = self
             .inner
@@ -574,7 +578,7 @@ impl P2pHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(peer, message_id))
         {
-            pending.acknowledgement.acknowledge(registration);
+            pending.acknowledgement.acknowledge(registration, retry);
         }
     }
 
@@ -1631,7 +1635,9 @@ impl P2pHandle {
             .inner
             .next_registration
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
+                value
+                    .checked_add(1)
+                    .filter(|next| *next < ProtocolAcknowledgement::RETRY)
             })
             .map_err(|_| anyhow!("P2P registration sequence exhausted"))?;
         let mut sessions = self

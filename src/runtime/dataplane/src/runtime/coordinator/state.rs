@@ -509,6 +509,9 @@ impl CoordinatorState {
         if block_id == self.finalized_parent.block_id {
             return Some(self.finalized_parent.clone());
         }
+        if block_id == self.genesis_parent.block_id {
+            return Some(self.genesis_parent.clone());
+        }
         self.speculative.get(&block_id).map(|executed| ParentState {
             block_id,
             height: executed.block().header.height,
@@ -548,9 +551,6 @@ impl CoordinatorState {
             let Some(block) = self.retained_blocks.get(&current) else {
                 return Ok(ParentReplayCapture::Unavailable);
             };
-            if block.value.height <= self.cursor.head.height {
-                return Ok(ParentReplayCapture::Unavailable);
-            }
             if let Some(child) = blocks.last()
                 && block.value.height.checked_add(1) != Some(child.value.height)
             {
@@ -601,9 +601,6 @@ impl CoordinatorState {
             } else {
                 BlockValidationResult::Invalid
             });
-        }
-        if value.height <= self.cursor.head.height {
-            return BlockValidationCapture::Finalized;
         }
         let Some(parent) = self.parent(value.parent_block_id) else {
             return complete(BlockValidationResult::Unavailable);
@@ -1466,11 +1463,12 @@ impl CoordinatorState {
         self.retire_expired_candidates();
         self.retire_consumed_senders(update.consumed_senders);
         self.cursor = cursor;
-        crate::retain_executed_descendants(
-            &mut self.speculative,
-            &mut self.retained_blocks,
-            cursor.head,
-        );
+        // Confirmation does not remove public fork-choice history. Engines can
+        // still request proposals and validation relative to an old parent.
+        // Keep its body for replay; resident executions remain a bounded cache.
+        self.speculative.retain(|_, block| {
+            block.block().header.height > cursor.head.height || Arc::strong_count(block) > 1
+        });
         #[cfg(not(feature = "performance"))]
         tracing::info!(target: "ledger_console",
             "Node {} finalized ledger (height={})",
