@@ -18,7 +18,7 @@ is an executable research implementation, not a formal proof or production syste
 
 ## Build
 
-Use Rust 1.98 or newer. The node enables both protocols by default. The client
+Use Rust 1.99 or newer. The node enables both protocols by default. The client
 needs `all-verifiers` to verify receipts for both protocols.
 
 ```text
