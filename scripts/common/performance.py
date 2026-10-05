@@ -45,7 +45,7 @@ from common.artifact_io import (
     write_text,
 )
 from common import experiment_setup as setup
-from common.protocol_definitions import PROTOCOLS, _parameter, protocol_parameters, validate_compiled_presets
+from common.protocol_definitions import PROTOCOLS, protocol_parameters, validate_compiled_presets
 from common.tls_material import generate_tls_material
 
 
@@ -273,7 +273,6 @@ def validate_manifests() -> None:
 class Layout:
     root: Path
     endpoints: list[str]
-    admin_endpoints: list[str]
     pending_capacity: int
     funded_accounts: list[Account]
 
@@ -339,10 +338,8 @@ def prepare_case(
     batch_size: int,
     seed: str,
     public_port: int,
-    admin_port: int,
     p2p_port: int,
     binary: Path,
-    lifecycle: bool,
     committee_size: int | None = None,
 ) -> Layout:
     definition = PROTOCOLS[protocol]
@@ -428,10 +425,8 @@ def prepare_case(
 
     fingerprints = {node_id: tls[node_id][2] for node_id in range(1, node_count + 1)}
     endpoints = []
-    admin_endpoints = []
     for node_id in range(1, node_count + 1):
         endpoints.append(f"http://127.0.0.1:{public_port + node_id}")
-        admin_endpoints.append(f"http://127.0.0.1:{admin_port + node_id}")
         lines = [
             'mode = "validator"',
             f"node_id = {node_id}",
@@ -441,8 +436,6 @@ def prepare_case(
             f'public_listen = "127.0.0.1:{public_port + node_id}"',
             f'p2p_listen = "127.0.0.1:{p2p_port + node_id}"',
         ]
-        if lifecycle:
-            lines.append(f'admin_listen = "127.0.0.1:{admin_port + node_id}"')
         if timing is not None:
             lines += [
                 "",
@@ -468,17 +461,11 @@ def prepare_case(
                     f'tls_leaf_sha256 = "{fingerprints[peer_id]}"',
                 ]
         lines += resource_lines(pending_capacity, pending_blocks, node_count)
-        lines += [
-            "",
-            "[development]",
-            f"allow_lifecycle_management = {str(lifecycle).lower()}",
-            "",
-        ]
         node_root = case_root / f"node-{node_id}"
         config = node_root / "node.toml"
         write_text(config, "\n".join(lines))
         run_checked([str(binary), "--config", str(config), "--check-config"], node_root)
-    return Layout(case_root, endpoints, admin_endpoints, pending_capacity, funded)
+    return Layout(case_root, endpoints, pending_capacity, funded)
 
 
 class Cluster:
@@ -589,24 +576,9 @@ def json_get(url: str, timeout: float) -> dict[str, Any]:
         raise BenchmarkError(f"GET {url} failed: {error}") from error
 
 
-def json_post(url: str, timeout: float) -> dict[str, Any]:
-    request = urllib.request.Request(url, data=b"", method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read())
-    except (OSError, ValueError, urllib.error.URLError) as error:
-        raise BenchmarkError(f"POST {url} failed: {error}") from error
-
-
 def parallel_get(endpoints: list[str], path: str, timeout: float) -> list[dict[str, Any]]:
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(endpoints)) as executor:
         futures = [executor.submit(json_get, endpoint + path, timeout) for endpoint in endpoints]
-        return [future.result() for future in futures]
-
-
-def parallel_post(endpoints: list[str], path: str, timeout: float) -> list[dict[str, Any]]:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(endpoints)) as executor:
-        futures = [executor.submit(json_post, endpoint + path, timeout) for endpoint in endpoints]
         return [future.result() for future in futures]
 
 
@@ -792,16 +764,6 @@ class PreparedLoad:
         self.stop()
 
 
-def wait_for(
-    seconds: float, cluster: Cluster, load: PreparedLoad, interval: float = 0.25
-) -> None:
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        cluster.ensure_alive()
-        load.check()
-        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
-
-
 def wait_until_primed(
     endpoint: str,
     target: int,
@@ -831,30 +793,25 @@ class Window:
     supply_start: int
     supply_end: int
     elapsed: float
-    sleep_at: float | None
-    wake_at: float | None
-    recovered_at: float | None
     target_blocks: int
-    start_snapshot_seconds: float = 0.0
-    wake_requested_at: float | None = None
 
 
 def block_progress(
     starts: list[dict[str, Any]], snapshots: list[dict[str, Any]],
-    awake_nodes: list[int], required: int,
+    nodes: list[int], required: int,
 ) -> int:
-    """Progress reached by a protocol quorum, excluding scheduled sleepers."""
+    """Progress reached by a protocol quorum."""
     counts = sorted((
         int(snapshots[node - 1]["current_sequence"])
         - int(starts[node - 1]["current_sequence"])
-        for node in awake_nodes
+        for node in nodes
     ), reverse=True)
     return counts[required - 1]
 
 
 def wait_for_blocks(
     layout: Layout, cluster: Cluster, load: PreparedLoad,
-    starts: list[dict[str, Any]], blocks: int, awake_nodes: list[int],
+    starts: list[dict[str, Any]], blocks: int, nodes: list[int],
     required: int, timeout: float, request_timeout: float,
 ) -> list[dict[str, Any]]:
     deadline = time.monotonic() + timeout
@@ -862,7 +819,7 @@ def wait_for_blocks(
         cluster.ensure_alive()
         load.check()
         snapshots = snapshots_at(layout.endpoints, request_timeout)
-        progress = block_progress(starts, snapshots, awake_nodes, required)
+        progress = block_progress(starts, snapshots, nodes, required)
         if progress >= blocks:
             return snapshots
         if time.monotonic() >= deadline:
@@ -899,79 +856,21 @@ def measure_window(
     load: PreparedLoad,
     blocks: int,
     request_timeout: float,
-    sleep_nodes: list[int],
-    sleep_at: int,
-    sleep_for: float,
-    recovery_timeout: float,
     phase_timeout: float,
     required: int,
 ) -> Window:
-    # A node takes its start snapshot somewhere within this request interval.
-    # Controller event offsets from `began` are therefore upper bounds on
-    # offsets from each node's start, without equating process clock origins.
-    began = time.monotonic()
     starts = snapshots_at(layout.endpoints, request_timeout)
-    start_snapshot_seconds = time.monotonic() - began
     supply_start = load.completed_transactions
-    supply_began = time.monotonic()
-    sleep_offset = wake_offset = recovered_offset = wake_requested_offset = None
-    awake = [node for node in range(1, len(layout.endpoints) + 1) if node not in sleep_nodes]
-    admins = [layout.admin_endpoints[node - 1] for node in sleep_nodes]
-    while True:
-        cluster.ensure_alive()
-        load.check()
-        observed = snapshots_at(layout.endpoints, request_timeout)
-        progress = block_progress(starts, observed, awake, required)
-        elapsed = time.monotonic() - began
-        if sleep_nodes and sleep_offset is None and progress >= sleep_at:
-            # Polling may cross the whole window; do not pretend an event that
-            # starts beyond the requested block range was measured.
-            if progress >= blocks:
-                raise BenchmarkError("polling missed the in-window sleep block")
-            states = parallel_post(admins, "/admin/lifecycle/sleep", request_timeout)
-            if any(state.get("lifecycle") != "ASLEEP" for state in states):
-                raise BenchmarkError("not every selected node entered ASLEEP")
-            sleep_offset = time.monotonic() - began
-        elapsed = time.monotonic() - began
-        if sleep_offset is not None and wake_offset is None and elapsed >= sleep_offset + sleep_for:
-            wake_requested_offset = time.monotonic() - began
-            parallel_post(admins, "/admin/lifecycle/wake", request_timeout)
-            wake_offset = time.monotonic() - began
-        elapsed = time.monotonic() - began
-        if wake_requested_offset is not None and recovered_offset is None and elapsed - wake_requested_offset <= recovery_timeout:
-            states = parallel_get(admins, "/admin/lifecycle", request_timeout)
-            elapsed = time.monotonic() - began
-            if elapsed - wake_requested_offset <= recovery_timeout and all(
-                state.get("lifecycle") == "AWAKE" and state.get("ready") is True for state in states
-            ):
-                recovered_offset = elapsed
-        if progress >= blocks:
-            if sleep_offset is not None and wake_offset is None:
-                # Complete the authorized lifecycle operation before stopping.
-                wait_for(max(0.0, sleep_offset + sleep_for - elapsed), cluster, load)
-                wake_requested_offset = time.monotonic() - began
-                parallel_post(admins, "/admin/lifecycle/wake", request_timeout)
-                wake_offset = time.monotonic() - began
-            break
-        if elapsed >= phase_timeout:
-            raise BenchmarkError(f"measurement timed out: quorum committed {progress}/{blocks} blocks")
-        time.sleep(0.05)
-    elapsed = time.monotonic() - supply_began
+    began = time.monotonic()
+    observed = wait_for_blocks(
+        layout, cluster, load, starts, blocks,
+        list(range(1, len(layout.endpoints) + 1)), required,
+        phase_timeout, request_timeout,
+    )
+    elapsed = time.monotonic() - began
     supply_end = load.completed_transactions
     ends = block_window_ends(layout.endpoints, starts, observed, blocks, request_timeout)
-    return Window(
-        starts,
-        ends,
-        supply_start,
-        supply_end,
-        elapsed,
-        sleep_offset,
-        wake_offset,
-        recovered_offset,
-        blocks,
-        start_snapshot_seconds,
-        wake_requested_offset,
-    )
+    return Window(starts, ends, supply_start, supply_end, elapsed, blocks)
 
 
 def fetch_samples(endpoint: str, after: int, through: int, timeout: float) -> list[dict[str, Any]]:
@@ -1018,7 +917,6 @@ def summarize(
     repeat: int,
     pending_capacity: int,
     ingress_node: int,
-    sleep_nodes: list[int],
     window: Window,
     samples_by_node: list[list[dict[str, Any]]],
     load: PreparedLoad,
@@ -1044,11 +942,11 @@ def summarize(
     eligible = [
         item
         for item in measurements
-        if item["node_id"] != ingress_node and item["node_id"] not in sleep_nodes
+        if item["node_id"] != ingress_node
     ]
     eligible = [item for item in eligible if item["blocks"] == window.target_blocks]
     if not eligible:
-        raise BenchmarkError("no awake non-ingress validator completed the requested block window")
+        raise BenchmarkError("no non-ingress validator completed the requested block window")
     median_tps = statistics.median(item["tps"] for item in eligible)
     reference = min(eligible, key=lambda item: (abs(item["tps"] - median_tps), item["node_id"]))
     reference_index = reference["node_id"] - 1
@@ -1116,14 +1014,13 @@ def summarize(
     saturation = (
         sum(value >= block_size for value in pending) / len(pending) if pending else 0.0
     )
-    awake = [item for item in measurements if item["node_id"] not in sleep_nodes]
     agreeing_nodes = [
         item["node_id"]
-        for item in awake
+        for item in measurements
         if abs(item["blocks"] - reference["blocks"]) <= MAX_BLOCK_SPREAD
     ]
     outlier_nodes = [
-        item["node_id"] for item in awake if item["node_id"] not in agreeing_nodes
+        item["node_id"] for item in measurements if item["node_id"] not in agreeing_nodes
     ]
     required_agreement = len(measurements) - faults - (
         sleeps if PROTOCOLS[protocol].sleepy else 0
@@ -1133,18 +1030,14 @@ def summarize(
         invalid.append("no committed blocks")
     if len(agreeing_nodes) < required_agreement:
         invalid.append(
-            f"only {len(agreeing_nodes)} awake nodes agree within the two-block boundary "
+            f"only {len(agreeing_nodes)} nodes agree within the two-block boundary "
             f"tolerance; protocol progress requires {required_agreement}"
         )
-    minimum_full_ratio = 0.95 if sleep_nodes else MIN_FULL_BLOCK_RATIO
-    minimum_saturation = (
-        0.95 if sleep_nodes else MIN_SATURATED_PROPOSAL_RATIO
-    )
-    if fill_ratio < minimum_full_ratio:
+    if fill_ratio < MIN_FULL_BLOCK_RATIO:
         invalid.append(f"full-block ratio is {fill_ratio:.2%}")
     if latency_coverage < MIN_LATENCY_COVERAGE:
         invalid.append(f"same-node latency coverage is {latency_coverage:.2%}")
-    if saturation < minimum_saturation:
+    if saturation < MIN_SATURATED_PROPOSAL_RATIO:
         invalid.append(f"proposal saturation ratio is {saturation:.2%}")
     if any(
         int(end["sample_overwrite_count"]) > int(start["sample_overwrite_count"])
@@ -1152,14 +1045,6 @@ def summarize(
         for start, end in zip(window.starts, window.ends, strict=True)
     ):
         invalid.append("node measurement buffer overwrote samples")
-    recovered_at = window.recovered_at
-    if recovered_at is not None and recovered_at >= reference["seconds"]:
-        recovered_at = None
-    if window.sleep_at is not None and (window.wake_at is None or window.wake_at >= reference["seconds"]):
-        if window.wake_at is not None and window.wake_at - window.start_snapshot_seconds < reference["seconds"]:
-            invalid.append("wake boundary is uncertain within the start snapshot request interval")
-        else:
-            invalid.append("wake occurred outside the measured block window")
     row = {
         "protocol": protocol,
         "faults": faults,
@@ -1167,8 +1052,6 @@ def summarize(
         "nodes": len(measurements),
         "block_size": block_size,
         "repeat": repeat,
-        "sleep_node": sleep_nodes[0] if len(sleep_nodes) == 1 else None,
-        "sleep_nodes": json.dumps(sleep_nodes),
         "ingress_node": ingress_node,
         "valid": not invalid,
         "invalid_reasons": "; ".join(invalid),
@@ -1190,17 +1073,6 @@ def summarize(
         "latency_p50_ms": percentile(latencies, 0.50),
         "latency_p95_ms": percentile(latencies, 0.95),
         "latency_p99_ms": percentile(latencies, 0.99),
-        "sleep_at_seconds": window.sleep_at,
-        "wake_at_seconds": window.wake_at,
-        "wake_requested_at_seconds": window.wake_requested_at,
-        "recovered_at_seconds": recovered_at,
-        "start_snapshot_seconds": window.start_snapshot_seconds,
-        "recovery_completed": recovered_at is not None,
-        "recovery_seconds": (
-            recovered_at - window.wake_requested_at
-            if recovered_at is not None and window.wake_requested_at is not None
-            else None
-        ),
         "prepared_transactions": load.generated_transactions,
         "load_retry_rounds": load.retry_rounds,
         "pending_capacity": pending_capacity,
@@ -1299,28 +1171,24 @@ def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 int(row["faults"]),
                 int(row["sleep_bound"]),
                 int(row["block_size"]),
-                str(row["sleep_nodes"]),
             )
             groups.setdefault(key, []).append(row)
     result = []
     for key, group in sorted(groups.items(), key=lambda item: str(item[0])):
         throughput = [float(row["throughput_tps"]) for row in group]
         latency = [float(row["latency_mean_ms"]) for row in group]
-        recovery = [float(row["recovery_seconds"]) for row in group if row["recovery_seconds"]]
         result.append(
             {
                 "protocol": key[0],
                 "faults": key[1],
                 "sleep_bound": key[2],
                 "block_size": key[3],
-                "sleep_nodes": key[4],
                 "repeats": len(group),
                 "throughput_mean_tps": statistics.fmean(throughput),
                 "throughput_stdev_tps": statistics.stdev(throughput) if len(group) > 1 else 0.0,
                 "latency_boundary": group[0]["latency_boundary"],
                 "latency_mean_ms": statistics.fmean(latency),
                 "latency_stdev_ms": statistics.stdev(latency) if len(group) > 1 else 0.0,
-                "recovery_mean_seconds": statistics.fmean(recovery) if recovery else None,
             }
         )
     return result
@@ -1366,17 +1234,9 @@ def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--reserve-blocks", type=int,
                         help="prepared supply in full-block equivalents (default: twice the requested phases plus buffering)")
     parser.add_argument("--ingress-node", type=int, default=1)
-    sleep = parser.add_mutually_exclusive_group()
-    sleep.add_argument("--sleep-node", type=int)
-    sleep.add_argument("--sleep-count", type=int)
-    parser.add_argument("--sleep-at-block", type=int,
-                        help="sleep after this many measurement commits (default: halfway)")
-    parser.add_argument("--sleep-for-seconds", type=float, default=1.0)
-    parser.add_argument("--recovery-timeout", type=float, default=30.0)
     parser.add_argument("--startup-timeout", type=float, default=45.0)
     parser.add_argument("--request-timeout", type=float, default=10.0)
     parser.add_argument("--base-public-port", type=int, default=28000)
-    parser.add_argument("--base-admin-port", type=int, default=28500)
     parser.add_argument("--base-p2p-port", type=int, default=29000)
     parser.add_argument("--seed", default="guppy-performance")
     parser.add_argument(
@@ -1443,7 +1303,6 @@ def validate_args(args: argparse.Namespace) -> tuple[list[str], list[int]]:
         args.phase_timeout,
         args.startup_timeout,
         args.request_timeout,
-        args.recovery_timeout,
     ) <= 0:
         raise BenchmarkError("timeouts must be positive")
     largest = max(
@@ -1452,58 +1311,21 @@ def validate_args(args: argparse.Namespace) -> tuple[list[str], list[int]]:
     )
     ranges = [
         set(range(base + 1, base + largest + 1))
-        for base in (args.base_public_port, args.base_admin_port, args.base_p2p_port)
+        for base in (args.base_public_port, args.base_p2p_port)
     ]
-    if min(args.base_public_port, args.base_admin_port, args.base_p2p_port) < 0 or max(
+    if min(args.base_public_port, args.base_p2p_port) < 0 or max(
         set().union(*ranges)
     ) > 65_535:
         raise BenchmarkError("derived ports are outside the TCP range")
-    if any(ranges[left] & ranges[right] for left, right in ((0, 1), (0, 2), (1, 2))):
-        raise BenchmarkError("public, admin, and P2P port ranges overlap")
+    if ranges[0] & ranges[1]:
+        raise BenchmarkError("public and P2P port ranges overlap")
     smallest = min(
         case_committee_size(args, name)
         for name in protocols
     )
     if not 1 <= args.ingress_node <= smallest:
         raise BenchmarkError("ingress-node is outside a selected committee")
-    if args.sleep_count is not None and args.sleep_count <= 0:
-        raise BenchmarkError("sleep-count must be positive")
-    if args.sleep_node is not None or args.sleep_count is not None:
-        if len(protocols) != 1:
-            raise BenchmarkError("sleep experiments run one protocol at a time")
-        nodes = case_committee_size(args, protocols[0])
-        selected = selected_sleep_nodes(args, protocols[0])
-        if any(node_id < 1 or node_id > nodes for node_id in selected):
-            raise BenchmarkError("sleep node is outside the committee")
-        if args.ingress_node in selected:
-            raise BenchmarkError("sleep nodes and ingress-node must differ")
-        if len(selected) > nodes - 2:
-            raise BenchmarkError("sleep selection leaves no awake non-ingress measurement node")
-        required = nodes - args.faults - (args.sleep_bound if PROTOCOLS[protocols[0]].sleepy else 0)
-        if nodes - len(selected) < required:
-            raise BenchmarkError("sleep selection leaves fewer awake nodes than the protocol progress quorum")
-        sleep_limit = (PROTOCOLS[protocols[0]].preset or {}).get("max_sleepers")
-        if sleep_limit is not None and len(selected) > _parameter(sleep_limit, {
-            "node_count": nodes, "faults": args.faults, "sleeps": args.sleep_bound,
-        }):
-            raise BenchmarkError("sleep selection exceeds the protocol's awake-population bound")
-        sleep_at = args.sleep_at_block if args.sleep_at_block is not None else args.measure_blocks // 2
-        if not 0 <= sleep_at < args.measure_blocks or args.sleep_for_seconds < 0:
-            raise BenchmarkError("sleep block must be inside the measurement window; duration must be non-negative")
     return protocols, sizes
-
-
-def selected_sleep_nodes(args: argparse.Namespace, protocol: str) -> list[int]:
-    if args.sleep_node is not None:
-        return [args.sleep_node]
-    if args.sleep_count is None:
-        return []
-    nodes = case_committee_size(args, protocol)
-    return [
-        node_id
-        for node_id in range(1, nodes + 1)
-        if node_id != args.ingress_node
-    ][: args.sleep_count]
 
 
 RESUME_ARGUMENTS = (
@@ -1519,16 +1341,10 @@ RESUME_ARGUMENTS = (
     "load_workers",
     "reserve_blocks",
     "ingress_node",
-    "sleep_node",
-    "sleep_count",
-    "sleep_at_block",
-    "sleep_for_seconds",
-    "recovery_timeout",
     "phase_timeout",
     "startup_timeout",
     "request_timeout",
     "base_public_port",
-    "base_admin_port",
     "base_p2p_port",
     "seed",
 )
@@ -1618,7 +1434,6 @@ def run_case(
     block_size: int,
     repeat: int,
     name: str,
-    sleep_nodes: list[int],
     case_root: Path,
     attempt: int,
 ) -> CaseResult:
@@ -1635,10 +1450,8 @@ def run_case(
         batch_size,
         f"{args.seed}:{block_size}:{repeat}",
         args.base_public_port,
-        args.base_admin_port,
         args.base_p2p_port,
         binary,
-        bool(sleep_nodes),
         committee_size=case_committee_size(args, protocol),
     )
     if args.load_workers > layout.pending_capacity:
@@ -1668,10 +1481,10 @@ def run_case(
             load,
         )
         required = len(layout.endpoints) - args.faults - sleeps
-        awake = [node for node in range(1, len(layout.endpoints) + 1) if node not in sleep_nodes]
+        nodes = list(range(1, len(layout.endpoints) + 1))
         warmup_starts = snapshots_at(layout.endpoints, args.request_timeout)
         warmup_ends = wait_for_blocks(
-            layout, cluster, load, warmup_starts, args.warmup_blocks, awake,
+            layout, cluster, load, warmup_starts, args.warmup_blocks, nodes,
             required, args.phase_timeout, args.request_timeout,
         )
         warmup_ends = block_window_ends(
@@ -1683,10 +1496,6 @@ def run_case(
             load,
             args.measure_blocks,
             args.request_timeout,
-            sleep_nodes,
-            args.sleep_at_block if args.sleep_at_block is not None else args.measure_blocks // 2,
-            args.sleep_for_seconds,
-            args.recovery_timeout,
             args.phase_timeout,
             required,
         )
@@ -1710,7 +1519,6 @@ def run_case(
                 "warmup": {"target_blocks": args.warmup_blocks, "starts": warmup_starts, "ends": warmup_ends},
                 "window": {
                     "target_blocks": args.measure_blocks,
-                    "start_snapshot_seconds": window.start_snapshot_seconds,
                     "starts": window.starts,
                     "ends": window.ends,
                     "finals": finals,
@@ -1729,7 +1537,6 @@ def run_case(
             repeat,
             layout.pending_capacity,
             args.ingress_node,
-            sleep_nodes,
             window,
             samples_by_node,
             load,

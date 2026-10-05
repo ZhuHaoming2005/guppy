@@ -200,20 +200,18 @@ experiment assumptions, not measured guarantees. Performance committees use
 ```text
 python scripts/demo.py --protocol guppy --prepare-only
 python scripts/demo.py --protocol guppy --skip-build --force --launch silent
-python scripts/performance_benchmark.py --protocol guppy --sleep-count 1
+python scripts/performance_benchmark.py --protocol guppy
 ```
 
 The demo exposes transactions, receipts, chain graphs and sleep/wake controls.
-The benchmark's `--protocol all` includes Guppy; sleep cases use admin sleep/wake
-on the same live processes.
+The benchmark's `--protocol all` includes Guppy.
 Guppy's primary `latency_*` measurements run from the proposal slot's nominal
 start to the proposing node's authoritative ledger commit, using its immutable
 boot clock mapping. They include slot-entry processing, proposal construction
 and publication waits. Missing slot timestamps invalidate latency coverage rather than
 falling back to SEND dispatch. Blocks whose slot starts before the measurement
 window are excluded from latency statistics.
-Sleep/wake experiments keep the same processes and live engines running.
-The benchmark and process tests exercise retained-state sleep.
+Process tests exercise retained-state sleep with the same processes and live engines.
 
 `max_protocol_payload_bytes` must fit one proposal partition containing one
 vote: currently 589 bytes. Genesis validation derives this floor from the Borsh

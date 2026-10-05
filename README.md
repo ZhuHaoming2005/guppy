@@ -41,7 +41,7 @@ node configurations, then prepares a local run directory.
 ```text
 python scripts/demo.py --protocol guppy --prepare-only
 python scripts/demo.py --protocol guppy --skip-build --force --launch silent
-python scripts/performance_benchmark.py --protocol guppy --sleep-count 1
+python scripts/performance_benchmark.py --protocol guppy
 ```
 
 Select `goldfish` for the other protocol; benchmark `--protocol all` runs both.

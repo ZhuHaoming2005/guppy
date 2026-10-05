@@ -153,7 +153,7 @@ The generic demo/performance scripts discover it through the registry:
 ```text
 python scripts/demo.py --protocol goldfish --prepare-only
 python scripts/demo.py --protocol goldfish --skip-build --force --launch silent
-python scripts/performance_benchmark.py --protocol goldfish --sleep-count 1
+python scripts/performance_benchmark.py --protocol goldfish
 ```
 
 Nodes need the shared absolute timing monitor and the same origin. The adapter

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run low-overhead GUPPY throughput, latency, and recovery experiments."""
+"""Run low-overhead GUPPY throughput and latency experiments."""
 
 from __future__ import annotations
 
@@ -56,10 +56,9 @@ def main(arguments: list[str] | None = None) -> int:
                 "load": "signed and JSON-encoded before validator startup; one funded sender per block position keeps queued nonce chains contiguous; fixed prepared bodies replayed by persistent connections; exact bodies retried on backpressure",
                 "window": "warmup and measurement use committed block counts; per-node end is the exact Nth authoritative commit, excluding polling overshoot",
                 "protocol_parameters": "protocol-owned experiment.json presets; no timeout or checkpoint overrides",
-                "throughput": "median awake non-ingress validator committed transaction rate over per-node process-monotonic windows",
+                "throughput": "median non-ingress validator committed transaction rate over per-node process-monotonic windows",
                 "latency": "same-node slot start to authoritative ledger commit return",
-                "recovery": "optional mid-window admin sleep/wake using each protocol's lifecycle contract; one-second node throughput retained",
-                "agreement": "at least the protocol progress quorum of awake validators must remain within two committed blocks of the median non-ingress reference; outliers remain reported",
+                "agreement": "at least the protocol progress quorum of validators must remain within two committed blocks of the median non-ingress reference; outliers remain reported",
             },
             "environment": {
                 "platform": platform.platform(),
@@ -77,7 +76,6 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         for protocol in protocols:
             sleeps = args.sleep_bound if perf.PROTOCOLS[protocol].sleepy else 0
-            sleep_nodes = perf.selected_sleep_nodes(args, protocol)
             for block_size in sizes:
                 for repeat in range(1, args.repeats + 1):
                     name = f"{protocol}-f{args.faults}-s{sleeps}-tx{block_size}-r{repeat}"
@@ -97,7 +95,6 @@ def main(arguments: list[str] | None = None) -> int:
                             block_size,
                             repeat,
                             name,
-                            sleep_nodes,
                             case_root,
                             attempt_number,
                         )
@@ -120,7 +117,7 @@ def main(arguments: list[str] | None = None) -> int:
                         f"supply={summary['supply_tps']:.2f} tx/s"
                     )
                     if summary["outlier_nodes"] != "[]":
-                        print(f"  awake outliers={summary['outlier_nodes']}")
+                        print(f"  outliers={summary['outlier_nodes']}")
     except BaseException as error:
         metadata["failed_at"] = datetime.now(timezone.utc).isoformat()
         metadata["failure"] = str(error)
