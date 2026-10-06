@@ -9,8 +9,10 @@ use thiserror::Error;
 use types::{Address32, Balance, ChangedAccount, Hash32, Nonce};
 
 mod storage;
+mod update;
 pub use storage::StateStorage;
 use storage::{NodeDescriptor, RootLease};
+pub use update::{StateUpdateJob, StateUpdatePlan, StateUpdateResult};
 
 const TREE_DEPTH: u16 = 256;
 
@@ -80,6 +82,13 @@ enum PatriciaNode {
         right_hash: Hash32,
         hash: Hash32,
     },
+}
+
+struct UpdateSplit<'a> {
+    depth: u16,
+    index: usize,
+    left: Option<&'a Arc<PatriciaNode>>,
+    right: Option<&'a Arc<PatriciaNode>>,
 }
 
 impl PatriciaNode {
@@ -227,14 +236,7 @@ impl PatriciaNode {
         } else {
             existing
         };
-        let last = updates.last().expect("nonempty updates").0;
-        let mut depth = common_prefix_depth(first, last);
-        if let Some(node) = existing {
-            depth = depth
-                .min(node.depth())
-                .min(common_prefix_depth(first, node.representative()));
-        }
-        if depth == TREE_DEPTH {
+        let Some(split) = Self::split_update(original, existing, updates) else {
             if let Some(Self::Leaf { state: current, .. }) = existing.map(AsRef::as_ref)
                 && *current == state
             {
@@ -246,6 +248,48 @@ impl PatriciaNode {
                 state,
                 state_account_leaf_hash(first, state.balance, state.next_nonce)?,
             )));
+        };
+        let left = Self::update(
+            split.left,
+            &updates[..split.index],
+            empty,
+            storage,
+            account_count,
+        )?
+        .expect("a prefix split has a left child");
+        let right = Self::update(
+            split.right,
+            &updates[split.index..],
+            empty,
+            storage,
+            account_count,
+        )?
+        .expect("a prefix split has a right child");
+        Ok(Some(Self::merge_update(
+            original,
+            existing,
+            split.depth,
+            left,
+            right,
+            empty,
+        )?))
+    }
+
+    fn split_update<'a>(
+        original: Option<&'a Arc<Self>>,
+        existing: Option<&'a Arc<Self>>,
+        updates: &[(Address32, AccountState)],
+    ) -> Option<UpdateSplit<'a>> {
+        let first = updates.first()?.0;
+        let last = updates.last()?.0;
+        let mut depth = common_prefix_depth(first, last);
+        if let Some(node) = existing {
+            depth = depth
+                .min(node.depth())
+                .min(common_prefix_depth(first, node.representative()));
+        }
+        if depth == TREE_DEPTH {
+            return None;
         }
         let (old_left, old_right) = match existing.map(AsRef::as_ref) {
             Some(Self::Branch {
@@ -258,11 +302,22 @@ impl PatriciaNode {
             Some(_) => (None, original),
             None => (None, None),
         };
-        let split = updates.partition_point(|(address, _)| address_bit(*address, depth) == 0);
-        let left = Self::update(old_left, &updates[..split], empty, storage, account_count)?
-            .expect("a prefix split has a left child");
-        let right = Self::update(old_right, &updates[split..], empty, storage, account_count)?
-            .expect("a prefix split has a right child");
+        Some(UpdateSplit {
+            depth,
+            index: updates.partition_point(|(address, _)| address_bit(*address, depth) == 0),
+            left: old_left,
+            right: old_right,
+        })
+    }
+
+    fn merge_update(
+        original: Option<&Arc<Self>>,
+        existing: Option<&Arc<Self>>,
+        depth: u16,
+        left: Arc<Self>,
+        right: Arc<Self>,
+        empty: &[Hash32],
+    ) -> Result<Arc<Self>, CryptoError> {
         if let Some(Self::Branch {
             depth: current,
             representative,
@@ -277,29 +332,23 @@ impl PatriciaNode {
             let same_left = Arc::ptr_eq(previous_left, &left);
             let same_right = Arc::ptr_eq(previous_right, &right);
             if same_left && same_right {
-                return Ok(original.cloned());
+                return original.cloned().ok_or(CryptoError::ProjectionMismatch);
             }
             if same_right {
-                return Ok(Some(Self::replace_left(
-                    depth,
-                    left,
-                    &right,
-                    *right_hash,
-                    empty,
-                )?));
+                return Self::replace_left(depth, left, &right, *right_hash, empty);
             }
             if same_left {
-                return Ok(Some(Self::replace_right(
+                return Self::replace_right(
                     depth,
                     *representative,
                     &left,
                     *left_hash,
                     right,
                     empty,
-                )?));
+                );
             }
         }
-        Ok(Some(Self::branch(depth, left, right, empty)?))
+        Self::branch(depth, left, right, empty)
     }
 
     #[cfg(test)]
@@ -604,6 +653,15 @@ impl StateSnapshot {
             &mut account_count,
         )?;
 
+        self.finish_update(tree, account_count)
+    }
+
+    fn finish_update(
+        &self,
+        tree: Option<Arc<PatriciaNode>>,
+        account_count: usize,
+    ) -> Result<Self, StateError> {
+        let empty = empty_state_hashes()?;
         let root = tree
             .as_deref()
             .map(|node| node.expanded_hash(0, empty))
@@ -710,6 +768,8 @@ fn common_prefix_depth(left: Address32, right: Address32) -> u16 {
 
 #[derive(Debug, Error)]
 pub enum StateError {
+    #[error("state update results are missing, duplicated or belong to another plan")]
+    InvalidUpdateResults,
     #[error("execution state storage: {0}")]
     Storage(String),
     #[error("duplicate initial account {0:?}")]

@@ -1,7 +1,7 @@
 //! Prepared block validation, deterministic conflict waves, and proposal packing.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     mem::size_of,
     sync::Arc,
 };
@@ -20,6 +20,35 @@ use crate::{
 };
 
 const PROPOSAL_OVERSCAN_FACTOR: usize = 4;
+
+/// Applies account updates using the caller's existing execution budget.
+///
+/// # Errors
+/// Returns a state-storage, hashing or worker failure without changing the parent.
+pub fn apply_state_updates_with_pool(
+    parent: &StateSnapshot,
+    updates: &BTreeMap<Address32, AccountState>,
+    pool: &ExecutionPool,
+) -> Result<StateSnapshot, ExecutionError> {
+    let workers = pool.worker_count();
+    let plan = parent.plan_update(
+        updates,
+        if workers == 1 {
+            1
+        } else {
+            workers.saturating_mul(2)
+        },
+    );
+    let jobs = plan.jobs();
+    let results = if jobs.len() <= 1 {
+        jobs.into_iter()
+            .map(state_tree::StateUpdateJob::execute)
+            .collect()
+    } else {
+        pool.map_ordered(jobs, state_tree::StateUpdateJob::execute)?
+    };
+    Ok(plan.finish(results)?)
+}
 
 /// A block whose cheap projections and transaction signatures were checked once.
 ///
@@ -248,6 +277,7 @@ fn execute_prepared_block_with_pool(
     for wave in waves {
         let view = OwnedExecutionView {
             base: parent.state.clone(),
+            base_accounts: None,
             changes: Arc::clone(&changes),
         };
         let results = execute_wave(pool, view, prepared.transactions(), &wave)?;
@@ -260,7 +290,7 @@ fn execute_prepared_block_with_pool(
         }
     }
 
-    let post_state = parent.state.apply_ordered(&changes)?;
+    let post_state = apply_state_updates_with_pool(&parent.state, &changes, pool)?;
     if post_state.root() != block.header.state_root {
         return Err(ExecutionError::StateRootMismatch);
     }
@@ -454,7 +484,7 @@ where
         .checked_add(1)
         .ok_or(ExecutionError::HeightOverflow)?;
 
-    let mut ordered = BTreeMap::<TxId, Arc<VerifiedTransaction>>::new();
+    let mut by_id = HashMap::<TxId, Arc<VerifiedTransaction>>::new();
     for candidate in candidates {
         if candidate.config() != config {
             return Err(ExecutionError::CapabilityConfigMismatch);
@@ -466,11 +496,11 @@ where
         {
             continue;
         }
-        match ordered.entry(candidate.tx_id()) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
+        match by_id.entry(candidate.tx_id()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(candidate);
             }
-            std::collections::btree_map::Entry::Occupied(entry) => {
+            std::collections::hash_map::Entry::Occupied(entry) => {
                 if entry.get().transaction() != candidate.transaction() {
                     return Err(ExecutionError::TransactionIdCollision);
                 }
@@ -487,28 +517,44 @@ where
     let mut transactions = Vec::new();
     let mut selected = Vec::new();
 
-    let mut by_spend_key = BTreeMap::<(Address32, Nonce), Vec<TxId>>::new();
-    let mut candidate_senders = BTreeSet::new();
-    for (tx_id, candidate) in &ordered {
-        candidate_senders.insert(candidate.sender());
+    // Only the current nonce's alternatives need TxId ordering. Future nonces
+    // stay in lookup buckets until execution makes them ready; consumed nonces
+    // remain in the host pool for other parents but need no proposal index.
+    let mut parent_accounts = HashMap::new();
+    for candidate in by_id.values() {
+        parent_accounts.entry(candidate.sender()).or_default();
+    }
+    let mut candidate_senders = parent_accounts.keys().copied().collect::<Vec<_>>();
+    candidate_senders.sort_unstable();
+    for sender in &candidate_senders {
+        parent_accounts.insert(*sender, parent.state.try_account(*sender)?);
+    }
+    let parent_accounts = Arc::new(parent_accounts);
+    let mut by_spend_key = HashMap::<(Address32, Nonce), Vec<TxId>>::new();
+    for (tx_id, candidate) in &by_id {
+        if candidate.transaction().unsigned.nonce < parent_accounts[&candidate.sender()].next_nonce
+        {
+            continue;
+        }
         by_spend_key
             .entry((candidate.sender(), candidate.transaction().unsigned.nonce))
             .or_default()
             .push(*tx_id);
     }
     let mut ready = BTreeSet::new();
-    let mut ready_by_sender = BTreeMap::new();
+    let mut ready_by_sender = HashMap::with_capacity(candidate_senders.len());
     let mut ineligible = BTreeSet::new();
     let initial_view = OwnedExecutionView {
         base: parent.state.clone(),
+        base_accounts: Some(Arc::clone(&parent_accounts)),
         changes: Arc::clone(&changes),
     };
     for sender in &candidate_senders {
         refresh_ready_candidate(
             *sender,
             &initial_view,
-            &ordered,
-            &by_spend_key,
+            &by_id,
+            &mut by_spend_key,
             &ineligible,
             &mut ready,
             &mut ready_by_sender,
@@ -521,7 +567,7 @@ where
         let cohort = ready
             .iter()
             .map(|id| {
-                ordered
+                by_id
                     .get(id)
                     .cloned()
                     .ok_or(ExecutionError::TransactionValidation(
@@ -533,6 +579,7 @@ where
         for wave in dependency_waves(&cohort) {
             let view = OwnedExecutionView {
                 base: parent.state.clone(),
+                base_accounts: Some(Arc::clone(&parent_accounts)),
                 changes: Arc::clone(&changes),
             };
             let mut selected_indexes = Vec::new();
@@ -571,7 +618,7 @@ where
                     transactions.push(executed);
                     body.push(candidate.transaction().clone());
                     selected.push(Arc::clone(candidate));
-                    if candidate_senders.contains(&recipient) {
+                    if parent_accounts.contains_key(&recipient) {
                         affected_senders.insert(recipient);
                     }
                 }
@@ -580,16 +627,20 @@ where
                 break;
             }
         }
+        if body.len() == count_limit {
+            break;
+        }
         let updated_view = OwnedExecutionView {
             base: parent.state.clone(),
+            base_accounts: Some(Arc::clone(&parent_accounts)),
             changes: Arc::clone(&changes),
         };
         for sender in affected_senders {
             refresh_ready_candidate(
                 sender,
                 &updated_view,
-                &ordered,
-                &by_spend_key,
+                &by_id,
+                &mut by_spend_key,
                 &ineligible,
                 &mut ready,
                 &mut ready_by_sender,
@@ -607,7 +658,7 @@ where
             next_nonce: state.next_nonce,
         })
         .collect();
-    let post_state = parent.state.apply_ordered(&changes)?;
+    let post_state = apply_state_updates_with_pool(&parent.state, &changes, pool)?;
     let body = BlockBody(body);
     let header = BlockHeader {
         chain_id: config.chain_id,
@@ -709,6 +760,8 @@ impl StateView for StateOverlay<'_> {
 #[derive(Clone, Debug)]
 struct OwnedExecutionView {
     base: StateSnapshot,
+    // Captured only for this proposal's immutable parent, bounded by its senders.
+    base_accounts: Option<Arc<HashMap<Address32, AccountState>>>,
     changes: Arc<BTreeMap<Address32, AccountState>>,
 }
 
@@ -720,6 +773,7 @@ impl StateView for OwnedExecutionView {
     fn try_account(&self, address: Address32) -> Result<AccountState, state_tree::StateError> {
         self.changes
             .get(&address)
+            .or_else(|| self.base_accounts.as_ref()?.get(&address))
             .copied()
             .map_or_else(|| self.base.try_account(address), Ok)
     }
@@ -993,20 +1047,26 @@ fn canonical_full_block_bytes(
 fn refresh_ready_candidate(
     sender: Address32,
     state: &impl StateView,
-    ordered: &BTreeMap<TxId, Arc<VerifiedTransaction>>,
-    by_spend_key: &BTreeMap<(Address32, Nonce), Vec<TxId>>,
+    by_id: &HashMap<TxId, Arc<VerifiedTransaction>>,
+    by_spend_key: &mut HashMap<(Address32, Nonce), Vec<TxId>>,
     ineligible: &BTreeSet<TxId>,
     ready: &mut BTreeSet<TxId>,
-    ready_by_sender: &mut BTreeMap<Address32, TxId>,
+    ready_by_sender: &mut HashMap<Address32, TxId>,
 ) -> Result<(), ExecutionError> {
     if let Some(previous) = ready_by_sender.remove(&sender) {
         ready.remove(&previous);
     }
     let nonce = state.try_account(sender)?.next_nonce;
+    let Some(alternatives) = by_spend_key.get_mut(&(sender, nonce)) else {
+        return Ok(());
+    };
+    // Each spend key is bounded by admission. Sorting on activation avoids
+    // sorting every resident future-nonce transaction on every proposal.
+    alternatives.sort_unstable();
     let mut candidate = None;
-    for tx_id in by_spend_key.get(&(sender, nonce)).into_iter().flatten() {
+    for tx_id in alternatives.iter() {
         if !ineligible.contains(tx_id)
-            && let Some(value) = ordered.get(tx_id)
+            && let Some(value) = by_id.get(tx_id)
             && is_currently_executable(state, value)?
         {
             candidate = Some(*tx_id);

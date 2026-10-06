@@ -387,7 +387,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         self.assertEqual(args.measure_blocks, 50)
         self.assertFalse(hasattr(args, "timeout_ms"))
         self.assertFalse(hasattr(args, "checkpoint_interval"))
-        self.assertEqual(args.pending_blocks, 8)
+        self.assertEqual(args.pending_blocks, 4)
 
     def test_case_uses_protocol_owned_standard_parameters(self) -> None:
         for protocol in benchmark.PROTOCOLS:
@@ -463,22 +463,27 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                     layout, cluster, load, starts, 50, [1, 2, 3, 4], 3, 1, 1,
                 )
 
-    def test_supply_has_pipeline_headroom_and_captures_all_pending(self) -> None:
-        args = benchmark.parse_args(["--protocol", "goldfish"])
-        _, sizes = benchmark.validate_args(args)
-        for block_size in sizes:
-            batch_size = benchmark.transaction_batch_size(block_size, args.batch_size)
-            capacity = max(block_size * args.pending_blocks, batch_size * 2)
-            resources = tomllib.loads("\n".join(
-                benchmark.resource_lines(capacity, args.pending_blocks, 4)
-            ))["resources"]
-            # Three resident ancestor blocks plus an atomic refill batch must
-            # still leave more than one executable block of headroom.
-            self.assertGreater(capacity - 3 * block_size - batch_size, block_size)
-            self.assertGreaterEqual(
-                block_size * resources["max_candidates_per_spend_key"],
-                resources["max_pending_transactions"],
-            )
+    def test_pending_windows_capture_all_pending_and_preserve_headroom_option(self) -> None:
+        for pending in (4, 6, 8):
+            args = benchmark.parse_args(["--protocol", "goldfish", "--pending-blocks", str(pending)])
+            _, sizes = benchmark.validate_args(args)
+            for block_size in sizes:
+                with self.subTest(pending=pending, block_size=block_size):
+                    batch_size = benchmark.transaction_batch_size(block_size, args.batch_size)
+                    capacity = max(block_size * args.pending_blocks, batch_size * 2)
+                    resources = tomllib.loads("\n".join(
+                        benchmark.resource_lines(capacity, args.pending_blocks, 4)
+                    ))["resources"]
+                    self.assertEqual(capacity, block_size * pending)
+                    # A smaller default does not shrink capture or conflicting
+                    # alternatives; eight remains available for refill delays.
+                    self.assertEqual(resources["max_candidates_per_spend_key"], 8)
+                    self.assertGreaterEqual(
+                        block_size * resources["max_candidates_per_spend_key"],
+                        resources["max_pending_transactions"],
+                    )
+                    if pending == 8:
+                        self.assertGreater(capacity - 3 * block_size - batch_size, block_size)
 
     def test_explicit_batch_size_must_fit_one_request(self) -> None:
         args = benchmark.parse_args(

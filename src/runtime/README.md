@@ -53,6 +53,25 @@ Admission queries finalized transaction IDs after capturing this version, then
 rechecks the cursor before installation. State-index misses pin their nodes and
 release the database/cache lock before hashing and decoding them.
 
+Proposal construction and block validation split large in-memory state updates
+into disjoint Patricia subtrees on the existing consensus execution pool. Jobs
+share sorted input and retain their immutable parent; their number is capped at
+twice the worker count, with batches below 512 updates remaining serial. Results
+are bound to one plan and merged in address order before producing a snapshot.
+Backed state updates remain serial and persist once after computation. Coordinator
+generation, authorization and parent checks still govern installation.
+
+Proposal packing orders only the alternatives at each sender's currently
+executable nonce and the ready transaction frontier. Future nonce buckets are
+activated as execution advances; consumed nonces are omitted from the local
+proposal index without removing them from the host's retained pool. Candidate
+capabilities, byte limits, balance dependencies and parent validation still apply.
+The proposal reuses the sender accounts read from its immutable parent when
+filtering nonce buckets. This lookup is bounded by captured senders and lives
+only for that build; executed account changes always take precedence. Recipients
+outside the lookup still use the parent state, and peer-block validation replays
+against its own captured parent.
+
 ## Snapshots and installation
 
 Snapshots consist of a small `ExecutionSnapshotManifest` and content-addressed

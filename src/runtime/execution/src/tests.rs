@@ -489,6 +489,269 @@ fn shared_new_recipient_matches_parallel_and_serial_execution() {
 }
 
 #[test]
+fn multi_partition_blocks_match_serial_execution_across_retained_parents() {
+    let config = ExecutionConfig {
+        max_transactions_per_block: 256,
+        ..config()
+    };
+    let keys = (0_u8..=255).map(key).collect::<Vec<_>>();
+    let mut parent = parent(keys.iter().map(|key| {
+        (
+            address(key),
+            AccountState {
+                balance: Balance(10),
+                next_nonce: Nonce(0),
+            },
+        )
+    }));
+    let initial = parent.state.clone();
+    let pools = [
+        ExecutionPool::new(1),
+        ExecutionPool::new(2),
+        ExecutionPool::new(3),
+    ];
+    let verifier = BatchVerifier::new(2, 512);
+    for nonce in 0..2 {
+        let candidates = verifier
+            .verify_typed_batch(
+                config,
+                keys.iter()
+                    .zip(0_u8..=255)
+                    .map(|(key, index)| transfer(key, Address32([index; 32]), 1, nonce)),
+            )
+            .unwrap();
+        let serial = build_block_from_verified_with_pool(
+            config,
+            &parent,
+            candidates.clone(),
+            256,
+            1_000_000,
+            &pools[0],
+        )
+        .unwrap();
+        assert_eq!(serial.block().header.tx_count, 256);
+        assert_eq!(serial.account_updates().len(), 512);
+        let prepared = prepare_block(
+            config,
+            &parent,
+            serial.block_id(),
+            serial.block().clone(),
+            &verifier,
+        )
+        .unwrap();
+        assert_eq!(
+            serial,
+            execute_prepared_block_serial_for_test(config, &parent, &prepared).unwrap()
+        );
+        for pool in &pools[1..] {
+            let parallel = build_block_from_verified_with_pool(
+                config,
+                &parent,
+                candidates.iter().rev().cloned(),
+                256,
+                1_000_000,
+                pool,
+            )
+            .unwrap();
+            assert_eq!(parallel, serial);
+            assert_eq!(
+                parallel.canonical_block_bytes(),
+                to_vec(serial.block()).unwrap()
+            );
+            assert_eq!(
+                execute_prepared_block_with_workers(
+                    config,
+                    &parent,
+                    &prepared,
+                    pool.worker_count()
+                )
+                .unwrap(),
+                serial
+            );
+        }
+        parent = ParentState {
+            block_id: serial.block_id(),
+            height: parent.height + 1,
+            state: serial.post_state().clone(),
+        };
+    }
+    assert_eq!(initial.account(address(&keys[0])).next_nonce, Nonce(0));
+    assert_eq!(parent.state.account(address(&keys[0])).next_nonce, Nonce(2));
+    let updates = parent.state.ordered_accounts().into_iter().collect();
+    let nested_pool = pools[1].clone();
+    let expected = parent.state.clone();
+    let completed = pools[1]
+        .map_ordered(vec![parent.state], move |state| {
+            apply_state_updates_with_pool(&state, &updates, &nested_pool)
+        })
+        .unwrap();
+    assert_eq!(completed.into_iter().next().unwrap().unwrap(), expected);
+}
+
+#[test]
+fn proposal_activates_nonce_chains_without_consuming_other_parent_candidates() {
+    let keys = [key(25), key(26)];
+    let original = parent(keys.iter().map(|key| {
+        (
+            address(key),
+            AccountState {
+                balance: Balance(10),
+                next_nonce: Nonce(0),
+            },
+        )
+    }));
+    let advanced = ParentState {
+        state: StateSnapshot::new(keys.iter().map(|key| {
+            (
+                address(key),
+                AccountState {
+                    balance: Balance(10),
+                    next_nonce: Nonce(3),
+                },
+            )
+        }))
+        .unwrap(),
+        ..original.clone()
+    };
+    let verifier = BatchVerifier::new(2, 64);
+    let mut transactions = Vec::new();
+    for key in &keys {
+        for nonce in 0..8 {
+            transactions.push(transfer(key, address(key), 1, nonce));
+            // An unaffordable same-nonce alternative must not hide a valid one.
+            transactions.push(transfer(key, address(key), 11, nonce));
+        }
+    }
+    let candidates = verifier.verify_typed_batch(config(), transactions).unwrap();
+    let pool = verifier.execution_pool();
+    for parent in [&advanced, &original, &advanced] {
+        let expected_nonce = parent.state.account(address(&keys[0])).next_nonce.0;
+        let eligible = candidates
+            .iter()
+            .filter(|tx| tx.transaction().unsigned.nonce.0 >= expected_nonce)
+            .cloned()
+            .collect::<Vec<_>>();
+        let reference = build_block_from_verified_with_pool(
+            config(),
+            parent,
+            eligible,
+            6,
+            1_000_000,
+            &ExecutionPool::new(1),
+        )
+        .unwrap();
+        let built = build_block_from_verified_with_pool(
+            config(),
+            parent,
+            candidates.iter().rev().cloned(),
+            6,
+            1_000_000,
+            &pool,
+        )
+        .unwrap();
+        assert_eq!(built, reference);
+        assert_eq!(built.block().header.tx_count, 6);
+        for key in &keys {
+            assert_eq!(
+                built.post_state().account(address(key)).next_nonce,
+                Nonce(expected_nonce + 3)
+            );
+            assert_eq!(
+                parent.state.account(address(key)).next_nonce,
+                Nonce(expected_nonce)
+            );
+        }
+        let prepared = prepare_block(
+            config(),
+            parent,
+            built.block_id(),
+            built.block().clone(),
+            &verifier,
+        )
+        .unwrap();
+        assert_eq!(
+            built,
+            execute_prepared_block_serial_for_test(config(), parent, &prepared).unwrap()
+        );
+    }
+}
+
+#[test]
+fn proposal_parent_accounts_yield_to_funding_and_nonce_updates() {
+    let sender = key(24);
+    let funded = key(25);
+    let recipient = address(&key(26));
+    let original = parent([
+        (
+            address(&sender),
+            AccountState {
+                balance: Balance(5),
+                next_nonce: Nonce(0),
+            },
+        ),
+        (address(&funded), AccountState::default()),
+    ]);
+    let storage = StateStorage::temporary(&std::env::temp_dir(), 2, 1_048_576).unwrap();
+    let backed = ParentState {
+        state: original.state.backed_by(storage).unwrap(),
+        ..original.clone()
+    };
+    let verifier = BatchVerifier::new(2, 8);
+    let candidates = verifier
+        .verify_typed_batch(
+            config(),
+            [
+                transfer(&sender, address(&funded), 3, 0),
+                transfer(&funded, recipient, 3, 0),
+                transfer(&sender, address(&funded), 2, 1),
+                transfer(&funded, recipient, 2, 1),
+            ],
+        )
+        .unwrap();
+    let mut expected = None;
+    for parent in [&original, &backed] {
+        let built = build_block_from_verified_with_pool(
+            config(),
+            parent,
+            candidates.iter().rev().cloned(),
+            4,
+            1_000_000,
+            &verifier.execution_pool(),
+        )
+        .unwrap();
+        assert_eq!(built.block().header.tx_count, 4);
+        for account in [address(&sender), address(&funded)] {
+            assert_eq!(
+                built.post_state().account(account),
+                AccountState {
+                    balance: Balance(0),
+                    next_nonce: Nonce(2),
+                }
+            );
+            assert_eq!(parent.state.account(account).next_nonce, Nonce(0));
+        }
+        assert_eq!(built.post_state().account(recipient).balance, Balance(5));
+        let prepared = prepare_block(
+            config(),
+            parent,
+            built.block_id(),
+            built.block().clone(),
+            &verifier,
+        )
+        .unwrap();
+        assert_eq!(
+            built,
+            execute_prepared_block_serial_for_test(config(), parent, &prepared).unwrap()
+        );
+        if let Some(expected) = &expected {
+            assert_eq!(&built, expected);
+        } else {
+            expected = Some(built);
+        }
+    }
+}
+
+#[test]
 fn proposal_conflict_waves_are_deterministic_across_worker_counts() {
     let keys = [key(30), key(31), key(32), key(33)];
     let addresses = keys.iter().map(address).collect::<Vec<_>>();
@@ -504,13 +767,15 @@ fn proposal_conflict_waves_are_deterministic_across_worker_counts() {
     let candidates = keys
         .iter()
         .enumerate()
-        .map(|(index, sender)| {
-            transfer(
-                sender,
-                Address32([0xC0_u8.wrapping_add(u8::try_from(index).unwrap()); 32]),
-                1,
-                0,
-            )
+        .flat_map(|(index, sender)| {
+            (0..3).map(move |nonce| {
+                transfer(
+                    sender,
+                    Address32([0xC0_u8.wrapping_add(u8::try_from(index).unwrap()); 32]),
+                    1,
+                    nonce,
+                )
+            })
         })
         .collect::<Vec<_>>();
     let verifier = BatchVerifier::new(4, 16);
@@ -522,7 +787,7 @@ fn proposal_conflict_waves_are_deterministic_across_worker_counts() {
         config(),
         &parent,
         verified_candidates.clone(),
-        4,
+        7,
         1_000_000,
         &ExecutionPool::new(1),
     )
@@ -530,14 +795,16 @@ fn proposal_conflict_waves_are_deterministic_across_worker_counts() {
     let parallel = build_block_from_verified_with_pool(
         config(),
         &parent,
-        verified_candidates,
-        4,
+        verified_candidates.into_iter().rev(),
+        7,
         1_000_000,
         &ExecutionPool::new(4),
     )
     .expect("parallel proposal waves");
     assert_eq!(parallel, serial);
-    assert_eq!(parallel.block().header.tx_count, 4);
+    // Fill the block partway through a later nonce cohort, with more resident
+    // candidates remaining. Input order and lookup-table seeds cannot affect it.
+    assert_eq!(parallel.block().header.tx_count, 7);
 }
 
 #[test]

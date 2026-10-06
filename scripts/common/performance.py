@@ -59,6 +59,7 @@ MAX_TRANSACTION_LIFETIME = 10_000_000
 MAX_SAMPLE_PAGE = 65_536
 DEFAULT_PHASE_BLOCKS = 50
 DEFAULT_TRANSACTION_BYTES = 250
+DEFAULT_PENDING_BLOCKS = 4
 MIN_TRANSACTION_BYTES = 196
 MAX_MEMO_BYTES = 256
 MAX_BLOCK_SPREAD = 2
@@ -67,8 +68,9 @@ MIN_SATURATED_PROPOSAL_RATIO = 0.98
 MIN_LATENCY_COVERAGE = 0.99
 MAX_RECOVERY_MANIFEST_ENTRIES = 1024
 # Proposals retain transactions from unfinalized ancestors in the pool.
-# Leave refill/gossip headroom beyond that pipeline, and capture the entire
-# bounded pool so TxId order cannot hide a sender's next executable nonce.
+# Capture the entire bounded pool for every supported pending window so TxId
+# order cannot hide a sender's next executable nonce. This is independent of
+# the default pending window; larger windows provide extra refill headroom.
 PROPOSAL_CANDIDATE_FACTOR = 8
 P2P_PROTOCOL_QUEUE = 128
 P2P_FRAME_QUEUE = 128
@@ -1232,8 +1234,8 @@ def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--phase-timeout", type=float, default=300.0,
                         help="failure deadline per block phase, in seconds")
     parser.add_argument(
-        "--pending-blocks", type=int, default=PROPOSAL_CANDIDATE_FACTOR,
-        help="pending capacity in blocks (2..8; default: 8, including pipeline/refill headroom)",
+        "--pending-blocks", type=int, default=DEFAULT_PENDING_BLOCKS,
+        help="pending capacity in blocks (2..8; default: 4; increase for refill/gossip headroom)",
     )
     parser.add_argument(
         "--batch-size",

@@ -28,6 +28,131 @@ fn oracle(accounts: &BTreeMap<Address32, AccountState>) -> Hash32 {
 }
 
 #[test]
+fn planned_updates_are_bounded_and_preserve_retained_versions() {
+    let updates = (0_u32..1024)
+        .map(|index| {
+            (
+                Address32(crypto::raw_sha256(&index.to_le_bytes()).0),
+                state(u128::from(index), 0),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let parent = StateSnapshot::new(updates.clone()).unwrap();
+    for max_jobs in [0, 1, 2, 4, usize::MAX] {
+        let plan = parent.plan_update(&updates, max_jobs);
+        let jobs = plan.jobs();
+        assert!(!jobs.is_empty());
+        assert!(jobs.len() <= max_jobs.clamp(1, 4));
+        if max_jobs >= 2 {
+            assert!(jobs.len() > 1);
+        }
+        let mut results = jobs
+            .into_iter()
+            .map(StateUpdateJob::execute)
+            .collect::<Vec<_>>();
+        results.reverse();
+        let unchanged = plan.finish(results).unwrap();
+        assert_eq!(unchanged, parent);
+        assert!(Arc::ptr_eq(
+            unchanged.inner.tree.as_ref().unwrap(),
+            parent.inner.tree.as_ref().unwrap()
+        ));
+    }
+    let empty = parent.plan_update(&BTreeMap::new(), 4);
+    assert!(empty.jobs().is_empty());
+    assert!(Arc::ptr_eq(
+        &empty.finish(vec![]).unwrap().inner,
+        &parent.inner
+    ));
+    let small = updates
+        .iter()
+        .take(100)
+        .map(|(address, state)| (*address, *state))
+        .collect();
+    assert_eq!(parent.plan_update(&small, 4).jobs().len(), 1);
+    let changed = updates
+        .iter()
+        .take(512)
+        .map(|(address, account)| (*address, state(account.balance.0, 1)))
+        .collect();
+    let plan = parent.plan_update(&changed, 4);
+    let results = plan
+        .jobs()
+        .into_iter()
+        .map(StateUpdateJob::execute)
+        .collect();
+    let next = plan.finish(results).unwrap();
+    assert_eq!(next, parent.apply_ordered(&changed).unwrap());
+    assert!(parent.shared_resident_node_count(&next) > 0);
+    assert_eq!(
+        parent.ordered_accounts(),
+        updates.into_iter().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn plans_reject_missing_duplicate_and_foreign_results() {
+    let parent = StateSnapshot::empty();
+    let updates = [(address(0), state(1, 0)), (address(128), state(2, 0))].into();
+    let plan = parent.plan_update(&updates, 1);
+    assert!(matches!(
+        plan.finish(vec![]),
+        Err(StateError::InvalidUpdateResults)
+    ));
+    let plan = parent.plan_update(&updates, 1);
+    let duplicate = plan
+        .jobs()
+        .into_iter()
+        .chain(plan.jobs())
+        .map(StateUpdateJob::execute)
+        .collect();
+    assert!(matches!(
+        plan.finish(duplicate),
+        Err(StateError::InvalidUpdateResults)
+    ));
+    let plan = parent.plan_update(&updates, 1);
+    let foreign = parent
+        .plan_update(&updates, 1)
+        .jobs()
+        .into_iter()
+        .map(StateUpdateJob::execute)
+        .collect();
+    assert!(matches!(
+        plan.finish(foreign),
+        Err(StateError::InvalidUpdateResults)
+    ));
+    assert_eq!(parent, StateSnapshot::empty());
+}
+
+#[test]
+fn backed_update_jobs_pin_parent_and_persist_only_at_finish() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StateStorage::temporary(directory.path(), 1, 1_048_576).unwrap();
+    let parent = StateSnapshot::new([(address(0), state(10, 0)), (address(128), state(20, 0))])
+        .unwrap()
+        .backed_by(Arc::clone(&storage))
+        .unwrap();
+    let updates = [
+        (address(0), state(9, 1)),
+        (address(255), AccountState::default()),
+    ]
+    .into();
+    let expected = parent.apply_ordered(&updates).unwrap().ordered_accounts();
+    let mut plan = parent.plan_update(&updates, 4);
+    plan.partition(4, 1);
+    let jobs = plan.jobs();
+    assert_eq!(jobs.len(), 1);
+    drop(parent);
+    storage.collect().unwrap();
+    let results = jobs.into_iter().map(StateUpdateJob::execute).collect();
+    storage.collect().unwrap();
+    let next = plan.finish(results).unwrap();
+    storage.collect().unwrap();
+    assert_eq!(next.ordered_accounts(), expected);
+    assert_eq!(next.account_count(), 3);
+}
+
+#[test]
 fn bounded_disk_versions_and_iterators_survive_cache_eviction_and_collection() {
     let directory = tempfile::tempdir().unwrap();
     let storage = StateStorage::temporary(directory.path(), 2, 1_048_576).unwrap();
@@ -408,6 +533,12 @@ proptest! {
             .map(|update| (update.address, update.state))
             .collect::<BTreeMap<_, _>>();
         let ordered_incremental = snapshot.apply_ordered(&ordered).unwrap();
+        let mut plan = snapshot.plan_update(&ordered, 1);
+        plan.partition(4, 1);
+        let results = plan.jobs().into_iter().rev().map(StateUpdateJob::execute).collect();
+        let planned = plan.finish(results).unwrap();
+        prop_assert_eq!(&planned, &ordered_incremental);
+        prop_assert_eq!(planned.ordered_accounts(), ordered_incremental.ordered_accounts());
         let incremental = snapshot.apply_batch(batch).unwrap();
         prop_assert_eq!(&incremental, &ordered_incremental);
         prop_assert_eq!(incremental.root(), oracle(&expected));
