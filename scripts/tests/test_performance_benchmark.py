@@ -566,12 +566,22 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         self.assertEqual(row["latency_boundary"], "SLOT_START")
         self.assertEqual([block["latency_ms"] for block in blocks], [520.0, 1520.0])
         self.assertEqual(benchmark.aggregate([row])[0]["latency_mean_ms"], 1020.0)
+        goldfish_samples = [[dict(sample) for sample in node] for node in samples]
+        for sample in goldfish_samples[1]:
+            sample["latency_ns"] = "400000000"
         goldfish, _ = benchmark.summarize(
-            "goldfish", 1, 1, 100, 1, 800, 1, window, samples, load,
+            "goldfish", 1, 1, 100, 1, 800, 1, window, goldfish_samples, load,
         )
         self.assertTrue(goldfish["valid"], goldfish["invalid_reasons"])
         self.assertEqual(goldfish["latency_boundary"], "SLOT_START")
-        self.assertEqual(goldfish["latency_mean_ms"], row["latency_mean_ms"])
+        self.assertEqual(goldfish["latency_end_boundary"], "LOCAL_FAST_CONFIRMATION")
+        self.assertEqual(goldfish["latency_mean_ms"], 400.0)
+        goldfish_samples[1][0]["latency_ns"] = None
+        missing, _ = benchmark.summarize(
+            "goldfish", 1, 1, 100, 1, 800, 1, window, goldfish_samples, load,
+        )
+        self.assertFalse(missing["valid"])
+        self.assertIn("latency coverage", missing["invalid_reasons"])
 
         # A slot that straddles the start must be excluded even if SEND is inside.
         for start in starts:

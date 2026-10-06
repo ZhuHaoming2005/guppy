@@ -22,6 +22,7 @@ pub struct CommittedBlockMeasurement {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LocalProposalMeasurement {
     latency_started_at_ns: Option<u64>,
+    latency_ended_at_ns: Option<u64>,
     build_started_at_ns: Option<u64>,
     proposal_ready_at_ns: u64,
     proposed_at_ns: u64,
@@ -219,6 +220,7 @@ pub struct PerformanceSnapshot {
     pub proposal_ready_boundary: &'static str,
     pub proposal_boundary: &'static str,
     pub commit_boundary: &'static str,
+    pub latency_end_boundary: &'static str,
     pub now_ns: String,
     pub current_sequence: String,
     pub retention_floor_sequence: String,
@@ -237,6 +239,7 @@ pub struct PerformanceSnapshot {
 pub struct PerformanceMetrics {
     origin: Instant,
     capacity: usize,
+    local_confirmation: std::sync::atomic::AtomicBool,
     proposals: Mutex<ProposalState>,
     committed: Mutex<CommittedState>,
 }
@@ -247,7 +250,30 @@ impl Default for PerformanceMetrics {
     }
 }
 
+impl consensus_api::LocalConfirmationObserver for PerformanceMetrics {
+    fn confirmed(&self, block_id: BlockId) {
+        self.record_local_confirmation(block_id, Instant::now());
+    }
+}
+
 impl PerformanceMetrics {
+    pub fn use_local_confirmation(&self, enabled: bool) {
+        self.local_confirmation
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn record_local_confirmation(&self, block_id: BlockId, at: Instant) {
+        let mut state = self
+            .proposals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(proposal) = state.local_proposals.get_mut(&block_id) {
+            proposal
+                .latency_ended_at_ns
+                .get_or_insert(self.timestamp_ns(at));
+        }
+    }
+
     /// Creates a bounded boot-local collector.
     ///
     /// # Panics
@@ -257,6 +283,7 @@ impl PerformanceMetrics {
         assert!(capacity > 0, "performance sample capacity must be positive");
         Self {
             origin: Instant::now(),
+            local_confirmation: std::sync::atomic::AtomicBool::new(false),
             capacity,
             proposals: Mutex::new(ProposalState::new(capacity)),
             committed: Mutex::new(CommittedState::default()),
@@ -353,6 +380,7 @@ impl PerformanceMetrics {
             block_id,
             LocalProposalMeasurement {
                 latency_started_at_ns,
+                latency_ended_at_ns: None,
                 build_started_at_ns: candidate.build_started_at_ns,
                 proposal_ready_at_ns: candidate.proposal_ready_at_ns,
                 proposed_at_ns,
@@ -396,6 +424,9 @@ impl PerformanceMetrics {
             return;
         }
         let committed_at_ns = self.timestamp_ns(committed_at);
+        let local_confirmation = self
+            .local_confirmation
+            .load(std::sync::atomic::Ordering::Relaxed);
         let local_proposals = {
             let mut state = self
                 .proposals
@@ -412,6 +443,12 @@ impl PerformanceMetrics {
                             proposal.height == block.height
                                 && proposal.transaction_count == block.transaction_count
                                 && proposal.proposed_at_ns <= committed_at_ns
+                        })
+                        .map(|mut proposal| {
+                            if !local_confirmation {
+                                proposal.latency_ended_at_ns = Some(committed_at_ns);
+                            }
+                            proposal
                         })
                 })
                 .collect::<Vec<_>>()
@@ -521,6 +558,14 @@ impl PerformanceMetrics {
             proposal_ready_boundary: "PROPOSAL_INSTALLED_IN_MEMORY",
             proposal_boundary: "CONSENSUS_PROPOSAL_SEND_DISPATCHED",
             commit_boundary: "AUTHORITATIVE_LEDGER_COMMIT_RETURNED",
+            latency_end_boundary: if self
+                .local_confirmation
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                "LOCAL_FAST_CONFIRMATION"
+            } else {
+                "AUTHORITATIVE_LEDGER_COMMIT_RETURNED"
+            },
             now_ns: now_ns.to_string(),
             current_sequence: current_sequence.to_string(),
             retention_floor_sequence: retention_floor.to_string(),
@@ -590,8 +635,13 @@ fn project_sample(sample: &RetainedBlockMeasurement) -> PerformanceBlockSample {
         .local_proposal
         .as_ref()
         .and_then(|proposal| proposal.latency_started_at_ns);
-    let latency_ns =
-        latency_started_at_ns.and_then(|start| sample.committed_at_ns.checked_sub(start));
+    let latency_ns = latency_started_at_ns.and_then(|start| {
+        sample
+            .local_proposal
+            .as_ref()?
+            .latency_ended_at_ns?
+            .checked_sub(start)
+    });
     let build_started_at_ns = sample
         .local_proposal
         .as_ref()
@@ -651,6 +701,35 @@ mod tests {
             height,
             transaction_count: transactions,
         }
+    }
+
+    #[test]
+    fn local_confirmation_ends_latency_without_changing_commit_time() {
+        let metrics = PerformanceMetrics::new(8);
+        metrics.use_local_confirmation(true);
+        let start = metrics.origin;
+        for id in [1, 2] {
+            metrics.stage_local_proposal_at(
+                BlockId([id; 32]),
+                u64::from(id),
+                10,
+                Some(40),
+                Some(start),
+                start,
+            );
+            assert!(metrics.confirm_local_proposal_at(BlockId([id; 32]), start, Some(start)));
+        }
+        metrics.record_local_confirmation(BlockId([1; 32]), start + Duration::from_millis(201));
+        metrics.record_local_confirmation(BlockId([1; 32]), start + Duration::from_millis(250));
+        metrics.record_committed_blocks(
+            &[block(1, 1, 10), block(2, 2, 10)],
+            start + Duration::from_millis(301),
+        );
+        let snapshot = metrics.snapshot(0, 8, 30, true, Some(3));
+        assert_eq!(snapshot.latency_end_boundary, "LOCAL_FAST_CONFIRMATION");
+        assert_eq!(snapshot.samples[0].latency_ns.as_deref(), Some("201000000"));
+        assert_eq!(snapshot.samples[0].committed_at_ns, "301000000");
+        assert_eq!(snapshot.samples[1].latency_ns, None);
     }
 
     #[test]

@@ -115,6 +115,7 @@ async fn performance_router_exposes_exact_shape_and_limit_zero_boundary() {
             "build_boundary",
             "clock",
             "commit_boundary",
+            "latency_end_boundary",
             "current_sequence",
             "established_peer_count",
             "has_more",

@@ -1324,7 +1324,16 @@ fn host_sleep_dreamy_deadline_and_admission_preserve_the_contract() {
 
 #[test]
 fn fork_choice_builds_outside_confirmed_prefix_without_replacing_its_parent() {
+    #[derive(Debug, Default)]
+    struct Observations(std::sync::Mutex<Vec<BlockId>>);
+    impl consensus_api::LocalConfirmationObserver for Observations {
+        fn confirmed(&self, block: BlockId) {
+            self.0.lock().unwrap().push(block);
+        }
+    }
     let (mut engine, bundle, keys) = setup(1100);
+    let observations = std::sync::Arc::new(Observations::default());
+    assert!(engine.observe_local_confirmation(observations.clone()));
     wake(&mut *engine);
     for now in [1001, 1101, 1201, 1301, 1401] {
         tick(&mut *engine, now);
@@ -1361,8 +1370,22 @@ fn fork_choice_builds_outside_confirmed_prefix_without_replacing_its_parent() {
             1501 + u64::from(member),
         );
     }
-    tick(&mut *engine, 1601);
+    let fast = event(EngineEventBody::TransactionAvailable {
+        tx_id: TxId([1; 32]),
+    });
+    assert!(
+        engine
+            .on_event_with_timing(fast.clone(), timing(1601), &mut |_, _| false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(observations.0.lock().unwrap().is_empty());
+    engine
+        .on_event_with_timing(fast, timing(1601), &mut |_, _| true)
+        .unwrap();
+    assert_eq!(*observations.0.lock().unwrap(), vec![BlockId([201; 32])]);
     tick(&mut *engine, 1701);
+    assert_eq!(observations.0.lock().unwrap().len(), 1);
     let fork = bundle
         .codec
         .authentication

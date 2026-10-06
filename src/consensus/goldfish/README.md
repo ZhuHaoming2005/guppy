@@ -163,8 +163,9 @@ publication waits 3 ms after its boundary. Reports declare timing bounds;
 they do not establish synchronization or measure actual network latency.
 
 Performance `latency` runs from the proposal slot's nominal start to the
-proposing node's authoritative ledger commit. It includes proposal construction
-and publication waits; missing slot timestamps invalidate latency coverage.
+proposing node's fast confirmation. It includes proposal construction
+and publication waits; missing slot timestamps or fast confirmations invalidate
+latency coverage.
 
 ## Evidence
 

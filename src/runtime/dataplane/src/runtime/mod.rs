@@ -1514,6 +1514,13 @@ async fn start_consensus(
     )
     .await?;
     let engine = factory.create(runtime_context, bootstrap)?;
+    #[cfg(feature = "performance")]
+    let engine = {
+        let mut engine = engine;
+        let local_confirmation = engine.observe_local_confirmation(performance_metrics.clone());
+        performance_metrics.use_local_confirmation(local_confirmation);
+        engine
+    };
     // Engine restoration can take time. Refresh only the schedule before
     // publication while retaining the same boot and run-mode context.
     runtime_context.absolute_schedule = absolute_schedule_observation(

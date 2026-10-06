@@ -714,6 +714,7 @@ mod tests {
             now: 0,
             console_dedup: consensus_api::ConsoleDedup::default(),
             console_events: Vec::new(),
+            confirmation_observer: None,
         };
         let now = 51_800;
         engine.protocol.apply(now, Event::Wake).unwrap();

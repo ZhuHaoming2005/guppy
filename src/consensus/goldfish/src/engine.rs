@@ -157,6 +157,7 @@ impl ProtocolFactory for Factory {
             now: 0,
             console_dedup: consensus_api::ConsoleDedup::default(),
             console_events: Vec::new(),
+            confirmation_observer: None,
         };
         engine.rebind_runtime(runtime).map_err(config)?;
         Ok(Box::new(engine))
@@ -207,6 +208,7 @@ pub struct Engine {
     console_dedup: consensus_api::ConsoleDedup,
     // Candidate-local observations are emitted only after successful admission.
     console_events: Vec<ConsoleEvent>,
+    confirmation_observer: Option<Arc<dyn consensus_api::LocalConfirmationObserver>>,
 }
 
 impl Engine {
@@ -1165,6 +1167,14 @@ impl Engine {
 }
 
 impl ConsensusEngine for Engine {
+    fn observe_local_confirmation(
+        &mut self,
+        observer: Arc<dyn consensus_api::LocalConfirmationObserver>,
+    ) -> bool {
+        self.confirmation_observer = Some(observer);
+        true
+    }
+
     fn observes_validation_availability(&self) -> bool {
         true
     }
@@ -1188,7 +1198,18 @@ impl ConsensusEngine for Engine {
         if !admit(&transition, &next.active_work_authorizations()) {
             return Ok(None);
         }
+        let previous_fast = self.protocol.fast_head();
         *self = next;
+        if let Some(observer) = &self.confirmation_observer {
+            let mut head = self.protocol.fast_head();
+            while head != previous_fast {
+                let Some(block) = self.protocol.block(head) else {
+                    break;
+                };
+                observer.confirmed(block.value.block_id);
+                head = block.parent;
+            }
+        }
         self.flush_console();
         Ok(Some(transition))
     }

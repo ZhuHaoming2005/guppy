@@ -661,7 +661,20 @@ pub struct EngineEventTiming {
     pub ingress_closed_through_unix_ms: Option<u64>,
 }
 
+/// Optional observation of local confirmation; it grants no delivery authority.
+pub trait LocalConfirmationObserver: std::fmt::Debug + Send + Sync {
+    fn confirmed(&self, block_id: types::BlockId);
+}
+
 pub trait ConsensusEngine: Send {
+    /// Returns true when latency ends at local confirmation instead of ledger commit.
+    fn observe_local_confirmation(
+        &mut self,
+        _observer: std::sync::Arc<dyn LocalConfirmationObserver>,
+    ) -> bool {
+        false
+    }
+
     /// Opts into readiness notifications and terminal unavailable results for
     /// block validation. The engine retains dependencies and schedules retries.
     fn observes_validation_availability(&self) -> bool {

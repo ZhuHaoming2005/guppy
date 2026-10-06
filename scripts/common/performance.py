@@ -954,6 +954,10 @@ def summarize(
     reference_ids = {item["block_id"] for item in reference_samples}
 
     latency_boundary = "SLOT_START"
+    latency_end_boundary = (
+        "LOCAL_FAST_CONFIRMATION" if protocol == "goldfish"
+        else "AUTHORITATIVE_LEDGER_COMMIT_RETURNED"
+    )
     local: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     for node_id, samples in enumerate(samples_by_node, 1):
         for sample in samples:
@@ -999,6 +1003,7 @@ def summarize(
                 "height": int(sample["height"]),
                 "transaction_count": int(sample["transaction_count"]),
                 "latency_boundary": latency_boundary,
+                "latency_end_boundary": latency_end_boundary,
                 "latency_ms": latency,
                 "pending_transactions_at_proposal": pending_value,
                 "included": included,
@@ -1069,6 +1074,7 @@ def summarize(
         "saturated_proposal_ratio": saturation,
         "latency_samples": len(latencies),
         "latency_boundary": latency_boundary,
+        "latency_end_boundary": latency_end_boundary,
         "latency_mean_ms": statistics.fmean(latencies) if latencies else math.nan,
         "latency_p50_ms": percentile(latencies, 0.50),
         "latency_p95_ms": percentile(latencies, 0.95),
@@ -1187,6 +1193,7 @@ def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "throughput_mean_tps": statistics.fmean(throughput),
                 "throughput_stdev_tps": statistics.stdev(throughput) if len(group) > 1 else 0.0,
                 "latency_boundary": group[0]["latency_boundary"],
+                "latency_end_boundary": group[0]["latency_end_boundary"],
                 "latency_mean_ms": statistics.fmean(latency),
                 "latency_stdev_ms": statistics.stdev(latency) if len(group) > 1 else 0.0,
             }
