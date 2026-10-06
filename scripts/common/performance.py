@@ -72,6 +72,8 @@ MAX_RECOVERY_MANIFEST_ENTRIES = 1024
 PROPOSAL_CANDIDATE_FACTOR = 8
 P2P_PROTOCOL_QUEUE = 128
 P2P_FRAME_QUEUE = 128
+LOAD_RETRY_INITIAL_SECONDS = 0.05
+LOAD_RETRY_MAX_SECONDS = 0.2
 SPOOL_HEADER = struct.Struct("!I")
 
 
@@ -665,13 +667,14 @@ class LoadWorker:
                         payload = read_spool_record(source)
                         if payload is None:
                             raise BenchmarkError("prepared request supply exhausted; raise --reserve-blocks")
-                        delay = 0.001
+                        delay = LOAD_RETRY_INITIAL_SECONDS
                         while not self.stop_event.is_set() and not client.submit(
                             payload, self.batch_size
                         ):
                             self.retry_rounds += 1
-                            time.sleep(delay)
-                            delay = min(delay * 2, 0.05)
+                            if self.stop_event.wait(delay):
+                                break
+                            delay = min(delay * 2, LOAD_RETRY_MAX_SECONDS)
                         if not self.stop_event.is_set():
                             self.completed_transactions += self.batch_size
             except BaseException as error:  # surfaced by check/stop.

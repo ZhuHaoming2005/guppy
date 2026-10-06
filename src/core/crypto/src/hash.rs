@@ -23,7 +23,10 @@ pub fn domain_hash(domain: &str, canonical_bytes: &[u8]) -> Result<Hash32, Crypt
     Ok(finish_hash(context))
 }
 
-fn domain_hash_context(domain: &str, payload_len: usize) -> Result<Context, CryptoError> {
+pub(crate) fn domain_hash_context(
+    domain: &str,
+    payload_len: usize,
+) -> Result<Context, CryptoError> {
     if domain.is_empty() || !domain.is_ascii() || domain.len() > u16::MAX as usize {
         return Err(CryptoError::InvalidDomain);
     }
@@ -39,7 +42,7 @@ fn domain_hash_context(domain: &str, payload_len: usize) -> Result<Context, Cryp
     Ok(context)
 }
 
-fn finish_hash(context: Context) -> Hash32 {
+pub(crate) fn finish_hash(context: Context) -> Hash32 {
     let mut output = [0_u8; 32];
     output.copy_from_slice(context.finish().as_ref());
     Hash32(output)

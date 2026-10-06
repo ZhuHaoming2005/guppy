@@ -190,6 +190,46 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 http.request.assert_called_once()
                 self.assertFalse(list(root.glob("prepared-load-*.bin")))
 
+    def test_load_backoff_preserves_batch_and_stops_without_counting_it(self) -> None:
+        for stop_during_backoff in (False, True):
+            with self.subTest(stopped=stop_during_backoff), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "load.bin"
+                path.touch()
+                worker = benchmark.LoadWorker(path, "http://127.0.0.1:1", 1000, 1)
+                client = Mock()
+                client.submit.side_effect = [False, False, False, False, True]
+                payload = b"prepared batch"
+                reads = 0
+
+                def read_record(_):
+                    nonlocal reads
+                    reads += 1
+                    if reads > 1:
+                        worker.stop_event.set()
+                    return payload
+
+                def wait(_):
+                    if stop_during_backoff:
+                        worker.stop_event.set()
+                    return stop_during_backoff
+
+                with patch.object(benchmark, "BatchConnection", return_value=client), \
+                     patch.object(benchmark, "read_spool_record", side_effect=read_record), \
+                     patch.object(worker.stop_event, "wait", side_effect=wait) as waits:
+                    worker.start()
+                    worker.thread.join(timeout=2)
+                    self.assertFalse(worker.thread.is_alive())
+                    worker.check()
+                self.assertEqual(worker.completed_transactions, 0 if stop_during_backoff else 1000)
+                self.assertEqual(worker.retry_rounds, 1 if stop_during_backoff else 4)
+                self.assertEqual(
+                    [call.args[0] for call in waits.call_args_list],
+                    [0.05] if stop_during_backoff else [0.05, 0.1, 0.2, 0.2],
+                )
+                for call in client.submit.call_args_list:
+                    self.assertEqual(call.args, (payload, 1000))
+                client.close.assert_called_once()
+
     def test_resume_loads_only_valid_completed_cases(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)

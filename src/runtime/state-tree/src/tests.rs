@@ -270,6 +270,103 @@ fn deepest_split_and_insertion_history_match_the_frozen_oracle() {
     assert_eq!(low_then_high.resident_node_count(), 3);
 }
 
+#[test]
+#[ignore = "manual state-update timing probe"]
+fn profile_ordered_updates() {
+    let initial = (0_u64..2_000)
+        .map(|index| {
+            let address = Address32(crypto::hash_borsh("STATE_PROBE", &index).unwrap().0);
+            (address, state(10, 0))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let parent = StateSnapshot::new(initial.iter().map(|(a, s)| (*a, *s))).unwrap();
+    let updates = initial.keys().map(|a| (*a, state(11, 1))).collect();
+    let mut elapsed = Vec::new();
+    for _ in 0..11 {
+        let start = std::time::Instant::now();
+        let next = parent.apply_ordered(&updates).unwrap();
+        std::hint::black_box(next.root());
+        elapsed.push(start.elapsed());
+    }
+    elapsed.sort_unstable();
+    eprintln!("2,000 account updates: median={:?}", elapsed[5]);
+}
+
+#[test]
+fn mixed_batch_updates_preserve_old_versions_and_explicit_accounts() {
+    let directory = tempfile::tempdir().unwrap();
+    for disk in [false, true] {
+        let initial = (0_u8..64)
+            .map(|value| (address(value * 2), state(u128::from(value), 0)))
+            .collect::<BTreeMap<_, _>>();
+        let mut parent = StateSnapshot::new(initial.iter().map(|(a, s)| (*a, *s))).unwrap();
+        if disk {
+            let storage = StateStorage::temporary(directory.path(), 2, 1_048_576).unwrap();
+            parent = parent.backed_by(storage).unwrap();
+        }
+        let mut count = parent.account_count();
+        let inserted = PatriciaNode::update(
+            parent.inner.tree.as_ref(),
+            &[(address(255), state(1, 0))],
+            empty_state_hashes().unwrap(),
+            parent.inner.storage.as_ref(),
+            &mut count,
+        )
+        .unwrap()
+        .unwrap();
+        let PatriciaNode::Branch { left, .. } = inserted.as_ref() else {
+            panic!("new root branch")
+        };
+        assert!(Arc::ptr_eq(parent.inner.tree.as_ref().unwrap(), left));
+        assert_eq!(count, parent.account_count() + 1);
+        let mut updates = initial
+            .iter()
+            .step_by(2)
+            .map(|(a, _)| (*a, state(99, 1)))
+            .collect::<BTreeMap<_, _>>();
+        // Insert between existing leaves, outside their prefix, and one bit
+        // below a leaf; explicit zero differs from an absent account.
+        for value in [1, 65, 129, 255] {
+            updates.insert(address(value), AccountState::default());
+        }
+        let mut adjacent = address(4);
+        adjacent.0[31] ^= 1;
+        updates.insert(adjacent, state(1, 0));
+        updates.insert(address(2), initial[&address(2)]);
+        let next = parent.apply_ordered(&updates).unwrap();
+        let mut expected = initial.clone();
+        expected.extend(updates);
+        assert_eq!(next.root(), oracle(&expected));
+        assert_eq!(next.account_count(), expected.len());
+        assert_eq!(
+            next.ordered_accounts(),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+        assert_eq!(parent.root(), oracle(&initial));
+        assert_eq!(
+            parent.ordered_accounts(),
+            initial.into_iter().collect::<Vec<_>>()
+        );
+        let accounts = next.ordered_accounts();
+        for updates in [&accounts[..1], &accounts[..]] {
+            let mut count = next.account_count();
+            let root = PatriciaNode::update(
+                next.inner.tree.as_ref(),
+                updates,
+                empty_state_hashes().unwrap(),
+                next.inner.storage.as_ref(),
+                &mut count,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(Arc::ptr_eq(next.inner.tree.as_ref().unwrap(), &root));
+            assert_eq!(count, next.account_count());
+        }
+        let unchanged = next.apply_ordered(&accounts.into_iter().collect()).unwrap();
+        assert_eq!(unchanged, next);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 

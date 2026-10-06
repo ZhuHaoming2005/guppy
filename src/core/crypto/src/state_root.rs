@@ -1,5 +1,9 @@
-use crate::{CryptoError, domain_hash};
+use crate::{
+    CryptoError, domain_hash,
+    hash::{domain_hash_context, finish_hash},
+};
 use borsh::BorshSerialize;
+use ring::digest::Context;
 use std::{collections::BTreeMap, sync::OnceLock};
 use types::{Address32, Balance, Hash32, InitialAccount, Nonce, StateSnapshotAccount};
 
@@ -7,6 +11,7 @@ const STATE_TREE_DEPTH: u16 = 256;
 const STATE_HASH_COUNT: usize = 257;
 
 static EMPTY_STATE_HASHES: OnceLock<[Hash32; STATE_HASH_COUNT]> = OnceLock::new();
+static STATE_BRANCH_PREFIX: OnceLock<Context> = OnceLock::new();
 
 pub trait StateAccount {
     fn address(&self) -> Address32;
@@ -116,7 +121,17 @@ pub fn state_branch_hash(depth: u16, left: Hash32, right: Hash32) -> Result<Hash
     }
     let mut canonical = [0_u8; 66];
     (depth, left, right).serialize(&mut canonical.as_mut_slice())?;
-    domain_hash("state/node", &canonical)
+    // Every branch has the same domain and encoded length. Reuse only the
+    // immutable prefix; depth and both children are hashed on every call.
+    let prefix = if let Some(prefix) = STATE_BRANCH_PREFIX.get() {
+        prefix
+    } else {
+        let prefix = domain_hash_context("state/node", canonical.len())?;
+        STATE_BRANCH_PREFIX.get_or_init(|| prefix)
+    };
+    let mut context = prefix.clone();
+    context.update(&canonical);
+    Ok(finish_hash(context))
 }
 
 /// Returns every empty subtree commitment, indexed by depth `0..=256`.

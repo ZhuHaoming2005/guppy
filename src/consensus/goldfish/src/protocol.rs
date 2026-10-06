@@ -1110,24 +1110,22 @@ impl Protocol {
         self.drain_queued(out)?;
         self.resume(out)
     }
-    fn merged_view(&self, before: u64) -> Result<Vec<Piece>, EngineError> {
-        Authentication::canonical_view(
-            self.buffered_blocks
-                .iter()
-                .filter_map(|id| self.blocks.get(id))
-                .filter(|b| b.slot < before)
-                .cloned()
-                .map(Piece::Block)
-                .chain(
-                    self.buffer_votes
-                        .values()
-                        .filter(|v| v.slot < before)
-                        .cloned()
-                        .map(Piece::Vote),
-                )
-                .collect(),
-        )
-        .map_err(input)
+    fn merged_view(&self, before: u64) -> Vec<Piece> {
+        // Fork choice uses sets/maps; canonicalize once when signing the view.
+        self.buffered_blocks
+            .iter()
+            .filter_map(|id| self.blocks.get(id))
+            .filter(|b| b.slot < before)
+            .cloned()
+            .map(Piece::Block)
+            .chain(
+                self.buffer_votes
+                    .values()
+                    .filter(|v| v.slot < before)
+                    .cloned()
+                    .map(Piece::Vote),
+            )
+            .collect()
     }
     fn merge_all(&mut self) {
         self.tree.extend(self.buffered_blocks.iter().copied());
@@ -1165,7 +1163,7 @@ impl Protocol {
                 if !Params::wins(rho, self.params.proposal_probability_ppm) {
                     return Ok(());
                 }
-                let view = self.merged_view(slot)?;
+                let view = self.merged_view(slot);
                 let mut temporary = self.clone();
                 temporary.tree = CandidateSet::from(vec![self.genesis]);
                 temporary.votes.clear();
@@ -1225,27 +1223,30 @@ impl Protocol {
             Phase::FastConfirm => {
                 self.merge_all();
                 let support = self.subtree_support(slot);
-                let mut candidates = self
+                let candidate = self
                     .tree
                     .iter()
                     .copied()
                     .filter(|id| support.get(id).copied().unwrap_or(0) >= self.quorum)
-                    .map(|id| {
-                        (
-                            self.value(id).expect("tree block").height,
-                            self.blocks
-                                .get(&id)
-                                .map(borsh::to_vec)
-                                .transpose()
-                                .expect("fixed block encoding")
-                                .unwrap_or_default(),
-                            id,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                if let Some((_, _, id)) = candidates.first() {
-                    let Some(head) = self.advance_head(self.fast, *id) else {
+                    .min_by(|a, b| {
+                        self.value(*b)
+                            .expect("tree block")
+                            .height
+                            .cmp(&self.value(*a).expect("tree block").height)
+                            .then_with(|| {
+                                let encoded = |id: &Hash32| {
+                                    self.blocks
+                                        .get(id)
+                                        .map(borsh::to_vec)
+                                        .transpose()
+                                        .expect("fixed block encoding")
+                                        .unwrap_or_default()
+                                };
+                                encoded(a).cmp(&encoded(b))
+                            })
+                    });
+                if let Some(id) = candidate {
+                    let Some(head) = self.advance_head(self.fast, id) else {
                         return Ok(());
                     };
                     self.fast = head;
@@ -1371,16 +1372,31 @@ impl Protocol {
             .map(|(_, vote)| vote)
     }
     fn subtree_support(&self, slot: u64) -> BTreeMap<Hash32, usize> {
-        let mut support = BTreeMap::<Hash32, BTreeSet<NodeId>>::new();
+        let mut pending = BTreeMap::<(u64, Hash32), BTreeSet<NodeId>>::new();
         for vote in self.slot_votes(slot) {
-            for id in self.chain(vote.target) {
-                support.entry(id).or_default().insert(vote.sender);
+            let height = self.value(vote.target).map_or(0, |value| value.height);
+            pending
+                .entry((height, vote.target))
+                .or_default()
+                .insert(vote.sender);
+        }
+        let mut support = BTreeMap::new();
+        // Validated ancestry strictly decreases in height. Merge descendants
+        // before their parent so each shared edge is visited only once, while
+        // equivocating voters still count once in every supported subtree.
+        while let Some(((_, id), voters)) = pending.pop_last() {
+            support.insert(id, voters.len());
+            if let Some(block) = self.blocks.get(&id) {
+                #[cfg(test)]
+                self.ancestor_steps.set(self.ancestor_steps.get() + 1);
+                let height = self.value(block.parent).map_or(0, |value| value.height);
+                pending
+                    .entry((height, block.parent))
+                    .and_modify(|parent| parent.extend(voters.iter().copied()))
+                    .or_insert(voters);
             }
         }
         support
-            .into_iter()
-            .map(|(id, voters)| (id, voters.len()))
-            .collect()
     }
     /// Algorithm 3: a sender counts once per subtree, and zero-weight children
     /// remain eligible. Guppy's pruning/equivocation-discounting is not applied.
@@ -1914,9 +1930,21 @@ mod tests {
             let vote = auth.sign_vote(&keys[0], NodeId(1), 2, id).unwrap();
             p.votes.insert_discard((2, NodeId(1), id), vote);
         }
-        let vote = auth.sign_vote(&keys[1], NodeId(2), 1, tip).unwrap();
-        p.votes.insert_discard((1, NodeId(2), tip), vote);
+        for (index, key) in keys.iter().enumerate() {
+            let sender = NodeId(u32::try_from(index).unwrap() + 1);
+            let vote = auth.sign_vote(key, sender, 1, tip).unwrap();
+            p.votes.insert_discard((1, sender, tip), vote);
+        }
+        let ancestor = p.blocks[&tip].parent;
+        let vote = auth.sign_vote(&keys[1], NodeId(2), 1, ancestor).unwrap();
+        p.votes.insert_discard((1, NodeId(2), ancestor), vote);
         for slot in 0..=3 {
+            p.ancestor_steps.set(0);
+            let support = p.subtree_support(slot);
+            assert!(p.ancestor_steps.get() <= p.blocks.len());
+            for id in &p.tree {
+                assert_eq!(support.get(id).copied().unwrap_or(0), p.support(*id, slot));
+            }
             let mut children = BTreeMap::<Hash32, (usize, Vec<u8>, Hash32)>::new();
             for id in &p.tree {
                 let Some(block) = p.blocks.get(id) else {
@@ -2229,7 +2257,7 @@ mod tests {
         }
         assert_eq!(p.buffered_blocks.len(), 64);
         assert_eq!(p.blocks.len(), 64);
-        assert!(p.merged_view(66).unwrap().len() >= 64);
+        assert!(p.merged_view(66).len() >= 64);
         let first = first.unwrap();
         assert!(p.has_message(Protocol::message_id(&Payload::Propose(first.clone())).unwrap()));
         let now = p.now;
@@ -2311,6 +2339,91 @@ mod tests {
         p.run_phase(3, Phase::Confirm, &mut out).unwrap();
         assert!(out.is_empty());
         assert_eq!((p.fast, p.confirmed), (aid, aid));
+    }
+
+    #[test]
+    fn late_votes_do_not_reopen_fast_confirmation_and_next_slot_delivers_once() {
+        let (mut p, auth, keys) = fixture();
+        p.mode = Mode::Awake;
+        let block = child(&auth, &keys[1], p.genesis, &p.genesis_value, 2);
+        let id = Authentication::block_id(&block).unwrap();
+        p.make_block_available(id, block);
+        p.buffered_blocks.insert(id);
+        let cutoff = p.params.phase_time(2, Phase::FastConfirm as u8).unwrap();
+        p.apply(
+            cutoff,
+            Event::Phase {
+                slot: 2,
+                phase: Phase::FastConfirm,
+                ingress_complete: false,
+            },
+        )
+        .unwrap();
+        for (index, key) in keys.iter().enumerate() {
+            let sender = NodeId(u32::try_from(index).unwrap() + 1);
+            let vote = auth.sign_vote(key, sender, 2, id).unwrap();
+            p.apply(
+                cutoff + 1,
+                Event::Receive {
+                    payload: Payload::Vote(vote),
+                    arrival_ms: cutoff + 1,
+                },
+            )
+            .unwrap();
+        }
+        p.apply(cutoff + 1, Event::IngressDrained).unwrap();
+        assert_eq!(p.fast, p.genesis);
+        assert!(p.processed.contains(&(2, Phase::FastConfirm)));
+        let confirm = p.params.phase_time(2, Phase::Confirm as u8).unwrap();
+        let out = p
+            .apply(
+                confirm,
+                Event::Phase {
+                    slot: 2,
+                    phase: Phase::Confirm,
+                    ingress_complete: true,
+                },
+            )
+            .unwrap();
+        assert!(!out.iter().any(|e| matches!(e, Effect::Finalize { .. })));
+        let next = p.params.phase_time(3, Phase::FastConfirm as u8).unwrap();
+        for (index, key) in keys.iter().enumerate() {
+            let sender = NodeId(u32::try_from(index).unwrap() + 1);
+            let vote = auth.sign_vote(key, sender, 3, id).unwrap();
+            p.apply(
+                next - 1,
+                Event::Receive {
+                    payload: Payload::Vote(vote),
+                    arrival_ms: next - 1,
+                },
+            )
+            .unwrap();
+        }
+        p.apply(
+            next,
+            Event::Phase {
+                slot: 3,
+                phase: Phase::FastConfirm,
+                ingress_complete: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(p.fast, id);
+        let confirm = p.params.phase_time(3, Phase::Confirm as u8).unwrap();
+        let event = Event::Phase {
+            slot: 3,
+            phase: Phase::Confirm,
+            ingress_complete: true,
+        };
+        let out = p.apply(confirm, event.clone()).unwrap();
+        assert_eq!(
+            out.iter()
+                .filter(|e| matches!(e, Effect::Finalize { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(p.confirmed, id);
+        assert!(p.apply(confirm, event).unwrap().is_empty());
     }
 
     #[test]

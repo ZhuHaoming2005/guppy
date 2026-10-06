@@ -205,91 +205,101 @@ impl PatriciaNode {
         }))
     }
 
-    fn insert(
+    // Sorted updates split at their shared prefix, so each affected ancestor
+    // is rebuilt once. Unchanged children retain their cached expanded hashes.
+    fn update(
         existing: Option<&Arc<Self>>,
-        address: Address32,
-        state: AccountState,
-        leaf_hash: Hash32,
+        updates: &[(Address32, AccountState)],
         empty: &[Hash32],
         storage: Option<&Arc<StateStorage>>,
-    ) -> Result<Arc<Self>, StateError> {
-        let Some(existing) = existing else {
-            return Ok(Self::leaf(address, state, leaf_hash));
+        account_count: &mut usize,
+    ) -> Result<Option<Arc<Self>>, StateError> {
+        let Some((first, state)) = updates.first().copied() else {
+            return Ok(existing.cloned());
         };
+        let original = existing;
         let resolved;
-        let existing = if let Self::Stored(descriptor) = existing.as_ref() {
+        let existing = if let Some(Self::Stored(descriptor)) = existing.map(AsRef::as_ref) {
             resolved = storage
                 .ok_or_else(|| StateError::Storage("missing state backing".into()))?
                 .load(*descriptor)?;
-            &resolved
+            Some(&resolved)
         } else {
             existing
         };
-        match existing.as_ref() {
-            Self::Stored(_) => unreachable!("storage resolves one concrete node"),
-            Self::Leaf {
-                address: current,
-                hash: current_hash,
-                ..
-            } if *current == address => {
-                if *current_hash == leaf_hash {
-                    Ok(Arc::clone(existing))
-                } else {
-                    Ok(Self::leaf(address, state, leaf_hash))
-                }
+        let last = updates.last().expect("nonempty updates").0;
+        let mut depth = common_prefix_depth(first, last);
+        if let Some(node) = existing {
+            depth = depth
+                .min(node.depth())
+                .min(common_prefix_depth(first, node.representative()));
+        }
+        if depth == TREE_DEPTH {
+            if let Some(Self::Leaf { state: current, .. }) = existing.map(AsRef::as_ref)
+                && *current == state
+            {
+                return Ok(original.cloned());
             }
-            Self::Leaf {
-                address: current, ..
-            } => {
-                let depth = common_prefix_depth(*current, address);
-                let leaf = Self::leaf(address, state, leaf_hash);
-                if address_bit(address, depth) == 0 {
-                    Ok(Self::branch(depth, leaf, Arc::clone(existing), empty)?)
-                } else {
-                    Ok(Self::branch(depth, Arc::clone(existing), leaf, empty)?)
-                }
-            }
-            Self::Branch {
-                depth,
-                representative,
+            *account_count += usize::from(existing.is_none());
+            return Ok(Some(Self::leaf(
+                first,
+                state,
+                state_account_leaf_hash(first, state.balance, state.next_nonce)?,
+            )));
+        }
+        let (old_left, old_right) = match existing.map(AsRef::as_ref) {
+            Some(Self::Branch {
+                depth: current,
                 left,
                 right,
-                left_hash,
-                right_hash,
                 ..
-            } => {
-                let common = common_prefix_depth(*representative, address);
-                if common < *depth {
-                    let leaf = Self::leaf(address, state, leaf_hash);
-                    if address_bit(address, common) == 0 {
-                        Ok(Self::branch(common, leaf, Arc::clone(existing), empty)?)
-                    } else {
-                        Ok(Self::branch(common, Arc::clone(existing), leaf, empty)?)
-                    }
-                } else if address_bit(address, *depth) == 0 {
-                    let replacement =
-                        Self::insert(Some(left), address, state, leaf_hash, empty, storage)?;
-                    Ok(Self::replace_left(
-                        *depth,
-                        replacement,
-                        right,
-                        *right_hash,
-                        empty,
-                    )?)
-                } else {
-                    let replacement =
-                        Self::insert(Some(right), address, state, leaf_hash, empty, storage)?;
-                    Ok(Self::replace_right(
-                        *depth,
-                        *representative,
-                        left,
-                        *left_hash,
-                        replacement,
-                        empty,
-                    )?)
-                }
+            }) if *current == depth => (Some(left), Some(right)),
+            Some(node) if address_bit(node.representative(), depth) == 0 => (original, None),
+            Some(_) => (None, original),
+            None => (None, None),
+        };
+        let split = updates.partition_point(|(address, _)| address_bit(*address, depth) == 0);
+        let left = Self::update(old_left, &updates[..split], empty, storage, account_count)?
+            .expect("a prefix split has a left child");
+        let right = Self::update(old_right, &updates[split..], empty, storage, account_count)?
+            .expect("a prefix split has a right child");
+        if let Some(Self::Branch {
+            depth: current,
+            representative,
+            left: previous_left,
+            right: previous_right,
+            left_hash,
+            right_hash,
+            ..
+        }) = existing.map(AsRef::as_ref)
+            && *current == depth
+        {
+            let same_left = Arc::ptr_eq(previous_left, &left);
+            let same_right = Arc::ptr_eq(previous_right, &right);
+            if same_left && same_right {
+                return Ok(original.cloned());
+            }
+            if same_right {
+                return Ok(Some(Self::replace_left(
+                    depth,
+                    left,
+                    &right,
+                    *right_hash,
+                    empty,
+                )?));
+            }
+            if same_left {
+                return Ok(Some(Self::replace_right(
+                    depth,
+                    *representative,
+                    &left,
+                    *left_hash,
+                    right,
+                    empty,
+                )?));
             }
         }
+        Ok(Some(Self::branch(depth, left, right, empty)?))
     }
 
     #[cfg(test)]
@@ -582,24 +592,17 @@ impl StateSnapshot {
 
         let empty = empty_state_hashes()?;
         let mut account_count = self.inner.account_count;
-        let mut tree = self.inner.tree.clone();
-        for (address, state) in updates {
-            let current = self.try_explicit_account(*address)?;
-            if current == Some(*state) {
-                continue;
-            }
-            if current.is_none() {
-                account_count += 1;
-            }
-            tree = Some(PatriciaNode::insert(
-                tree.as_ref(),
-                *address,
-                *state,
-                state_account_leaf_hash(*address, state.balance, state.next_nonce)?,
-                empty,
-                self.inner.storage.as_ref(),
-            )?);
-        }
+        let updates = updates
+            .iter()
+            .map(|(address, state)| (*address, *state))
+            .collect::<Vec<_>>();
+        let tree = PatriciaNode::update(
+            self.inner.tree.as_ref(),
+            &updates,
+            empty,
+            self.inner.storage.as_ref(),
+            &mut account_count,
+        )?;
 
         let root = tree
             .as_deref()

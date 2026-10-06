@@ -303,20 +303,18 @@ impl Authentication {
     ) -> Result<Proposal, CodecError> {
         self.check_secret(block.proposer, key)?;
         let view = Self::canonical_view(view)?;
-        let signature = key.sign(
-            self.proposal_digest(
-                &block,
-                u32::try_from(view.len()).map_err(bad)?,
-                Self::view_hash(&view)?,
-            )?
-            .as_bytes(),
-        );
+        let digest = self.proposal_digest(
+            &block,
+            u32::try_from(view.len()).map_err(bad)?,
+            Self::view_hash(&view)?,
+        )?;
+        let signature = key.sign(digest.as_bytes());
         let proposal = Proposal {
             block,
             view,
             signature,
         };
-        self.verify_payload(&Payload::Propose(proposal.clone()))?;
+        self.verify_proposal_digest(&proposal, digest)?;
         Ok(proposal)
     }
 
@@ -387,6 +385,11 @@ impl Authentication {
             u32::try_from(p.view.len()).map_err(bad)?,
             Self::view_hash(&p.view)?,
         )?;
+        self.verify_proposal_digest(p, digest)
+    }
+
+    // Only callers that derived the digest from this exact proposal may reuse it.
+    fn verify_proposal_digest(&self, p: &Proposal, digest: Hash32) -> Result<(), CodecError> {
         self.verified_proposals
             .verify(p.block.proposer, digest, p.signature, || {
                 self.prevalidate_block(&p.block)?;
@@ -404,19 +407,23 @@ impl Authentication {
                 let mut verified_pieces = BTreeSet::new();
                 let genesis = Hash32(self.genesis.block_id.0);
                 let mut blocks = BTreeMap::new();
-                let mut previous: Option<Vec<u8>> = None;
+                // The common domain prefix preserves piece ordering and also
+                // supplies the exact bytes for the authentication-cache digest.
+                let mut previous =
+                    borsh::to_vec(&(crate::PROTOCOL_ID, self.domain)).map_err(bad)?;
+                let prefix_len = previous.len();
+                let mut bytes = previous.clone();
                 for piece in &p.view {
-                    let bytes = borsh::to_vec(piece).map_err(bad)?;
-                    if previous.as_ref().is_some_and(|old| *old >= bytes)
-                        || piece.slot() >= p.block.slot
-                    {
+                    bytes.truncate(prefix_len);
+                    piece.serialize(&mut bytes).map_err(bad)?;
+                    if previous >= bytes || piece.slot() >= p.block.slot {
                         return Err(bad("noncanonical or nonhistorical Goldfish view"));
                     }
-                    previous = Some(bytes);
                     // The exact canonical piece includes the signer, coordinates,
                     // lottery and signature. Reuse only immutable authentication,
                     // never target availability or application validity.
-                    let piece_id = self.digest("GOLDFISH_VERIFIED_PIECE", piece)?;
+                    let piece_id =
+                        crypto::domain_hash("GOLDFISH_VERIFIED_PIECE", &bytes).map_err(bad)?;
                     let authenticated = verified_views.iter().any(|view| view.contains(&piece_id));
                     match piece {
                         Piece::Block(b) => {
@@ -432,6 +439,7 @@ impl Authentication {
                         }
                     }
                     verified_pieces.insert(piece_id);
+                    std::mem::swap(&mut previous, &mut bytes);
                 }
                 let reference = |id: Hash32| {
                     if id == genesis {
@@ -518,6 +526,16 @@ mod tests {
                 "slot {slot} repeated historical pairings: {pairings}"
             );
             if slot == 40 {
+                let mut reordered = proposal.view.clone();
+                reordered.reverse();
+                reordered.push(reordered[0].clone());
+                let signed = auth
+                    .sign_proposal(&keys[0], block.clone(), reordered)
+                    .unwrap();
+                assert_eq!(
+                    borsh::to_vec(&signed).unwrap(),
+                    borsh::to_vec(&proposal).unwrap()
+                );
                 let mut forged = proposal.clone();
                 let Piece::Block(old) = &mut forged.view[0] else {
                     unreachable!()
@@ -537,6 +555,12 @@ mod tests {
                 assert_eq!(views.len(), 1);
                 assert_eq!(views[&NodeId(1)].slot, slot);
                 assert_eq!(views[&NodeId(1)].pieces.len(), view.len());
+                assert_eq!(
+                    *views[&NodeId(1)].pieces,
+                    view.iter()
+                        .map(|piece| auth.digest("GOLDFISH_VERIFIED_PIECE", piece).unwrap())
+                        .collect(),
+                );
             }
             let previous_parent = block.parent;
             value = block.value.clone();
