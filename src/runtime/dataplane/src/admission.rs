@@ -4,7 +4,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Bound::{Excluded, Unbounded},
     sync::Arc,
 };
 
@@ -56,23 +55,6 @@ impl AdmissionLimits {
     }
 }
 
-/// Independent bounds used by proposal-selection calls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BatchLimits {
-    pub max_items: usize,
-    pub max_bytes: usize,
-}
-
-impl BatchLimits {
-    #[must_use]
-    pub const fn new(max_items: usize, max_bytes: usize) -> Self {
-        Self {
-            max_items,
-            max_bytes,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionStatus {
     Accepted,
@@ -90,67 +72,6 @@ pub struct AdmissionBatchOutcome {
     pub items: Vec<AdmissionItemOutcome>,
     pub accepted_items: usize,
     pub accepted_bytes: usize,
-}
-
-/// A deterministic batch of verified transactions and its encoded byte charge.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PreparedBatch {
-    items: Vec<Arc<VerifiedTransaction>>,
-    bytes: usize,
-}
-
-impl PreparedBatch {
-    #[cfg(test)]
-    #[must_use]
-    pub fn items(&self) -> &[Arc<VerifiedTransaction>] {
-        &self.items
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub const fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    #[must_use]
-    pub fn into_items(self) -> Vec<Arc<VerifiedTransaction>> {
-        self.items
-    }
-}
-
-/// One bounded proposal capture and the number of resident entries inspected.
-///
-/// `inspected` includes entries omitted from the prepared batch because they
-/// did not fit its expanded byte budget. Callers use it to account for a
-/// complete bounded sweep without inferring progress from cloned items.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProposalWindow {
-    batch: PreparedBatch,
-    inspected: usize,
-}
-
-impl ProposalWindow {
-    #[must_use]
-    pub const fn inspected(&self) -> usize {
-        self.inspected
-    }
-
-    #[must_use]
-    pub fn into_batch(self) -> PreparedBatch {
-        self.batch
-    }
 }
 
 #[derive(Debug, Error)]
@@ -171,12 +92,11 @@ pub enum AdmissionError {
 pub struct AdmissionPool {
     limits: AdmissionLimits,
     config: ExecutionConfig,
-    entries: BTreeMap<TxId, Arc<VerifiedTransaction>>,
+    entries: execution::ProposalCandidates,
     gossip: BTreeMap<TxId, crate::gossip::GossipItem>,
     spend_key_counts: BTreeMap<(Address32, Nonce), usize>,
     sender_index: execution::ProposalIndex,
     expiry_index: BTreeMap<u64, BTreeSet<TxId>>,
-    proposal_cursor: Option<TxId>,
     resident_bytes: usize,
     #[cfg(feature = "performance")]
     pending_count: Arc<AtomicUsize>,
@@ -198,12 +118,11 @@ impl AdmissionPool {
         Ok(Self {
             limits,
             config: config.validate()?,
-            entries: BTreeMap::new(),
+            entries: execution::ProposalCandidates::new(),
             gossip: BTreeMap::new(),
             spend_key_counts: BTreeMap::new(),
             sender_index: execution::ProposalIndex::new(),
             expiry_index: BTreeMap::new(),
-            proposal_cursor: None,
             resident_bytes: 0,
             #[cfg(feature = "performance")]
             pending_count: Arc::new(AtomicUsize::new(0)),
@@ -213,6 +132,10 @@ impl AdmissionPool {
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub(crate) fn proposal_candidates(&self) -> execution::ProposalCandidates {
+        self.entries.clone()
     }
 
     pub(crate) fn proposal_index(&self) -> execution::ProposalIndex {
@@ -366,72 +289,6 @@ impl AdmissionPool {
         })
     }
 
-    /// Clones one rotating, deterministic proposal window without removing it.
-    ///
-    /// The block limits are expanded by the bounded number of conflicting
-    /// candidates retained per spend key. Both budgets saturate on overflow and
-    /// are capped by resident pool usage. Every inspected entry advances the
-    /// cursor, including an entry that does not fit the expanded byte budget.
-    /// `inspection_cap` additionally bounds this capture so a caller can stop
-    /// exactly at the remaining budget of its current full-pool sweep.
-    #[must_use]
-    pub fn select_proposal_window(
-        &mut self,
-        block_limits: BatchLimits,
-        inspection_cap: usize,
-    ) -> ProposalWindow {
-        if self.entries.is_empty() {
-            self.proposal_cursor = None;
-            return ProposalWindow::default();
-        }
-
-        let candidate_factor = self.limits.max_candidates_per_spend_key;
-        let max_inspected = block_limits
-            .max_items
-            .saturating_mul(candidate_factor)
-            .min(self.entries.len())
-            .min(inspection_cap);
-        let max_cloned_bytes = block_limits
-            .max_bytes
-            .saturating_mul(candidate_factor)
-            .min(self.resident_bytes);
-        let initial_cursor = if let Some(cursor) = self.proposal_cursor {
-            cursor
-        } else if let Some((last_tx_id, _)) = self.entries.last_key_value() {
-            *last_tx_id
-        } else {
-            self.proposal_cursor = None;
-            return ProposalWindow::default();
-        };
-
-        let mut items = Vec::with_capacity(max_inspected);
-        let mut bytes = 0_usize;
-        let mut inspected = 0_usize;
-        let mut last_inspected = None;
-        for (tx_id, transaction) in self
-            .entries
-            .range((Excluded(initial_cursor), Unbounded))
-            .chain(self.entries.range(..=initial_cursor))
-            .take(max_inspected)
-        {
-            inspected += 1;
-            last_inspected = Some(*tx_id);
-            if let Some(next_bytes) = bytes.checked_add(transaction.canonical_len())
-                && next_bytes <= max_cloned_bytes
-            {
-                bytes = next_bytes;
-                items.push(transaction.clone());
-            }
-        }
-        if let Some(last_inspected) = last_inspected {
-            self.proposal_cursor = Some(last_inspected);
-        }
-        ProposalWindow {
-            batch: PreparedBatch { items, bytes },
-            inspected,
-        }
-    }
-
     /// Retires resident candidates whose sender nonce is below the supplied
     /// post-state nonce. Only the consumed prefixes of named senders are inspected.
     pub fn retire_consumed_senders(
@@ -534,9 +391,6 @@ impl AdmissionPool {
         };
         if remove_expiry {
             self.expiry_index.remove(&expiry);
-        }
-        if self.entries.is_empty() {
-            self.proposal_cursor = None;
         }
         Some(transaction)
     }

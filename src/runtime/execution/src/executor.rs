@@ -25,6 +25,9 @@ const PROPOSAL_OVERSCAN_FACTOR: usize = 4;
 /// they retain only bounded transaction IDs, never additional transaction bodies.
 pub type ProposalIndex = im::OrdMap<Address32, im::OrdSet<(Nonce, TxId)>>;
 
+/// Persistent admission snapshot; cloning does not walk retained transactions.
+pub type ProposalCandidates = im::OrdMap<TxId, Arc<VerifiedTransaction>>;
+
 /// Applies account updates using the caller's existing execution budget.
 ///
 /// # Errors
@@ -445,7 +448,6 @@ where
         (requested_max_transactions, requested_max_block_bytes),
         false,
         pool,
-        None,
     )
 }
 
@@ -471,7 +473,6 @@ where
         (requested_max_transactions, requested_max_block_bytes),
         true,
         &pool,
-        None,
     )
 }
 
@@ -498,37 +499,25 @@ where
         (requested_max_transactions, requested_max_block_bytes),
         true,
         pool,
-        None,
     )
 }
 
-/// Builds from a bounded candidate window and its immutable admission index.
-/// Entries outside the window are ignored; account nonces and balances are
+/// Builds from persistent candidate and sender/nonce snapshots.
+/// Only candidates at executable nonces are inspected; nonces and balances are
 /// always read from the supplied parent, including when building a fork.
 ///
 /// # Errors
 /// Returns a capability mismatch, execution, encoding, or configured-limit failure.
-pub fn build_block_from_indexed_verified_with_pool<I>(
+pub fn build_block_from_indexed_verified_with_pool(
     config: ExecutionConfig,
     parent: &ParentState,
-    candidates: I,
+    candidates: &ProposalCandidates,
     limits: (u32, u32),
     allow_empty: bool,
     pool: &ExecutionPool,
     index: &ProposalIndex,
-) -> Result<ExecutedBlock, ExecutionError>
-where
-    I: IntoIterator<Item = Arc<VerifiedTransaction>>,
-{
-    build_block_from_verified_with_empty_policy_and_pool(
-        config,
-        parent,
-        candidates,
-        limits,
-        allow_empty,
-        pool,
-        Some(index),
-    )
+) -> Result<ExecutedBlock, ExecutionError> {
+    execute_proposal_candidates(config, parent, candidates, limits, allow_empty, pool, index)
 }
 
 fn build_block_from_verified_with_empty_policy_and_pool<I>(
@@ -538,7 +527,6 @@ fn build_block_from_verified_with_empty_policy_and_pool<I>(
     limits: (u32, u32),
     allow_empty: bool,
     pool: &ExecutionPool,
-    index: Option<&ProposalIndex>,
 ) -> Result<ExecutedBlock, ExecutionError>
 where
     I: IntoIterator<Item = Arc<VerifiedTransaction>>,
@@ -548,14 +536,12 @@ where
     if requested_max_transactions == 0 || requested_max_block_bytes == 0 {
         return Err(ExecutionError::BlockLimit);
     }
-    let count_limit = requested_max_transactions.min(config.max_transactions_per_block) as usize;
-    let byte_limit = requested_max_block_bytes.min(config.max_block_bytes) as usize;
     let height = parent
         .height
         .checked_add(1)
         .ok_or(ExecutionError::HeightOverflow)?;
 
-    let mut by_id = HashMap::<TxId, Arc<VerifiedTransaction>>::new();
+    let mut by_id = ProposalCandidates::new();
     for candidate in candidates {
         if candidate.config() != config {
             return Err(ExecutionError::CapabilityConfigMismatch);
@@ -568,10 +554,10 @@ where
             continue;
         }
         match by_id.entry(candidate.tx_id()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
+            im::ordmap::Entry::Vacant(entry) => {
                 entry.insert(candidate);
             }
-            std::collections::hash_map::Entry::Occupied(entry) => {
+            im::ordmap::Entry::Occupied(entry) => {
                 if entry.get().transaction() != candidate.transaction() {
                     return Err(ExecutionError::TransactionIdCollision);
                 }
@@ -579,6 +565,35 @@ where
         }
     }
 
+    let mut index = ProposalIndex::new();
+    for (tx_id, candidate) in &by_id {
+        index
+            .entry(candidate.sender())
+            .or_default()
+            .insert((candidate.transaction().unsigned.nonce, *tx_id));
+    }
+    execute_proposal_candidates(config, parent, &by_id, limits, allow_empty, pool, &index)
+}
+
+fn execute_proposal_candidates(
+    config: ExecutionConfig,
+    parent: &ParentState,
+    by_id: &ProposalCandidates,
+    limits: (u32, u32),
+    allow_empty: bool,
+    pool: &ExecutionPool,
+    index: &ProposalIndex,
+) -> Result<ExecutedBlock, ExecutionError> {
+    let config = config.validate()?;
+    if limits.0 == 0 || limits.1 == 0 {
+        return Err(ExecutionError::BlockLimit);
+    }
+    let count_limit = limits.0.min(config.max_transactions_per_block) as usize;
+    let byte_limit = limits.1.min(config.max_block_bytes) as usize;
+    let height = parent
+        .height
+        .checked_add(1)
+        .ok_or(ExecutionError::HeightOverflow)?;
     let header_bytes = usize::try_from(types::CANONICAL_BLOCK_HEADER_BYTES)
         .map_err(|_| ExecutionError::BlockLimit)?;
     let mut body_bytes = size_of::<u32>();
@@ -591,11 +606,7 @@ where
     // Admission maintains nonce and TxId ordering once. The per-parent overlay
     // chooses only the current nonce; future and consumed nonces are not rebuilt.
     let mut parent_accounts = HashMap::new();
-    for candidate in by_id.values() {
-        parent_accounts.entry(candidate.sender()).or_default();
-    }
-    let mut candidate_senders = parent_accounts.keys().copied().collect::<Vec<_>>();
-    candidate_senders.sort_unstable();
+    let candidate_senders = index.keys().copied().collect::<Vec<_>>();
     parent_accounts.extend(
         candidate_senders
             .iter()
@@ -603,16 +614,7 @@ where
             .zip(parent.state.try_accounts(&candidate_senders)?),
     );
     let parent_accounts = Arc::new(parent_accounts);
-    let mut local_index = ProposalIndex::new();
-    if index.is_none() {
-        for (tx_id, candidate) in &by_id {
-            local_index
-                .entry(candidate.sender())
-                .or_default()
-                .insert((candidate.transaction().unsigned.nonce, *tx_id));
-        }
-    }
-    let index = index.unwrap_or(&local_index);
+
     let mut ready = BTreeSet::new();
     let mut ready_by_sender = HashMap::with_capacity(candidate_senders.len());
     let mut ineligible = BTreeSet::new();
@@ -625,7 +627,8 @@ where
         refresh_ready_candidate(
             *sender,
             &initial_view,
-            &by_id,
+            by_id,
+            (config, height),
             index,
             &ineligible,
             &mut ready,
@@ -711,7 +714,8 @@ where
             refresh_ready_candidate(
                 sender,
                 &updated_view,
-                &by_id,
+                by_id,
+                (config, height),
                 index,
                 &ineligible,
                 &mut ready,
@@ -1198,10 +1202,12 @@ fn canonical_full_block_bytes(
     Ok(Arc::from(canonical))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh_ready_candidate(
     sender: Address32,
     state: &impl StateView,
-    by_id: &HashMap<TxId, Arc<VerifiedTransaction>>,
+    by_id: &ProposalCandidates,
+    context: (ExecutionConfig, u64),
     index: &ProposalIndex,
     ineligible: &BTreeSet<TxId>,
     ready: &mut BTreeSet<TxId>,
@@ -1218,6 +1224,9 @@ fn refresh_ready_candidate(
     for (_, tx_id) in alternatives.range((nonce, TxId::ZERO)..=(nonce, TxId([u8::MAX; 32]))) {
         if !ineligible.contains(tx_id)
             && let Some(value) = by_id.get(tx_id)
+            && value.tx_id() == *tx_id
+            && value.sender() == sender
+            && proposal_candidate_valid(value, context)?
             && is_currently_executable(state, value)?
         {
             candidate = Some(*tx_id);
@@ -1229,6 +1238,18 @@ fn refresh_ready_candidate(
         ready_by_sender.insert(sender, tx_id);
     }
     Ok(())
+}
+
+fn proposal_candidate_valid(
+    candidate: &VerifiedTransaction,
+    (config, height): (ExecutionConfig, u64),
+) -> Result<bool, ExecutionError> {
+    if candidate.config() != config {
+        return Err(ExecutionError::CapabilityConfigMismatch);
+    }
+    Ok(candidate.transaction().unsigned.chain_id == config.chain_id
+        && candidate.canonical_len() <= config.max_tx_bytes as usize
+        && validate_transaction_lifetime(config, height, candidate.transaction()).is_ok())
 }
 
 fn is_currently_executable(

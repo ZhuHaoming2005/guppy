@@ -18,9 +18,9 @@ use std::{
 use std::time::Instant;
 
 use crate::{
-    AdmissionError, AdmissionLimits, AdmissionPool, AdmissionStatus, BatchLimits,
-    BoundedContentCache, ContentInsertError, LedgerBlockingError, LedgerHandle, LedgerWorker,
-    RestartBlocks, RestartReferences, TransactionVerifier, content_byte_bound,
+    AdmissionError, AdmissionLimits, AdmissionPool, AdmissionStatus, BoundedContentCache,
+    ContentInsertError, LedgerBlockingError, LedgerHandle, LedgerWorker, RestartBlocks,
+    RestartReferences, TransactionVerifier, content_byte_bound,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -224,6 +224,85 @@ struct ConsensusRuntime {
     failed: Arc<AtomicBool>,
     tasks: Mutex<Vec<RuntimeTask>>,
     stop_lock: tokio::sync::Mutex<()>,
+}
+
+pub(crate) struct RegisteredConsensusIngress {
+    coordinator: CoordinatorHandle,
+    consensus: Arc<ConsensusRuntime>,
+    pending_ingress: runtime_host::PendingIngress,
+}
+
+impl RegisteredConsensusIngress {
+    async fn submit(self, authenticated: AuthenticatedProtocol) -> Result<()> {
+        let consensus = &self.consensus;
+        let pending_ingress = &self.pending_ingress;
+        ensure!(
+            !consensus.failed.load(Ordering::Acquire),
+            "validator consensus input is fail-stopped"
+        );
+        let AuthenticatedProtocol {
+            message_id: authenticated_id,
+            message,
+            sidecar,
+        } = authenticated;
+        let ProtocolMessage {
+            message_id,
+            core,
+            payload_borsh,
+            auth_tag,
+        } = message;
+        ensure!(
+            message_id == authenticated_id,
+            "authenticated protocol message ID mismatch"
+        );
+        if let Some(sidecar) = sidecar {
+            self.coordinator.start_sidecar(
+                consensus.lifecycle_generation,
+                sidecar,
+                Some(pending_ingress.clone()),
+            );
+        }
+        require_applied(
+            submit_event_with_backpressure_registered(
+                &consensus.host,
+                external_event(
+                    consensus.lifecycle_generation,
+                    EngineEventBody::PeerMessage {
+                        sender: core.sender,
+                        message_id,
+                        core,
+                        payload_borsh,
+                        verified_auth_tag: auth_tag,
+                    },
+                ),
+                false,
+                pending_ingress,
+            )
+            .await?,
+            "remote protocol ingress",
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl runtime_transport::RegisteredProtocolIngress for RegisteredConsensusIngress {
+    async fn accept(
+        self: Box<Self>,
+        protocol: AuthenticatedProtocol,
+    ) -> std::result::Result<(), runtime_transport::PeerIngressError> {
+        self.submit(protocol).await.map_err(|error| {
+            if matches!(
+                error.downcast_ref::<runtime_host::HostError>(),
+                Some(runtime_host::HostError::IngressBackpressured)
+            ) {
+                runtime_transport::PeerIngressError::Retry
+            } else {
+                runtime_transport::PeerIngressError::Rejected(
+                    "registered protocol ingress rejected",
+                )
+            }
+        })
+    }
 }
 
 struct RuntimeFailure {
@@ -877,10 +956,7 @@ impl ValidatorRuntime {
         project_transaction_results(&retained, result)
     }
 
-    pub(crate) async fn submit_authenticated_protocol(
-        &self,
-        authenticated: AuthenticatedProtocol,
-    ) -> Result<()> {
+    pub(crate) async fn register_protocol_ingress(&self) -> Result<RegisteredConsensusIngress> {
         ensure!(
             accepts_protocol_ingress(self.coordinator.lifecycle())
                 || (self.coordinator.lifecycle() == Lifecycle::Asleep
@@ -900,47 +976,21 @@ impl ValidatorRuntime {
             "validator consensus input is fail-stopped"
         );
         let pending_ingress = consensus.host.begin_ingress()?;
-        let AuthenticatedProtocol {
-            message_id: authenticated_id,
-            message,
-            sidecar,
-        } = authenticated;
-        let ProtocolMessage {
-            message_id,
-            core,
-            payload_borsh,
-            auth_tag,
-        } = message;
-        ensure!(
-            message_id == authenticated_id,
-            "authenticated protocol message ID mismatch"
-        );
-        if let Some(sidecar) = sidecar {
-            self.coordinator.start_sidecar(
-                consensus.lifecycle_generation,
-                sidecar,
-                Some(pending_ingress.clone()),
-            );
-        }
-        require_applied(
-            submit_event_with_backpressure_registered(
-                &consensus.host,
-                external_event(
-                    consensus.lifecycle_generation,
-                    EngineEventBody::PeerMessage {
-                        sender: core.sender,
-                        message_id,
-                        core,
-                        payload_borsh,
-                        verified_auth_tag: auth_tag,
-                    },
-                ),
-                false,
-                &pending_ingress,
-            )
-            .await?,
-            "remote protocol ingress",
-        )
+        Ok(RegisteredConsensusIngress {
+            coordinator: self.coordinator.clone(),
+            consensus,
+            pending_ingress,
+        })
+    }
+
+    pub(crate) async fn submit_authenticated_protocol(
+        &self,
+        authenticated: AuthenticatedProtocol,
+    ) -> Result<()> {
+        self.register_protocol_ingress()
+            .await?
+            .submit(authenticated)
+            .await
     }
 
     pub(crate) async fn resolve_peer_request(

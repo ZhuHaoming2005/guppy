@@ -51,16 +51,21 @@ fn admission_is_atomic_bounded_and_duplicate_first() {
     assert_eq!(pool.len(), 2);
     assert_eq!(pool.resident_bytes(), accepted_bytes);
 
-    let selected = pool
-        .select_proposal_window(BatchLimits::new(1, usize::MAX), usize::MAX)
-        .into_batch();
-    assert_eq!(selected.len(), 1);
-    assert_eq!(pool.len(), 2);
-    let selected_id = selected.items()[0].tx_id();
+    let selected = pool.proposal_candidates();
+    assert_eq!(selected.len(), 2);
+    let transaction = selected.values().next().unwrap();
+    let selected_id = transaction.tx_id();
     assert_eq!(pool.remove_ids(&[selected_id]), 1);
     assert_eq!(pool.len(), 1);
-
-    assert_eq!(pool.resident_bytes(), accepted_bytes - selected.bytes());
+    assert_eq!(
+        selected.len(),
+        2,
+        "capture retains removed candidates for its parent"
+    );
+    assert_eq!(
+        pool.resident_bytes(),
+        accepted_bytes - transaction.canonical_len()
+    );
     assert!(pool.get_prepared(&selected_id).is_none());
 }
 
@@ -662,17 +667,8 @@ fn proposal_selection_and_retirement_preserve_deterministic_id_order() {
         .collect::<Vec<_>>();
     expected.sort_unstable();
 
-    let selected = pool
-        .select_proposal_window(BatchLimits::new(2, usize::MAX), usize::MAX)
-        .into_batch();
-    assert_eq!(
-        selected
-            .items()
-            .iter()
-            .map(|transaction| transaction.tx_id())
-            .collect::<Vec<_>>(),
-        expected[..2],
-    );
+    let selected = pool.proposal_candidates();
+    assert_eq!(selected.keys().copied().collect::<Vec<_>>(), expected);
 
     assert_eq!(pool.remove_ids(&expected[..2]), 2);
     assert_eq!(
@@ -739,16 +735,13 @@ fn proposal_snapshot_preserves_conflicting_alternatives_for_execution() {
         .collect::<Vec<_>>();
     conflicting_ids.sort_unstable();
 
-    let selected = pool
-        .select_proposal_window(BatchLimits::new(encoded.len(), usize::MAX), usize::MAX)
-        .into_batch();
+    let selected = pool.proposal_candidates();
     let conflict = pool
         .get_prepared(&conflicting_ids[0])
         .expect("conflicting candidate");
     let conflict_key = (conflict.sender(), conflict.transaction().unsigned.nonce);
     let selected_conflicts = selected
-        .items()
-        .iter()
+        .values()
         .filter(|transaction| {
             (
                 transaction.sender(),
@@ -760,184 +753,6 @@ fn proposal_snapshot_preserves_conflicting_alternatives_for_execution() {
     assert_eq!(selected_conflicts, conflicting_ids);
     assert_eq!(selected.len(), 5, "all bounded alternatives remain visible");
     assert_eq!(pool.len(), 5, "proposal selection is read-only");
-}
-
-#[test]
-fn proposal_window_obeys_expanded_item_and_byte_bounds() {
-    let encoded = canonical_transactions(8);
-    let transaction_bytes = encoded[0].len();
-    assert!(
-        encoded
-            .iter()
-            .all(|transaction| transaction.len() == transaction_bytes),
-        "fixture transactions must have equal charges"
-    );
-    let resident_bytes = encoded.iter().map(Vec::len).sum::<usize>();
-    let mut pool = admission_pool_with_candidates(
-        encoded.len(),
-        resident_bytes,
-        encoded.len(),
-        resident_bytes,
-        2,
-    );
-    admit(&mut pool, &encoded).expect("admit proposal candidates");
-
-    let selected =
-        pool.select_proposal_window(BatchLimits::new(2, transaction_bytes * 2), usize::MAX);
-
-    assert_eq!(
-        selected.inspected(),
-        4,
-        "inspection remains bounded by the block item limit times the candidate factor"
-    );
-    let selected = selected.into_batch();
-    assert_eq!(selected.len(), 4, "item window is block limit times two");
-    assert_eq!(
-        selected.bytes(),
-        transaction_bytes * 4,
-        "cloned bytes are block limit times two"
-    );
-    assert_eq!(
-        pool.len(),
-        encoded.len(),
-        "selection remains non-destructive"
-    );
-}
-
-#[test]
-fn proposal_window_inspection_cap_limits_capture_and_cursor_progress() {
-    let encoded = canonical_transactions(6);
-    let mut pool =
-        admission_pool_with_candidates(encoded.len(), 1_000_000, encoded.len(), 1_000_000, 3);
-    let mut expected = admit(&mut pool, &encoded)
-        .expect("admit proposal candidates")
-        .items
-        .into_iter()
-        .map(|outcome| outcome.tx_id)
-        .collect::<Vec<_>>();
-    expected.sort_unstable();
-
-    let first = pool.select_proposal_window(BatchLimits::new(2, usize::MAX), 2);
-    assert_eq!(
-        first.inspected(),
-        2,
-        "explicit cap wins over the expanded six-entry item budget"
-    );
-    assert_eq!(
-        first
-            .into_batch()
-            .items()
-            .iter()
-            .map(|transaction| transaction.tx_id())
-            .collect::<Vec<_>>(),
-        expected[..2]
-    );
-
-    let paused = pool.select_proposal_window(BatchLimits::new(2, usize::MAX), 0);
-    assert_eq!(paused.inspected(), 0);
-    assert!(paused.into_batch().is_empty());
-
-    let resumed = pool.select_proposal_window(BatchLimits::new(2, usize::MAX), 1);
-    assert_eq!(resumed.inspected(), 1);
-    assert_eq!(
-        resumed.into_batch().items()[0].tx_id(),
-        expected[2],
-        "a zero inspection cap must not advance the rotating cursor"
-    );
-}
-
-#[test]
-fn proposal_window_rotates_until_every_resident_candidate_is_seen() {
-    let encoded = canonical_transactions(5);
-    let mut pool =
-        admission_pool_with_candidates(encoded.len(), 1_000_000, encoded.len(), 1_000_000, 1);
-    let mut expected = admit(&mut pool, &encoded)
-        .expect("admit proposal candidates")
-        .items
-        .into_iter()
-        .map(|outcome| outcome.tx_id)
-        .collect::<Vec<_>>();
-    expected.sort_unstable();
-
-    let first = pool
-        .select_proposal_window(BatchLimits::new(2, usize::MAX), usize::MAX)
-        .into_batch();
-    let second = pool
-        .select_proposal_window(BatchLimits::new(2, usize::MAX), usize::MAX)
-        .into_batch();
-    let third = pool
-        .select_proposal_window(BatchLimits::new(2, usize::MAX), usize::MAX)
-        .into_batch();
-    let ids = |batch: &PreparedBatch| {
-        batch
-            .items()
-            .iter()
-            .map(|transaction| transaction.tx_id())
-            .collect::<Vec<_>>()
-    };
-
-    assert_eq!(ids(&first), expected[..2]);
-    assert_eq!(ids(&second), expected[2..4]);
-    assert_eq!(ids(&third), vec![expected[4], expected[0]]);
-}
-
-#[test]
-fn proposal_window_continues_after_the_cursor_entry_is_removed() {
-    let encoded = canonical_transactions(4);
-    let mut pool =
-        admission_pool_with_candidates(encoded.len(), 1_000_000, encoded.len(), 1_000_000, 1);
-    let mut expected = admit(&mut pool, &encoded)
-        .expect("admit proposal candidates")
-        .items
-        .into_iter()
-        .map(|outcome| outcome.tx_id)
-        .collect::<Vec<_>>();
-    expected.sort_unstable();
-
-    let first = pool
-        .select_proposal_window(BatchLimits::new(1, usize::MAX), usize::MAX)
-        .into_batch();
-    assert_eq!(first.items()[0].tx_id(), expected[0]);
-    assert_eq!(pool.remove_ids(&[expected[0]]), 1, "remove cursor entry");
-
-    let next = pool
-        .select_proposal_window(BatchLimits::new(1, usize::MAX), usize::MAX)
-        .into_batch();
-    assert_eq!(next.items()[0].tx_id(), expected[1]);
-}
-
-#[test]
-fn oversized_proposal_candidate_advances_cursor_without_scanning_the_pool() {
-    let encoded = canonical_transactions(4);
-    let mut pool =
-        admission_pool_with_candidates(encoded.len(), 1_000_000, encoded.len(), 1_000_000, 1);
-    let mut expected = admit(&mut pool, &encoded)
-        .expect("admit proposal candidates")
-        .items
-        .into_iter()
-        .map(|outcome| outcome.tx_id)
-        .collect::<Vec<_>>();
-    expected.sort_unstable();
-
-    let skipped = pool.select_proposal_window(BatchLimits::new(1, 1), usize::MAX);
-    assert_eq!(
-        skipped.inspected(),
-        1,
-        "an oversized candidate still counts as inspected"
-    );
-    assert!(
-        skipped.into_batch().is_empty(),
-        "candidate cannot fit the byte window"
-    );
-
-    let next = pool
-        .select_proposal_window(BatchLimits::new(1, usize::MAX), usize::MAX)
-        .into_batch();
-    assert_eq!(
-        next.items()[0].tx_id(),
-        expected[1],
-        "one oversized inspection advances exactly one position"
-    );
 }
 
 #[test]

@@ -60,6 +60,7 @@ pub(super) struct PeerRuntimeConfig {
     pub(super) boot_id: BootId,
     pub(super) connection_generation: AtomicU64,
     pub(super) codec: Arc<dyn ProtocolCodecProvider>,
+    pub(super) decode_slots: Arc<Semaphore>,
     pub(super) identity: Arc<runtime_transport::MtlsIdentityPem>,
     pub(super) routes: Arc<BTreeMap<NodeId, LoadedPeerRoute>>,
     pub(super) routes_by_tls_leaf: Arc<BTreeMap<Hash32, NodeId>>,
@@ -179,6 +180,10 @@ impl P2pNetwork {
             boot_id: crypto::generate_boot_id()?,
             connection_generation: AtomicU64::new(1),
             codec,
+            decode_slots: Arc::new(Semaphore::new(resources.runtime_workers.map_or_else(
+                || std::thread::available_parallelism().map_or(1, usize::from),
+                usize::from,
+            ))),
             identity: Arc::new(loaded.identity),
             routes: Arc::new(loaded.peers),
             routes_by_tls_leaf: Arc::new(loaded.peers_by_tls_leaf),
@@ -583,6 +588,7 @@ pub(super) async fn run_established(
             handshake: established,
             authenticator,
             codec: Arc::clone(&config.codec),
+            decode_slots: Arc::clone(&config.decode_slots),
             transaction_batch_limits: config.transaction_batch_limits,
             max_frame_bytes: config.max_frame_bytes,
             outbound_queue_bound: config.outbound_queue_bound,
@@ -605,6 +611,12 @@ pub(super) async fn run_established(
 
 #[async_trait]
 pub(super) trait NodeRuntimeIngress: Send + Sync {
+    async fn register_protocol(
+        &self,
+    ) -> Result<Option<Box<dyn runtime_transport::RegisteredProtocolIngress>>> {
+        Ok(None)
+    }
+
     fn is_live(&self) -> bool;
 
     async fn submit_authenticated_protocol(&self, protocol: AuthenticatedProtocol) -> Result<()>;
@@ -629,6 +641,18 @@ pub(super) struct ValidatorRuntimeIngress {
 
 #[async_trait]
 impl NodeRuntimeIngress for ValidatorRuntimeIngress {
+    async fn register_protocol(
+        &self,
+    ) -> Result<Option<Box<dyn runtime_transport::RegisteredProtocolIngress>>> {
+        let registration = self
+            .runtime
+            .upgrade()
+            .context("validator runtime stopped")?
+            .register_protocol_ingress()
+            .await?;
+        Ok(Some(Box::new(registration)))
+    }
+
     fn is_live(&self) -> bool {
         self.runtime.strong_count() > 0
     }
@@ -679,6 +703,18 @@ pub(super) struct NodePeerIngress {
 
 #[async_trait]
 impl PeerIngress for NodePeerIngress {
+    async fn register_protocol(
+        &self,
+    ) -> std::result::Result<
+        Option<Box<dyn runtime_transport::RegisteredProtocolIngress>>,
+        PeerIngressError,
+    > {
+        self.runtime
+            .register_protocol()
+            .await
+            .map_err(|_| PeerIngressError::Rejected("protocol ingress registration failed"))
+    }
+
     async fn accept(
         &self,
         remote_node_id: NodeId,

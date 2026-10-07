@@ -296,6 +296,7 @@ fn peer_config(
         },
     )]);
     Arc::new(PeerRuntimeConfig {
+        decode_slots: Arc::new(Semaphore::new(2)),
         local_node_id,
         genesis: Arc::clone(&fixture.genesis),
         signing_key,

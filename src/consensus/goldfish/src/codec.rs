@@ -369,11 +369,12 @@ impl ProtocolCodec for Codec {
     fn is_priority_payload(&self, kind: u16) -> bool {
         kind == crate::VOTE
     }
-    fn preferred_sidecar(
+    fn sidecar_policy(
         &self,
-        kind: u16,
+        core: &types::ProtocolMessageCore,
         bytes: &[u8],
-    ) -> Result<Option<ActionObjectRef>, CodecError> {
+    ) -> Result<consensus_api::SidecarPolicy, CodecError> {
+        let kind = core.payload_kind;
         // The caller has validated the complete payload. Block-bearing kinds
         // all start with their proposed block; avoid copying the historical view.
         let Some((&tag, mut fields)) = bytes.split_first() else {
@@ -383,13 +384,17 @@ impl ProtocolCodec for Codec {
             return Err(bad("Goldfish payload kind mismatch"));
         }
         if kind == crate::VOTE {
-            return Ok(None);
+            return Ok(consensus_api::SidecarPolicy::Omit);
         }
         if !matches!(kind, crate::PROPOSE | crate::PROPOSAL_PART | crate::BLOCK) {
             return Err(CodecError::UnknownPayload { kind });
         }
         let block = Block::deserialize(&mut fields).map_err(bad)?;
-        Ok(Some(ActionObjectRef {
+        // Forward protocol evidence unchanged; only its proposer pushes the body.
+        if block.proposer != core.sender {
+            return Ok(consensus_api::SidecarPolicy::Omit);
+        }
+        Ok(consensus_api::SidecarPolicy::Block(ActionObjectRef {
             object_kind: ActionObjectKind::RegularBlock,
             object_id: Hash32(block.value.block_id.0),
         }))

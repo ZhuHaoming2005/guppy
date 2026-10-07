@@ -119,7 +119,7 @@ fn parent(accounts: impl IntoIterator<Item = (Address32, AccountState)>) -> Pare
 }
 
 #[test]
-fn admission_index_snapshots_preserve_parent_specific_selection_and_window_bounds() {
+fn admission_snapshots_preserve_retained_forks_conflicts_and_expiry() {
     let sender = key(77);
     let recipient = key(78);
     let parent = parent([(
@@ -129,16 +129,12 @@ fn admission_index_snapshots_preserve_parent_specific_selection_and_window_bound
             next_nonce: Nonce(0),
         },
     )]);
-    let verifier = BatchVerifier::new(2, 16);
+    let verifier = BatchVerifier::new(2, 128);
     let candidates = verifier
         .verify_typed_batch(
             config(),
-            vec![
-                transfer(&sender, address(&sender), 1, 0),
-                transfer(&sender, address(&recipient), 2, 0),
-                transfer(&sender, address(&sender), 1, 1),
-                transfer(&sender, address(&sender), 1, 2),
-            ],
+            std::iter::once(transfer(&sender, address(&recipient), 2, 0))
+                .chain((0..72).map(|nonce| transfer(&sender, address(&sender), 1, nonce))),
         )
         .unwrap();
     let mut index = ProposalIndex::new();
@@ -150,7 +146,7 @@ fn admission_index_snapshots_preserve_parent_specific_selection_and_window_bound
     }
     let captured = index.clone();
     index.clear();
-    for nonce in 0..=2 {
+    for nonce in [0, 1, 64, 71, 72] {
         let mut fork = parent.clone();
         fork.state = parent
             .state
@@ -162,33 +158,36 @@ fn admission_index_snapshots_preserve_parent_specific_selection_and_window_bound
                 },
             )])
             .unwrap();
-        for window in [&candidates[..], &candidates[1..], &candidates[2..]] {
-            let regular = build_block_from_verified_allowing_empty_with_pool(
-                config(),
-                &fork,
-                window.iter().cloned(),
-                3,
-                1_000_000,
-                &verifier.execution_pool(),
-            )
-            .unwrap();
-            let indexed = build_block_from_indexed_verified_with_pool(
-                config(),
-                &fork,
-                window.iter().cloned(),
-                (3, 1_000_000),
-                true,
-                &verifier.execution_pool(),
-                &captured,
-            )
-            .unwrap();
-            assert_eq!(indexed, regular);
-            assert!(
-                indexed
-                    .transactions()
-                    .iter()
-                    .all(|tx| window.iter().any(|candidate| candidate.tx_id() == tx.tx_id))
-            );
+        for height in [0, 10] {
+            fork.height = height;
+            for window in [&candidates[..], &candidates[1..], &candidates[2..]] {
+                let regular = build_block_from_verified_allowing_empty_with_pool(
+                    config(),
+                    &fork,
+                    window.iter().cloned(),
+                    3,
+                    1_000_000,
+                    &verifier.execution_pool(),
+                )
+                .unwrap();
+                let indexed = build_block_from_indexed_verified_with_pool(
+                    config(),
+                    &fork,
+                    &window.iter().map(|tx| (tx.tx_id(), tx.clone())).collect(),
+                    (3, 1_000_000),
+                    true,
+                    &verifier.execution_pool(),
+                    &captured,
+                )
+                .unwrap();
+                assert_eq!(indexed, regular);
+                assert!(
+                    indexed
+                        .transactions()
+                        .iter()
+                        .all(|tx| window.iter().any(|candidate| candidate.tx_id() == tx.tx_id))
+                );
+            }
         }
     }
 }

@@ -5,18 +5,17 @@ use super::Instant;
 use super::{
     ActionObjectKind, ActionObjectRef, Address32, AdmissionFailure, AdmissionInstallResult,
     AdmissionReply, AdmissionResult, AdmissionStatus, Arc, AtomicU8, AvailableObject, BTreeSet,
-    BatchLimits, BlockId, BlockSyncResolvePlan, BlockValidationCapture, BlockValidationResult,
-    BlockValue, BytePermit, ContentInsertError, CoordinatorState, DecisionValue, DeliveryResult,
-    ExecutedBlock, ExecutionSnapshotResolvePlan, FinalizationAuthorization, FinalizationPlan,
-    FinalizationUpdate, FinalizedCursor, FinalizedDeliveryCursor, GenerationAdvance,
-    GossipRescanPage, Hash32, Head, HistoricalLedgerRange, Lifecycle, Nonce, Ordering, ParentStamp,
-    ParentState, PeerBlockPlan, PendingProtocolWrite, PreparedFinalization, PreparedPeerBlocks,
-    ProposalFollowup, ProposalPlan, ProposalResult, ProposalSweep, ProposalSweepKey,
-    ProtocolStateMutation, ProtocolWriteAuthorization, ProtocolWritePlan, RestartReferences,
-    Result, RuntimeSnapshot, SPECULATIVE_CACHE_FULL, SharedContentAttachment, SnapshotCodec,
-    SnapshotExportPlan, SnapshotExportResult, SnapshotInstallAuthorization, SnapshotInstallPlan,
-    SnapshotInstallStamp, StateSnapshot, SyncObjectSelector, SyncResolvePlan, TxId,
-    VerifiedTransaction, WorkSubject, block_value, delivered_slots, finalized_anchor,
+    BlockId, BlockSyncResolvePlan, BlockValidationCapture, BlockValidationResult, BlockValue,
+    BytePermit, ContentInsertError, CoordinatorState, DecisionValue, DeliveryResult, ExecutedBlock,
+    ExecutionSnapshotResolvePlan, FinalizationAuthorization, FinalizationPlan, FinalizationUpdate,
+    FinalizedCursor, FinalizedDeliveryCursor, GenerationAdvance, GossipRescanPage, Hash32, Head,
+    HistoricalLedgerRange, Lifecycle, Nonce, Ordering, ParentStamp, ParentState, PeerBlockPlan,
+    PendingProtocolWrite, PreparedFinalization, PreparedPeerBlocks, ProposalFollowup, ProposalPlan,
+    ProposalResult, ProtocolStateMutation, ProtocolWriteAuthorization, ProtocolWritePlan,
+    RestartReferences, Result, RuntimeSnapshot, SPECULATIVE_CACHE_FULL, SharedContentAttachment,
+    SnapshotCodec, SnapshotExportPlan, SnapshotExportResult, SnapshotInstallAuthorization,
+    SnapshotInstallPlan, SnapshotInstallStamp, StateSnapshot, SyncObjectSelector, SyncResolvePlan,
+    TxId, VerifiedTransaction, WorkSubject, block_value, delivered_slots, finalized_anchor,
     regular_block_ref,
 };
 use super::{ParentReplayCapture, ParentReplayPlan, RetainedBlock};
@@ -274,12 +273,10 @@ impl CoordinatorState {
         target_height: u64,
         max_tx_count: u32,
         max_block_bytes: u32,
-    ) -> Result<Option<ProposalPlan>, String> {
-        let Some(parent) = self.parent(parent_block_id) else {
-            return Ok(None);
-        };
+    ) -> Option<ProposalPlan> {
+        let parent = self.parent(parent_block_id)?;
         if parent.height.checked_add(1) != Some(target_height) {
-            return Ok(None);
+            return None;
         }
         #[cfg(feature = "performance")]
         let started_at = Instant::now();
@@ -289,61 +286,15 @@ impl CoordinatorState {
             parent_block_id = ?parent_block_id,
             "proposal construction started"
         );
-        let block_limits = BatchLimits::new(
-            usize::try_from(max_tx_count)
-                .map_err(|_| "proposal transaction limit exceeds this host".to_owned())?,
-            usize::try_from(max_block_bytes)
-                .map_err(|_| "proposal byte limit exceeds this host".to_owned())?,
-        );
         let parent_stamp = ParentStamp::from_parent(&parent);
-        let sweep_key = ProposalSweepKey {
-            lifecycle_generation,
-            parent_stamp,
-            target_height,
-            max_tx_count,
-            max_block_bytes,
-            finalized_cursor: self.cursor,
-        };
-        if self.proposal_sweep.is_none_or(|sweep| {
-            sweep.key != sweep_key || sweep.admission_epoch != self.accepted_admission_epoch
-        }) {
-            let sweep_id = self.next_proposal_sweep_id;
-            self.next_proposal_sweep_id = self.next_proposal_sweep_id.saturating_add(1);
-            self.proposal_sweep = Some(ProposalSweep {
-                id: sweep_id,
-                key: sweep_key,
-                admission_epoch: self.accepted_admission_epoch,
-                remaining: self.pool.len(),
-            });
-        }
-        let sweep = self
-            .proposal_sweep
-            .expect("proposal sweep was initialized for this capture");
-        let inspection_cap = sweep.remaining.min(self.pool.len());
-        self.proposal_sweep
-            .as_mut()
-            .expect("proposal sweep remains active during capture")
-            .remaining = inspection_cap;
-        let selected = self
-            .pool
-            .select_proposal_window(block_limits, inspection_cap);
-        let inspected = selected.inspected();
-        self.proposal_sweep
-            .as_mut()
-            .expect("proposal sweep remains active during capture")
-            .remaining = inspection_cap.saturating_sub(inspected);
         let captured_pool_len = self.pool.len();
-        let selected = selected.into_batch();
         let followup = ProposalFollowup {
-            sweep_id: sweep.id,
-            key: sweep.key,
+            lifecycle_generation,
+            finalized_cursor: self.cursor,
             admission_epoch: self.accepted_admission_epoch,
-            continue_sweep: self
-                .proposal_sweep
-                .is_some_and(|active| active.id == sweep.id && active.remaining > 0),
             more_resident_after_ready: false,
         };
-        Ok(Some(ProposalPlan {
+        Some(ProposalPlan {
             _parent_execution: self.speculative.get(&parent.block_id).cloned(),
             node_id: self.node_id,
             lifecycle_generation,
@@ -354,7 +305,7 @@ impl CoordinatorState {
             max_block_bytes,
             allow_empty: self.allow_empty_proposals,
             execution: self.execution,
-            candidates: selected.into_items(),
+            candidates: self.pool.proposal_candidates(),
             candidate_index: self.pool.proposal_index(),
             followup,
             captured_pool_len,
@@ -362,7 +313,7 @@ impl CoordinatorState {
             pending_transactions: u64::try_from(self.pool.len()).unwrap_or(u64::MAX),
             #[cfg(feature = "performance")]
             started_at,
-        }))
+        })
     }
 
     pub(super) fn install_proposal(
@@ -414,7 +365,6 @@ impl CoordinatorState {
             transactions = transaction_count,
             "proposal construction completed"
         );
-        self.proposal_sweep = None;
         let mut followup = plan.followup;
         followup.more_resident_after_ready =
             transaction_count > 0 && plan.captured_pool_len > transaction_count;
@@ -464,51 +414,18 @@ impl CoordinatorState {
     }
 
     pub(super) fn proposal_followup(&mut self, followup: ProposalFollowup) -> Option<TxId> {
-        if self.lifecycle_generation != followup.key.lifecycle_generation {
+        if self.lifecycle_generation != followup.lifecycle_generation {
             return None;
         }
-
-        let admission_changed = self.accepted_admission_epoch != followup.admission_epoch;
-        let finalized_state_changed = self.cursor != followup.key.finalized_cursor;
-        if admission_changed || finalized_state_changed || followup.more_resident_after_ready {
-            self.proposal_sweep = None;
+        // One snapshot covers all resident senders. Retry only after actual
+        // admission/finalization progress or a successful build with more work.
+        if self.accepted_admission_epoch != followup.admission_epoch
+            || self.cursor != followup.finalized_cursor
+            || followup.more_resident_after_ready
+        {
             return self.next_pending();
         }
-        if !followup.continue_sweep {
-            return None;
-        }
-
-        let sweep = self.proposal_sweep?;
-        if sweep.id != followup.sweep_id
-            || sweep.key != followup.key
-            || sweep.admission_epoch != followup.admission_epoch
-            || sweep.remaining == 0
-        {
-            return None;
-        }
-        let block_id = followup.key.parent_stamp.block_id;
-        let parent_stamp = if block_id == self.finalized_parent.block_id {
-            Some(ParentStamp::from_parent(&self.finalized_parent))
-        } else {
-            self.retained_blocks
-                .get(&block_id)
-                .map(|block| ParentStamp {
-                    block_id,
-                    height: block.value.height,
-                    state_root: block.state_root,
-                })
-        };
-        let Some(parent_stamp) = parent_stamp else {
-            self.proposal_sweep = None;
-            return None;
-        };
-        if followup.key.parent_stamp != parent_stamp
-            || parent_stamp.height.checked_add(1) != Some(followup.key.target_height)
-        {
-            self.proposal_sweep = None;
-            return None;
-        }
-        self.next_pending()
+        None
     }
 
     pub(super) fn parent(&self, block_id: BlockId) -> Option<ParentState> {
@@ -1297,7 +1214,6 @@ impl CoordinatorState {
         }
         self.speculative.clear();
         self.retained_blocks.clear();
-        self.proposal_sweep = None;
         self.finalized_parent = ParentState {
             block_id: authorization.target.block_id,
             height: authorization.target.height,
@@ -1528,7 +1444,6 @@ impl CoordinatorState {
         // during sleep could permanently pin cache entries with no live owner.
         self.content.retire_all_leases();
         self.lifecycle_generation = generation;
-        self.proposal_sweep = None;
         Ok(GenerationAdvance::Advanced(generation))
     }
 

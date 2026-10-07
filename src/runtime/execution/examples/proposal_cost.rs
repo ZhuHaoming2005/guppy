@@ -141,12 +141,16 @@ fn probe(
         candidates.len(),
         index_started.elapsed().as_secs_f64() * 1000.0
     );
+    let snapshot = candidates
+        .iter()
+        .map(|tx| (tx.tx_id(), tx.clone()))
+        .collect();
     for repeat in 0..=repeats {
         let start = Instant::now();
         let block = build_block_from_indexed_verified_with_pool(
             config,
             &parent,
-            candidates.iter().cloned(),
+            &snapshot,
             (size, config.max_block_bytes),
             false,
             &pool,

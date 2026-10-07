@@ -21,10 +21,8 @@ mod speculative;
 
 pub(crate) use adapter::TransactionVerifier;
 #[cfg(test)]
-pub(crate) use admission::{AdmissionBatchOutcome, PreparedBatch};
-pub(crate) use admission::{
-    AdmissionError, AdmissionLimits, AdmissionPool, AdmissionStatus, BatchLimits,
-};
+pub(crate) use admission::AdmissionBatchOutcome;
+pub(crate) use admission::{AdmissionError, AdmissionLimits, AdmissionPool, AdmissionStatus};
 pub(crate) use content::{BoundedContentCache, ContentInsertError, content_byte_bound};
 pub(crate) use gossip::{
     GossipBatch, GossipCoalescer, GossipConfig, GossipDisposition, GossipError, GossipRetryCursor,

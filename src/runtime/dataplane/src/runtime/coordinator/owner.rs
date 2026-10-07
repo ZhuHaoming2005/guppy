@@ -53,17 +53,15 @@ pub(crate) async fn run_coordinator(
                 max_block_bytes,
                 reply,
             } => {
-                let result = state
-                    .ensure_generation(lifecycle_generation)
-                    .and_then(|()| {
-                        state.capture_proposal(
-                            lifecycle_generation,
-                            parent_block_id,
-                            target_height,
-                            max_tx_count,
-                            max_block_bytes,
-                        )
-                    });
+                let result = state.ensure_generation(lifecycle_generation).map(|()| {
+                    state.capture_proposal(
+                        lifecycle_generation,
+                        parent_block_id,
+                        target_height,
+                        max_tx_count,
+                        max_block_bytes,
+                    )
+                });
                 respond(reply, result);
             }
             CoordinatorCommand::InstallProposal {

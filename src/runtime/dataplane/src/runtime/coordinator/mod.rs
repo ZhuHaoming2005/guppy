@@ -9,8 +9,8 @@ use super::PerformanceMetrics;
 use super::{
     ADMISSION_QUEUE_CAPACITY, ActionObjectKind, ActionObjectRef, Address32, AdmissionError,
     AdmissionFailure, AdmissionLimits, AdmissionPool, AdmissionReply, AdmissionResult,
-    AdmissionStatus, Arc, AtomicU8, AtomicUsize, AvailableObject, BTreeMap, BTreeSet, BatchLimits,
-    BlockId, BlockValue, BorshDeserialize, BorshSerialize, BoundedContentCache,
+    AdmissionStatus, Arc, AtomicU8, AtomicUsize, AvailableObject, BTreeMap, BTreeSet, BlockId,
+    BlockValue, BorshDeserialize, BorshSerialize, BoundedContentCache,
     COMPACT_CHAIN_RESPONSE_BASE_BYTES, COORDINATOR_QUEUE_CAPACITY, COORDINATOR_SNAPSHOT_TIMEOUT,
     ChainId, ChangedAccount, CheckpointSnapshotRecord, CheckpointStateInstall,
     ClientNativeProofPolicy, CompactChainBlock, ContentInsertError, DecisionEvidence,
@@ -486,29 +486,10 @@ pub(super) struct ParentReplayPlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ProposalSweepKey {
-    pub(super) lifecycle_generation: u64,
-    pub(super) parent_stamp: ParentStamp,
-    pub(super) target_height: u64,
-    pub(super) max_tx_count: u32,
-    pub(super) max_block_bytes: u32,
-    pub(super) finalized_cursor: FinalizedCursor,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ProposalSweep {
-    pub(super) id: u64,
-    pub(super) key: ProposalSweepKey,
-    pub(super) admission_epoch: u64,
-    pub(super) remaining: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ProposalFollowup {
-    pub(super) sweep_id: u64,
-    pub(super) key: ProposalSweepKey,
+    pub(super) lifecycle_generation: u64,
+    pub(super) finalized_cursor: FinalizedCursor,
     pub(super) admission_epoch: u64,
-    pub(super) continue_sweep: bool,
     pub(super) more_resident_after_ready: bool,
 }
 
@@ -523,7 +504,7 @@ pub(super) struct ProposalPlan {
     pub(super) max_block_bytes: u32,
     pub(super) allow_empty: bool,
     pub(super) execution: ExecutionConfig,
-    pub(super) candidates: Vec<Arc<VerifiedTransaction>>,
+    pub(super) candidates: execution::ProposalCandidates,
     pub(super) candidate_index: execution::ProposalIndex,
     pub(super) followup: ProposalFollowup,
     pub(super) captured_pool_len: usize,
@@ -1105,8 +1086,6 @@ pub(super) struct CoordinatorState {
     finalized_parent: ParentState,
     genesis_parent: ParentState,
     accepted_admission_epoch: u64,
-    next_proposal_sweep_id: u64,
-    proposal_sweep: Option<ProposalSweep>,
     speculative: BTreeMap<BlockId, Arc<ExecutedBlock>>,
     retained_blocks: BTreeMap<BlockId, RetainedBlock>,
     restart_blocks: RestartBlocks,
@@ -1514,8 +1493,6 @@ pub(super) fn spawn_coordinator_with_fatal(
         finalized_parent,
         genesis_parent,
         accepted_admission_epoch: 0,
-        next_proposal_sweep_id: 1,
-        proposal_sweep: None,
         speculative: BTreeMap::new(),
         retained_blocks,
         restart_blocks: RestartBlocks::new(restart_references, persisted),

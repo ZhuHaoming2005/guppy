@@ -70,8 +70,20 @@ or changes to protocol forwarding.
 Broadcast recipients share canonical core/payload allocations and one asynchronous
 sidecar lookup. Codec metadata reserves SEND capacity and independent FIFO write
 turns for Guppy VOTE/READY and Goldfish VOTE; consensus coordinates are unchanged.
-Goldfish attaches the proposal's current application block rather than a sorted
-historical reference.
+Goldfish pushes the current application block only from its proposer; forwarding
+keeps all protocol evidence but omits the body. A bounded FIFO hint suppresses
+repeated pushes of the same block to the same peer and lifecycle generation,
+including proposal parts. These hints record attempts, not possession: SYNC still
+serves missing bodies after loss, eviction or reconnect. Content leases and full
+block validation remain mandatory.
+
+Established-session authentication and codec work run on blocking workers behind
+a node-wide semaphore, limited by `resources.runtime_workers` (or available CPUs).
+Each session awaits one frame at a time; running jobs retain their permits even
+when a session is cancelled. A complete protocol frame (or final fragment) reserves
+its host arrival timestamp before waiting for CPU. That exact host/generation
+reservation survives dispatch and sidecar preparation; rejected or cancelled
+inputs release it. Consensus engines, timers and the TLS writer stay on Tokio.
 
 `resources.network` accepts `gossip_window` (default 4), `gossip_batch_bytes`
 (131072), and `gossip_flush_micros` (1000; zero flushes immediately). Window size
@@ -132,11 +144,14 @@ are bound to one plan and merged in address order before producing a snapshot.
 Backed state updates remain serial and persist once after computation. Coordinator
 generation, authorization and parent checks still govern installation.
 
-Admission incrementally maintains an immutable sender/nonce/transaction-ID index.
-Proposal captures share its metadata and retain only the bounded candidate window's
-transaction bodies. Each build reads its own parent's nonces and balances to select
-the ready frontier; future and consumed nonce entries remain available to other
-parents. Candidate capabilities, byte limits and parent validation still apply.
+Admission incrementally maintains persistent transaction and sender/nonce indexes.
+Proposal capture shares both snapshots without walking the resident pool. The
+execution worker reads its own parent's accounts and seeks each sender's current
+nonce, refreshing affected senders as execution advances. It does not copy retained
+transaction bodies or rebuild a full-pool lookup table. Future and consumed nonce
+entries remain available to other parents. Admission item/byte limits bound the
+snapshots; capability, lifetime, block-byte and parent checks still apply. Exhausted
+candidates wait for admission/finalization progress instead of rescanning windows.
 Batch account reads traverse shared Patricia prefixes once. Proposals capture sender
 accounts and read other recipients on demand. Validation captures all accessed
 accounts into contiguous slots for its own parent; workers read immutable waves

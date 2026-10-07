@@ -92,18 +92,27 @@ fn proposal_sidecar_selects_the_current_block_before_sorted_historical_refs() {
         .authentication
         .sign_proposal(&keys[0], block, vec![Piece::Block(historical)])
         .unwrap();
-    let bytes = borsh::to_vec(&WirePayload::Propose(proposal)).unwrap();
+    let payload = WirePayload::Propose(proposal);
+    let EngineEventBody::PeerMessage { mut core, .. } = peer_payload(&bundle, payload.clone(), 1)
+    else {
+        unreachable!()
+    };
+    let bytes = borsh::to_vec(&payload).unwrap();
     assert_eq!(
         codec.extract_object_refs(PROPOSE, &bytes).unwrap()[0].object_id,
         Hash32([1; 32])
     );
     assert_eq!(
-        codec
-            .preferred_sidecar(PROPOSE, &bytes)
-            .unwrap()
-            .unwrap()
-            .object_id,
-        Hash32([9; 32])
+        codec.sidecar_policy(&core, &bytes).unwrap(),
+        consensus_api::SidecarPolicy::Block(types::ActionObjectRef {
+            object_kind: types::ActionObjectKind::RegularBlock,
+            object_id: Hash32([9; 32]),
+        })
+    );
+    core.sender = NodeId(2);
+    assert_eq!(
+        codec.sidecar_policy(&core, &bytes).unwrap(),
+        consensus_api::SidecarPolicy::Omit
     );
 }
 

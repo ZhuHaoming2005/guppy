@@ -169,14 +169,56 @@ impl RemotePeerSender {
     }
 }
 
+struct OffRuntimeCodec(std::thread::ThreadId);
+
+impl ProtocolCodecProvider for OffRuntimeCodec {
+    fn codec(&self) -> &dyn ProtocolCodec {
+        assert_ne!(
+            std::thread::current().id(),
+            self.0,
+            "codec must not run on the Tokio network thread"
+        );
+        &TestCodec
+    }
+}
+
 struct TestPeerIngress {
     sender: tokio::sync::mpsc::Sender<(NodeId, InboundEvent)>,
 }
 
 struct BlockingCandidateIngress {
+    registration_entered: Arc<tokio::sync::Notify>,
+    registrations: Arc<AtomicUsize>,
     sender: tokio::sync::mpsc::Sender<(NodeId, InboundEvent)>,
     candidate_entered: Arc<tokio::sync::Notify>,
     candidate_release: Arc<tokio::sync::Semaphore>,
+}
+
+struct TestRegisteredIngress {
+    sender: tokio::sync::mpsc::Sender<(NodeId, InboundEvent)>,
+    registrations: Arc<AtomicUsize>,
+}
+
+impl Drop for TestRegisteredIngress {
+    fn drop(&mut self) {
+        self.registrations.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl RegisteredProtocolIngress for TestRegisteredIngress {
+    async fn accept(
+        self: Box<Self>,
+        protocol: AuthenticatedProtocol,
+    ) -> Result<(), PeerIngressError> {
+        self.sender
+            .send((
+                protocol.message.core.sender,
+                InboundEvent::Protocol(protocol),
+            ))
+            .await
+            .map_err(|_| PeerIngressError::Rejected("test receiver closed"))
+    }
 }
 
 struct BlockingProtocolIngress {
@@ -214,12 +256,28 @@ impl PeerIngress for TestPeerIngress {
 
 #[async_trait::async_trait]
 impl PeerIngress for BlockingCandidateIngress {
+    async fn register_protocol(
+        &self,
+    ) -> Result<Option<Box<dyn RegisteredProtocolIngress>>, PeerIngressError> {
+        self.registrations.fetch_add(1, Ordering::SeqCst);
+        self.registration_entered.notify_one();
+        Ok(Some(Box::new(TestRegisteredIngress {
+            sender: self.sender.clone(),
+            registrations: Arc::clone(&self.registrations),
+        })))
+    }
+
     async fn accept(
         &self,
         remote_node_id: NodeId,
         _: SessionId,
         event: InboundEvent,
     ) -> Result<(), PeerIngressError> {
+        assert_eq!(
+            self.registrations.load(Ordering::SeqCst),
+            0,
+            "non-protocol dispatch must not retain the consensus ingress barrier"
+        );
         if matches!(event, InboundEvent::TransactionCandidates(_)) {
             self.candidate_entered.notify_one();
             self.candidate_release
@@ -717,6 +775,7 @@ async fn abort_before_first_poll_closes_all_frame_write_receipts() {
     let handle = spawn_peer_session(
         transport,
         PeerSessionConfig {
+            decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             genesis: Arc::clone(&fixture.genesis),
             handshake,
             authenticator,
@@ -778,7 +837,11 @@ async fn abort_before_first_poll_closes_all_frame_write_receipts() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
-    let fixture = fixture();
+    let mut fixture = fixture();
+    Arc::make_mut(&mut fixture.genesis)
+        .genesis
+        .consensus_critical_limits
+        .max_sync_chunk_bytes = 32 * 1024;
     let pki = generate_localhost_mtls_pki(2).expect("ephemeral TLS identities");
     let dialer_identity = tls_identity(&pki, 0);
     let acceptor_identity = tls_identity(&pki, 1);
@@ -864,6 +927,7 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
     let dial_handle = spawn_peer_session(
         dial_transport,
         PeerSessionConfig {
+            decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             genesis: Arc::clone(&fixture.genesis),
             handshake: dial_handshake,
             authenticator: dial_auth,
@@ -879,13 +943,18 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
         }),
     )
     .unwrap();
+    let registration_entered = Arc::new(tokio::sync::Notify::new());
+    let registrations = Arc::new(AtomicUsize::new(0));
+    let decode_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let paused_decoder = decode_slots.acquire().await.unwrap();
     let accept_handle = spawn_peer_session(
         accept_transport,
         PeerSessionConfig {
+            decode_slots: Arc::clone(&decode_slots),
             genesis: Arc::clone(&fixture.genesis),
             handshake: accept_handshake,
             authenticator: accept_auth,
-            codec: Arc::new(TestCodec),
+            codec: Arc::new(OffRuntimeCodec(std::thread::current().id())),
             transaction_batch_limits: batch_limits,
             max_frame_bytes,
             outbound_queue_bound: 4,
@@ -893,6 +962,8 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
             startup_ignore: StartupIgnore::default(),
         },
         Arc::new(BlockingCandidateIngress {
+            registration_entered: Arc::clone(&registration_entered),
+            registrations: Arc::clone(&registrations),
             sender: accept_events,
             candidate_entered: Arc::clone(&candidate_entered),
             candidate_release: Arc::clone(&candidate_release),
@@ -909,10 +980,20 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
             b"payload".to_vec(),
         )
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), registration_entered.notified())
+        .await
+        .expect("arrival must be registered before waiting for CPU");
+    assert_eq!(registrations.load(Ordering::SeqCst), 1);
+    assert!(
+        accept_rx.try_recv().is_err(),
+        "unverified input must not be dispatched"
+    );
+    drop(paused_decoder);
     let (peer, event) = tokio::time::timeout(std::time::Duration::from_secs(1), accept_rx.recv())
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(registrations.load(Ordering::SeqCst), 0);
     assert_eq!(peer, NodeId(1));
     assert!(matches!(event, InboundEvent::Protocol(_)));
     let (_, acknowledgement) =
@@ -969,6 +1050,24 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
             .expect("failed SYNC build must not leave a receipt token behind")
             .expect("sync frame reached TLS writer");
     }
+
+    let mut scope = sync_cancel(&fixture).scope;
+    scope.requester = NodeId(2);
+    scope.responder = NodeId(1);
+    let large_sync = SyncEvent::Chunk(types::SyncChunk {
+        scope,
+        manifest_id: Hash32([61; 32]),
+        object_id: Hash32([62; 32]),
+        chunk_index: 0,
+        chunk_hash: crypto::sync_chunk_hash(Hash32([62; 32]), 0, &vec![7; 20 * 1024]).unwrap(),
+        chunk_bytes: vec![7; 20 * 1024],
+    });
+    dial_handle.sender().try_send_sync(&large_sync).unwrap();
+    let (_, event) = tokio::time::timeout(Duration::from_secs(1), accept_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event, InboundEvent::Sync(large_sync));
 
     let blocked_batches = [
         b"candidate-one".as_slice(),
@@ -1075,6 +1174,22 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
     .await
     .expect("local writer completion watermark");
 
+    let paused_decoder = decode_slots.acquire().await.unwrap();
+    dial_handle
+        .sender()
+        .test_send_protocol(
+            &protocol_core(&fixture, AuthKind::Ed25519),
+            b"payload".to_vec(),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while registrations.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("queued verification owns an ingress registration");
+    assert!(accept_rx.try_recv().is_err());
     let unwritten_sync = dial_handle
         .sender()
         .try_send_sync(&sync)
@@ -1101,6 +1216,12 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
     let _ = tokio::time::timeout(Duration::from_secs(1), accept_handle.wait())
         .await
         .expect("aborted accept session join timeout");
+    assert_eq!(
+        registrations.load(Ordering::SeqCst),
+        0,
+        "cancellation releases ingress"
+    );
+    drop(paused_decoder);
 }
 
 #[tokio::test]
@@ -1196,6 +1317,7 @@ async fn protocol_dispatch_preserves_wire_fifo_and_cancels_at_its_bound() {
     let dial_handle = spawn_peer_session(
         dial_transport,
         PeerSessionConfig {
+            decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             genesis: Arc::clone(&fixture.genesis),
             handshake: dial_handshake,
             authenticator: dial_auth,
@@ -1214,6 +1336,7 @@ async fn protocol_dispatch_preserves_wire_fifo_and_cancels_at_its_bound() {
     let accept_handle = spawn_peer_session(
         accept_transport,
         PeerSessionConfig {
+            decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             genesis: Arc::clone(&fixture.genesis),
             handshake: accept_handshake,
             authenticator: accept_auth,
@@ -1429,6 +1552,7 @@ async fn smaller_receiver_window_drains_monotonic_ack_chunks_across_reconnects()
         let dial_handle = spawn_peer_session(
             dial_transport,
             PeerSessionConfig {
+                decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 genesis: Arc::clone(&fixture.genesis),
                 handshake: dial_handshake,
                 authenticator: dial_auth,
@@ -1447,6 +1571,7 @@ async fn smaller_receiver_window_drains_monotonic_ack_chunks_across_reconnects()
         let accept_handle = spawn_peer_session(
             accept_transport,
             PeerSessionConfig {
+                decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 genesis: Arc::clone(&fixture.genesis),
                 handshake: accept_handshake,
                 authenticator: accept_auth,

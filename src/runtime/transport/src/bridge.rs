@@ -47,7 +47,7 @@ struct ProtocolDispatchQueue {
 struct ProtocolDispatchState {
     closed: bool,
     resident: usize,
-    waiting: VecDeque<InboundEvent>,
+    waiting: VecDeque<(InboundEvent, Option<Box<dyn RegisteredProtocolIngress>>)>,
 }
 
 impl ProtocolDispatchQueue {
@@ -60,7 +60,11 @@ impl ProtocolDispatchQueue {
         }
     }
 
-    fn try_push(&self, event: InboundEvent) -> Result<(), TransportError> {
+    fn try_push(
+        &self,
+        event: InboundEvent,
+        registration: Option<Box<dyn RegisteredProtocolIngress>>,
+    ) -> Result<(), TransportError> {
         let mut state = self
             .state
             .lock()
@@ -71,14 +75,16 @@ impl ProtocolDispatchQueue {
         if state.resident == self.capacity {
             return Err(TransportError::QueueFull);
         }
-        state.waiting.push_back(event);
+        state.waiting.push_back((event, registration));
         state.resident += 1;
         drop(state);
         self.ready.notify_one();
         Ok(())
     }
 
-    async fn pop_ready(&self) -> Option<InboundEvent> {
+    async fn pop_ready(
+        &self,
+    ) -> Option<(InboundEvent, Option<Box<dyn RegisteredProtocolIngress>>)> {
         loop {
             let notified = self.ready.notified();
             tokio::pin!(notified);
@@ -131,31 +137,34 @@ mod protocol_dispatch_tests {
         let dispatch = Arc::new(ProtocolDispatchQueue::new(4));
         for index in 1..=4 {
             dispatch
-                .try_push(InboundEvent::Control(ControlEvent::Ping(types::Ping {
-                    nonce: index,
-                })))
+                .try_push(
+                    InboundEvent::Control(ControlEvent::Ping(types::Ping { nonce: index })),
+                    None,
+                )
                 .unwrap();
         }
-        let first = dispatch.pop_ready().await.unwrap();
+        let (first, _) = dispatch.pop_ready().await.unwrap();
         assert!(matches!(
             first,
             InboundEvent::Control(ControlEvent::Ping(types::Ping { nonce: 1 }))
         ));
         assert!(matches!(
-            dispatch.try_push(InboundEvent::Control(ControlEvent::Ping(types::Ping {
-                nonce: 5
-            })),),
+            dispatch.try_push(
+                InboundEvent::Control(ControlEvent::Ping(types::Ping { nonce: 5 })),
+                None
+            ),
             Err(TransportError::QueueFull)
         ));
         dispatch.complete();
         dispatch
-            .try_push(InboundEvent::Control(ControlEvent::Ping(types::Ping {
-                nonce: 5,
-            })))
+            .try_push(
+                InboundEvent::Control(ControlEvent::Ping(types::Ping { nonce: 5 })),
+                None,
+            )
             .unwrap();
         for expected in 2..=5 {
             assert!(matches!(
-                dispatch.pop_ready().await.unwrap(),
+                dispatch.pop_ready().await.unwrap().0,
                 InboundEvent::Control(ControlEvent::Ping(types::Ping { nonce }))
                     if nonce == expected
             ));
@@ -182,6 +191,19 @@ where
     }
 }
 
+/// Owns the host's arrival timestamp and ingress barrier until verified dispatch.
+/// Dropping a rejected, cancelled or stale frame releases the reservation.
+#[async_trait]
+pub trait RegisteredProtocolIngress: Send {
+    /// Submits only after transport authentication and strict codec validation.
+    /// # Errors
+    /// Returns retry feedback or a terminal host rejection.
+    async fn accept(
+        self: Box<Self>,
+        protocol: crate::AuthenticatedProtocol,
+    ) -> Result<(), PeerIngressError>;
+}
+
 /// A bounded host-facing sink for fully validated established-session input.
 ///
 /// Implementations normally route protocol input to the consensus host and
@@ -190,6 +212,16 @@ where
 /// rejections and protocol dispatch saturation are terminal for the session.
 #[async_trait]
 pub trait PeerIngress: Send + Sync + 'static {
+    /// Reserves arrival before a complete frame waits for CPU verification.
+    /// Transport-only sinks may omit a host ingress barrier.
+    /// # Errors
+    /// Rejects input if its host cannot reserve the current lifecycle.
+    async fn register_protocol(
+        &self,
+    ) -> Result<Option<Box<dyn RegisteredProtocolIngress>>, PeerIngressError> {
+        Ok(None)
+    }
+
     /// Accepts one authenticated event. Protocol input and transaction
     /// candidates use separate FIFOs, while control and synchronization stay
     /// ordered on the reader without waiting for either.
@@ -223,6 +255,8 @@ pub struct PeerSessionConfig {
     pub authenticator: SessionAuthenticator,
     /// Selected protocol's strict opaque codec.
     pub codec: Arc<dyn ProtocolCodecProvider>,
+    /// Node-wide CPU bound, shared across sessions and retained by running jobs.
+    pub decode_slots: Arc<tokio::sync::Semaphore>,
     /// Transaction coalescing limits.
     pub transaction_batch_limits: TransactionBatchLimits,
     /// Maximum complete frame bytes enforced by the TLS adapter.
@@ -734,7 +768,7 @@ pub fn spawn_peer_session(
     }
     let remote_node_id = config.handshake.remote_node_id;
     let session_id = config.handshake.session_id;
-    let mut session = EstablishedSession::new(
+    let session = EstablishedSession::new(
         Arc::clone(&config.genesis),
         config.handshake,
         config.authenticator.clone(),
@@ -802,9 +836,19 @@ pub fn spawn_peer_session(
         let candidate_startup_ignore = startup_ignore.clone();
         let candidate_response_sender = response_sender.clone();
         let protocol_response_sender = response_sender.clone();
+        let candidate_decode_slots = Arc::clone(&config.decode_slots);
         let candidate_loop = async move {
             while let Some(candidates) = candidate_receiver.recv().await {
-                let event = candidates.decode()?;
+                let permit = Arc::clone(&candidate_decode_slots)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| TransportError::QueueClosed)?;
+                let event = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    candidates.decode()
+                })
+                .await
+                .map_err(|_| TransportError::Domain("candidate decoder task"))??;
                 match candidate_startup_ignore.apply(&event, &candidate_response_sender)? {
                     StartupIgnoreDecision::Forward => {
                         candidate_ingress
@@ -825,15 +869,22 @@ pub fn spawn_peer_session(
         };
         let dispatch = Arc::clone(&protocol_dispatch);
         let protocol_loop = async move {
-            while let Some(event) = dispatch.pop_ready().await {
+            while let Some((event, registration)) = dispatch.pop_ready().await {
                 let InboundEvent::Protocol(protocol) = &event else {
                     return Err(TransportError::Domain("protocol dispatch event"));
                 };
                 let message_id = Hash32(protocol.message_id.0);
-                let retry = match protocol_ingress
-                    .accept(remote_node_id, session_id, event)
-                    .await
-                {
+                let admitted = if let Some(registration) = registration {
+                    let InboundEvent::Protocol(protocol) = event else {
+                        unreachable!()
+                    };
+                    registration.accept(protocol).await
+                } else {
+                    protocol_ingress
+                        .accept(remote_node_id, session_id, event)
+                        .await
+                };
+                let retry = match admitted {
                     Ok(()) => false,
                     Err(PeerIngressError::Retry) => true,
                     Err(PeerIngressError::Rejected(_)) => {
@@ -851,14 +902,63 @@ pub fn spawn_peer_session(
             Ok::<(), TransportError>(())
         };
         let reader_loop = async {
+            let mut session = Some(session);
             let mut frames_since_yield = 0_u8;
             loop {
                 let frame = reader
                     .recv_connection_frame(ConnectionPhase::Established, frame_limits)
                     .await?
                     .ok_or(TransportError::IoClosed)?;
-                let accepted =
-                    session.accept_inbound_deferred_candidates(frame, config.codec.codec())?;
+                // A final fragment can contain a protocol body; reserve before
+                // reassembly/verification and release immediately for other kinds.
+                let complete = match frame.body.as_ref() {
+                    Some(wire::ConnectionBody::Session(frame)) => match frame.body.as_ref() {
+                        Some(wire::SessionBody::Protocol(_)) => true,
+                        Some(wire::SessionBody::Fragment(part)) => {
+                            u64::from(part.offset) + part.body_bytes.len() as u64
+                                == u64::from(part.total_bytes)
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                let registration = if complete {
+                    ingress
+                        .register_protocol()
+                        .await
+                        .map_err(|_| TransportError::Domain("peer ingress registration"))?
+                } else {
+                    None
+                };
+                // One frame per session may wait for CPU; never spawn unbounded jobs.
+                // Keep session state inside the exact job and await it before reading
+                // another frame, preserving sequence, fragment and authentication order.
+                let permit = Arc::clone(&config.decode_slots)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| TransportError::QueueClosed)?;
+                let mut current = session
+                    .take()
+                    .ok_or(TransportError::Domain("missing session decoder"))?;
+                let codec = Arc::clone(&config.codec);
+                let (returned, accepted) = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let accepted = current.accept_inbound_deferred_candidates(frame, codec.codec());
+                    (current, accepted)
+                })
+                .await
+                .map_err(|_| TransportError::Domain("peer decoder task"))?;
+                session = Some(returned);
+                let accepted = accepted?;
+                let registration =
+                    if matches!(&accepted, AcceptedInbound::Event(InboundEvent::Protocol(_))) {
+                        registration
+                    } else {
+                        // A final SYNC/transaction fragment shares this path but
+                        // must not hold the consensus barrier while its sink runs.
+                        drop(registration);
+                        None
+                    };
                 match accepted {
                     AcceptedInbound::Pending => {}
                     AcceptedInbound::TransactionCandidates(candidates) => {
@@ -882,7 +982,7 @@ pub fn spawn_peer_session(
                                 // Never wait here: control and SYNC retain their
                                 // independent reader path. Saturation ends the session,
                                 // leaving the consumed frame unacknowledged for exact resend.
-                                protocol_dispatch.try_push(event)?;
+                                protocol_dispatch.try_push(event, registration)?;
                             }
                             StartupIgnoreDecision::Forward => {
                                 ingress
@@ -891,6 +991,7 @@ pub fn spawn_peer_session(
                                     .map_err(|_| TransportError::Domain("peer host ingress"))?;
                             }
                             StartupIgnoreDecision::AcknowledgeAndIgnore(acknowledgement) => {
+                                drop(registration);
                                 // Debug fault injection discards only after its ACK owns
                                 // bounded control-lane capacity. A saturated priority
                                 // lane therefore backpressures instead of silently

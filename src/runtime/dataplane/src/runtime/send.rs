@@ -43,6 +43,7 @@ pub(super) async fn send_loop(
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let mut prepared: Option<PreparedSend> = None;
+    let sidecar_pushes = Arc::new(std::sync::Mutex::new(SidecarPushes::new(capacity)));
     let mut queue: PeerSendQueue<(SendPeerTask, PreparedSend)> = PeerSendQueue::new(
         capacity,
         peer_count,
@@ -83,6 +84,7 @@ pub(super) async fn send_loop(
                         Err(error) => return Err(error.into()),
                     }
                 };
+                let sidecar_pushes = Arc::clone(&sidecar_pushes);
                 let context = context.clone();
                 let mut shutdown = worker_shutdown.subscribe();
                 workers.spawn(async move {
@@ -92,6 +94,14 @@ pub(super) async fn send_loop(
                             send.canonical.clone(), &task, &context.coordinator, context.max_object_bytes,
                         )) => send.clone(),
                     };
+                    let send = if let Some(sidecar) = send.sidecar() {
+                        let first = sidecar_pushes.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert((task.context.ticket.lifecycle_generation, peer, sidecar.object_ref.object_id));
+                        if first { send } else {
+                            send.without_sidecar()
+                        }
+                    } else { send };
                     (
                         peer,
                         control,
@@ -164,15 +174,18 @@ pub(super) async fn attach_proposal_sidecar(
     coordinator: &CoordinatorHandle,
     max_object_bytes: usize,
 ) -> runtime_transport::CanonicalProtocolSend {
-    let Some(object_ref) =
-        send.preferred_sidecar()
-            .or_else(|| {
-                task.context.declared_object_refs.iter().find(|reference| {
-                    reference.object_kind == types::ActionObjectKind::RegularBlock
-                })
-            })
-            .filter(|reference| task.context.declared_object_refs.contains(reference))
-            .cloned()
+    let selected = match send.sidecar_policy() {
+        consensus_api::SidecarPolicy::Omit => None,
+        consensus_api::SidecarPolicy::Block(reference) => Some(reference),
+        consensus_api::SidecarPolicy::FirstDeclaredBlock => task
+            .context
+            .declared_object_refs
+            .iter()
+            .find(|reference| reference.object_kind == types::ActionObjectKind::RegularBlock),
+    };
+    let Some(object_ref) = selected
+        .filter(|reference| task.context.declared_object_refs.contains(reference))
+        .cloned()
     else {
         return send;
     };
@@ -347,6 +360,37 @@ pub(super) async fn send_one(
     completion?;
     release?;
     Ok(())
+}
+
+// This bounded hint records attempted pushes, not remote possession or ACKs.
+// Loss, retries, eviction and reconnects use the existing verified SYNC path.
+struct SidecarPushes {
+    order: VecDeque<(u64, NodeId, types::Hash32)>,
+    entries: BTreeSet<(u64, NodeId, types::Hash32)>,
+    capacity: usize,
+}
+
+impl SidecarPushes {
+    fn new(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: BTreeSet::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn insert(&mut self, key: (u64, NodeId, types::Hash32)) -> bool {
+        if self.entries.contains(&key) {
+            return false;
+        }
+        if self.order.len() == self.capacity {
+            self.entries
+                .remove(&self.order.pop_front().expect("full push hints"));
+        }
+        self.entries.insert(key);
+        self.order.push_back(key);
+        true
+    }
 }
 
 struct PeerSendQueue<T> {
@@ -554,6 +598,18 @@ fn is_content_collision(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{BTreeSet, ContentInsertError, NodeId, PeerSendQueue, send_resident_capacity};
+
+    #[test]
+    fn sidecar_pushes_are_bounded_and_scoped_to_peer_and_generation() {
+        let mut pushes = super::SidecarPushes::new(2);
+        let key = (1, NodeId(1), types::Hash32([7; 32]));
+        assert!(pushes.insert(key));
+        assert!(!pushes.insert(key));
+        assert!(pushes.insert((1, NodeId(2), key.2)));
+        assert!(pushes.insert((2, key.1, key.2)));
+        assert_eq!(pushes.entries.len(), 2);
+        assert!(pushes.insert(key));
+    }
 
     #[test]
     fn non_divisible_global_capacity_preserves_every_peers_resident_share() {

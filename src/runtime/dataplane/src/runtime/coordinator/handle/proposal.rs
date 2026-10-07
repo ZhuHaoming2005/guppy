@@ -77,12 +77,11 @@ impl CoordinatorHandle {
             )));
         };
         before_execute();
-        let candidates = plan.candidates.iter().cloned();
         let execution_pool = self.consensus_verifier.execution_pool();
         let result = execution::build_block_from_indexed_verified_with_pool(
             plan.execution,
             &plan.parent,
-            candidates,
+            &plan.candidates,
             (plan.max_tx_count, plan.max_block_bytes),
             plan.allow_empty,
             &execution_pool,
@@ -91,19 +90,13 @@ impl CoordinatorHandle {
         let executed = match result {
             Ok(executed) => executed,
             Err(ExecutionError::NoExecutableTransactions) => {
-                let mut followup = plan.followup;
-                followup.continue_sweep = true;
+                let followup = plan.followup;
                 return Ok(ProposalExecution::Complete(Box::new(
                     ProposalResult::Unavailable(followup),
                 )));
             }
             Err(error) => return Err(anyhow!(error.to_string())),
         };
-        if plan.allow_empty && executed.transactions().is_empty() && plan.followup.continue_sweep {
-            return Ok(ProposalExecution::Complete(Box::new(
-                ProposalResult::Unavailable(plan.followup),
-            )));
-        }
         let plan = Arc::new(plan);
         let executed = Arc::new(executed);
         Ok(ProposalExecution::Ready { plan, executed })

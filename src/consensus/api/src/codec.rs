@@ -23,6 +23,17 @@ pub enum CodecError {
     NonCanonicalObjectRefs,
 }
 
+/// Selects optional host block transfer without changing protocol payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidecarPolicy {
+    /// Use the first declared regular block, without another payload parse.
+    FirstDeclaredBlock,
+    /// Push this declared block.
+    Block(ActionObjectRef),
+    /// Forward evidence only; missing blocks are fetched through SYNC.
+    Omit,
+}
+
 /// Strict, transport-independent codec for one protocol.
 ///
 /// Callers authenticate `ProtocolMessageCore` separately. Implementations must
@@ -152,17 +163,15 @@ pub trait ProtocolCodec: Send + Sync {
         canonical_bytes: &[u8],
     ) -> Result<Vec<ActionObjectRef>, CodecError>;
 
-    /// Optionally selects the block most useful with an already validated payload.
-    /// The choice must be declared; otherwise the host uses its first block reference.
-    ///
+    /// Selects proactive block transfer for an already validated SEND.
     /// # Errors
     /// Rejects malformed or unsupported payloads.
-    fn preferred_sidecar(
+    fn sidecar_policy(
         &self,
-        _kind: u16,
+        _core: &ProtocolMessageCore,
         _canonical_bytes: &[u8],
-    ) -> Result<Option<ActionObjectRef>, CodecError> {
-        Ok(None)
+    ) -> Result<SidecarPolicy, CodecError> {
+        Ok(SidecarPolicy::FirstDeclaredBlock)
     }
 
     /// Validates a payload whose declared hash was already authenticated and

@@ -135,7 +135,7 @@ pub struct CanonicalProtocolSend {
     core_bytes: Arc<[u8]>,
     payload: Arc<[u8]>,
     sidecar: Option<ProtocolContentSidecar>,
-    preferred_sidecar: Option<ActionObjectRef>,
+    sidecar_policy: consensus_api::SidecarPolicy,
     priority: bool,
     ed25519_tag: Arc<std::sync::OnceLock<Vec<u8>>>,
 }
@@ -155,7 +155,7 @@ impl CanonicalProtocolSend {
         let core: ProtocolMessageCore = strict_decode(&core_bytes, MAX_PROTOCOL_CORE_BYTES)?;
         validate_protocol_payload(&core, &payload, false, codec)?;
         let message_id = message_id_from_canonical_core_bytes(&core_bytes)?;
-        let preferred_sidecar = codec.preferred_sidecar(core.payload_kind, &payload)?;
+        let sidecar_policy = codec.sidecar_policy(&core, &payload)?;
         let priority = matches!(
             core.consensus_position.position_kind,
             ConsensusPositionKind::Control
@@ -166,7 +166,7 @@ impl CanonicalProtocolSend {
             core_bytes,
             payload,
             sidecar: None,
-            preferred_sidecar,
+            sidecar_policy,
             priority,
             ed25519_tag: Arc::new(std::sync::OnceLock::new()),
         })
@@ -199,8 +199,8 @@ impl CanonicalProtocolSend {
     }
 
     #[must_use]
-    pub fn preferred_sidecar(&self) -> Option<&ActionObjectRef> {
-        self.preferred_sidecar.as_ref()
+    pub fn sidecar_policy(&self) -> &consensus_api::SidecarPolicy {
+        &self.sidecar_policy
     }
 
     #[must_use]
