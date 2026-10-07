@@ -58,7 +58,7 @@ impl SyncByteBudget {
         }
         if self
             .reserved
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(bytes)
                     .filter(|reserved| *reserved <= self.limit)

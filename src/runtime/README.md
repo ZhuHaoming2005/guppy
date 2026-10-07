@@ -32,8 +32,12 @@ decision evidence and the finality bundle; earlier public-node attachments are
 stored separately, avoiding their duplication during receipt decoding.
 On-demand receipts reuse one block's validated finality evidence, while every
 lookup still reads the current compact ledger projection and signs its receipt.
-Sidecars retain one prepared block to avoid decoding and preparing it again for
-validation; execution still checks the captured parent and resulting state root.
+Sidecar preparation runs outside peer protocol dispatch, with four bounded jobs.
+Identical bytes share work within a generation/block ID; different bytes use separate
+slots until validated. Each job retains its ingress registration until completion;
+validation joins pending jobs for the block before checking content availability.
+Up to eight prepared blocks avoid repeated decoding and signature preparation;
+execution still checks the captured parent and resulting state root.
 Both optional caches share a byte budget derived from the genesis content bounds.
 TLS writers reuse a bounded encoding buffer and flush each complete frame before
 reporting send completion.
@@ -41,7 +45,10 @@ reporting send completion.
 Action spool queues break a dependency cycle: a host turn may need every
 broadcast slot before publishing, while worker completion needs another host
 turn. Host reference guards, live work and content ownership bound reclamation
-and speculative execution.
+and speculative execution. Lane dequeues, published host turns and released
+attachment leases wake backpressure retries without reserving completion headroom.
+A one-millisecond fallback covers raw lane consumers and engine-private pressure;
+rolling back a failed reservation does not wake its own retry.
 
 Default uses a binary Merkle Patricia tree with content-addressed SQLite nodes and
 a decoded-node LRU; Debug/Performance keep the tree in memory. Roots and account
@@ -80,22 +87,26 @@ are bound to one plan and merged in address order before producing a snapshot.
 Backed state updates remain serial and persist once after computation. Coordinator
 generation, authorization and parent checks still govern installation.
 
-Proposal packing orders only the alternatives at each sender's currently
-executable nonce and the ready transaction frontier. Future nonce buckets are
-activated as execution advances; consumed nonces are omitted from the local
-proposal index without removing them from the host's retained pool. Candidate
-capabilities, byte limits, balance dependencies and parent validation still apply.
-The proposal reuses the sender accounts read from its immutable parent when
-filtering nonce buckets. This lookup is bounded by captured senders and lives
-only for that build; executed account changes always take precedence. Recipients
-outside the lookup still use the parent state, and peer-block validation replays
-against its own captured parent.
+Admission incrementally maintains an immutable sender/nonce/transaction-ID index.
+Proposal captures share its metadata and retain only the bounded candidate window's
+transaction bodies. Each build reads its own parent's nonces and balances to select
+the ready frontier; future and consumed nonce entries remain available to other
+parents. Candidate capabilities, byte limits and parent validation still apply.
+Batch account reads traverse shared Patricia prefixes once. Proposals reuse captured
+sender accounts; peer validation captures all accessed accounts from its own parent.
+Executed changes always take precedence, and uncaptured recipients use the parent
+tree. Independent transfer waves of at most 256 transactions execute inline;
+larger waves use the existing bounded pool and retain deterministic result order.
 
 Run `cargo run --release -p execution --example state_commitment_bench --locked --offline`
 for state-update and verified-candidate block-build timings (one/two CPU workers,
 11 samples after warmup). This component benchmark excludes admission signature
 verification, networking, consensus and durable commit; it is not an AWS latency
 measurement. Block cases use 250-byte self-transfers and a four-block candidate pool.
+`cargo run --release -p execution --example proposal_cost --locked --offline -- 1000 5000`
+measures the indexed proposal path and prepared validation. Index maintenance is
+reported separately, outside the proposal timer; the example also supports ring
+transfers and disposable SQLite state backing through its documented environment variables.
 
 ## Snapshots and installation
 

@@ -350,6 +350,7 @@ impl CoordinatorState {
             allow_empty: self.allow_empty_proposals,
             execution: self.execution,
             candidates: selected.into_items(),
+            candidate_index: self.pool.proposal_index(),
             followup,
             captured_pool_len,
             #[cfg(feature = "performance")]

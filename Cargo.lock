@@ -640,6 +640,7 @@ version = "0.1.0"
 dependencies = [
  "borsh",
  "crypto",
+ "im",
  "proptest",
  "state-tree",
  "thiserror 2.0.21",

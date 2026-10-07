@@ -1634,7 +1634,7 @@ impl P2pHandle {
         let registration = self
             .inner
             .next_registration
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 value
                     .checked_add(1)
                     .filter(|next| *next < ProtocolAcknowledgement::RETRY)

@@ -106,13 +106,15 @@ impl ActionContext {
 pub(crate) struct AttachmentByteBudget {
     limit: usize,
     available: AtomicUsize,
+    pub(crate) capacity_changed: Arc<tokio::sync::Notify>,
 }
 
 impl AttachmentByteBudget {
-    pub(crate) const fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
             available: AtomicUsize::new(limit),
+            capacity_changed: Arc::default(),
         }
     }
 
@@ -122,7 +124,7 @@ impl AttachmentByteBudget {
         progress_headroom: usize,
     ) -> Result<AttachmentByteReservation, usize> {
         self.available
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |available| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |available| {
                 (bytes <= available.saturating_sub(progress_headroom)).then(|| available - bytes)
             })
             .map_err(|available| available.saturating_sub(progress_headroom))?;
@@ -180,7 +182,11 @@ pub(crate) struct AttachmentByteLease {
 
 impl AttachmentByteLease {
     fn release_once(&self) {
-        self.budget.release(self.bytes.swap(0, Ordering::AcqRel));
+        let bytes = self.bytes.swap(0, Ordering::AcqRel);
+        self.budget.release(bytes);
+        if bytes > 0 {
+            self.budget.capacity_changed.notify_waiters();
+        }
     }
 }
 
@@ -255,6 +261,31 @@ pub(crate) struct LaneSenders {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AttachmentByteBudget, Ordering, lane_spool, mpsc};
+
+    #[tokio::test(start_paused = true)]
+    async fn only_published_attachment_release_wakes_capacity_retries() {
+        let budget = Arc::new(AttachmentByteBudget::new(8));
+        let reservation = budget.try_reserve(4, 0).unwrap();
+        let changed = budget.capacity_changed.notified();
+        drop(reservation);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1), changed)
+                .await
+                .is_err(),
+            "rolling back a failed admission must not wake its own retry"
+        );
+        let lease = budget
+            .try_reserve(4, 0)
+            .unwrap()
+            .retain(4)
+            .unwrap()
+            .unwrap();
+        let before = tokio::time::Instant::now();
+        let changed = budget.capacity_changed.notified();
+        drop(lease);
+        changed.await;
+        assert_eq!(before, tokio::time::Instant::now());
+    }
 
     #[tokio::test]
     async fn lane_spool_distinguishes_owner_shutdown_from_lost_worker() {

@@ -15,5 +15,8 @@ tokio.workspace = true
 tracing.workspace = true
 types = { path = "../../core/types" }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

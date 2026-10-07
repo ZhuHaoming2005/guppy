@@ -173,7 +173,7 @@ pub struct AdmissionPool {
     config: ExecutionConfig,
     entries: BTreeMap<TxId, Arc<VerifiedTransaction>>,
     spend_key_counts: BTreeMap<(Address32, Nonce), usize>,
-    sender_index: BTreeMap<Address32, BTreeSet<(Nonce, TxId)>>,
+    sender_index: execution::ProposalIndex,
     expiry_index: BTreeMap<u64, BTreeSet<TxId>>,
     proposal_cursor: Option<TxId>,
     resident_bytes: usize,
@@ -199,7 +199,7 @@ impl AdmissionPool {
             config: config.validate()?,
             entries: BTreeMap::new(),
             spend_key_counts: BTreeMap::new(),
-            sender_index: BTreeMap::new(),
+            sender_index: execution::ProposalIndex::new(),
             expiry_index: BTreeMap::new(),
             proposal_cursor: None,
             resident_bytes: 0,
@@ -211,6 +211,10 @@ impl AdmissionPool {
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub(crate) fn proposal_index(&self) -> execution::ProposalIndex {
+        self.sender_index.clone()
     }
 
     #[cfg(feature = "performance")]

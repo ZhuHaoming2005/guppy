@@ -370,6 +370,24 @@ impl StateSnapshot {
         Ok(self.try_explicit_account(address)?.unwrap_or_default())
     }
 
+    /// Reads a batch in input order, visiting each shared tree prefix once.
+    /// Missing addresses use the implicit zero account; duplicates are preserved.
+    /// # Errors
+    /// Returns a local state-storage or integrity error.
+    pub fn try_accounts(&self, addresses: &[Address32]) -> Result<Vec<AccountState>, StateError> {
+        let mut result = vec![AccountState::default(); addresses.len()];
+        if let Some(root) = &self.inner.tree {
+            let mut queries = addresses
+                .iter()
+                .copied()
+                .zip(0..addresses.len())
+                .collect::<Vec<_>>();
+            queries.sort_unstable_by_key(|(address, _)| *address);
+            read_accounts(root, &queries, &mut result, self.inner.storage.as_ref())?;
+        }
+        Ok(result)
+    }
+
     fn try_explicit_account(&self, address: Address32) -> Result<Option<AccountState>, StateError> {
         let Some(mut node) = self.inner.tree.clone() else {
             return Ok(None);
@@ -629,6 +647,47 @@ impl PartialEq for StateSnapshot {
     }
 }
 impl Eq for StateSnapshot {}
+
+fn read_accounts(
+    node: &PatriciaNode,
+    queries: &[(Address32, usize)],
+    result: &mut [AccountState],
+    storage: Option<&Arc<StateStorage>>,
+) -> Result<(), StateError> {
+    let representative = node.representative();
+    let depth = node.depth();
+    let first = queries.partition_point(|(address, _)| {
+        *address < representative && common_prefix_depth(*address, representative) < depth
+    });
+    let queries = &queries[first..];
+    let count = queries
+        .partition_point(|(address, _)| common_prefix_depth(*address, representative) >= depth);
+    let queries = &queries[..count];
+    if queries.is_empty() {
+        return Ok(());
+    }
+    match node {
+        PatriciaNode::Stored(descriptor) => {
+            let loaded = storage
+                .ok_or_else(|| StateError::Storage("missing state backing".into()))?
+                .load(*descriptor)?;
+            read_accounts(&loaded, queries, result, storage)?;
+        }
+        PatriciaNode::Leaf { state, .. } => {
+            for (_, index) in queries {
+                result[*index] = *state;
+            }
+        }
+        PatriciaNode::Branch {
+            depth, left, right, ..
+        } => {
+            let split = queries.partition_point(|(address, _)| address_bit(*address, *depth) == 0);
+            read_accounts(left, &queries[..split], result, storage)?;
+            read_accounts(right, &queries[split..], result, storage)?;
+        }
+    }
+    Ok(())
+}
 
 impl StateView for StateSnapshot {
     fn try_account(&self, address: Address32) -> Result<AccountState, StateError> {

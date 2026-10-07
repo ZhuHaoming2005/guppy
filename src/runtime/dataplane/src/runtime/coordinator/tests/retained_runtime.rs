@@ -532,17 +532,17 @@ async fn prepared_sidecar_cache_checks_generation_parent_and_retained_budget() {
     let genesis = retained_genesis();
     let (_directory, coordinator) = coordinator_for(&genesis);
     let block = empty_chain(&genesis, 1).pop().unwrap();
-    assert!(
-        coordinator
-            .cache_sidecar(
-                STARTUP_GENERATION,
-                runtime_transport::ProtocolContentSidecar {
-                    object_ref: regular_block_ref(block.block_id()),
-                    canonical_bytes: block.canonical_block_bytes().into(),
-                }
-            )
-            .await
-    );
+    assert!(coordinator.start_sidecar(
+        STARTUP_GENERATION,
+        runtime_transport::ProtocolContentSidecar {
+            object_ref: regular_block_ref(block.block_id()),
+            canonical_bytes: block.canonical_block_bytes().into(),
+        },
+        None,
+    ));
+    coordinator
+        .wait_for_sidecar(STARTUP_GENERATION, block.block_id())
+        .await;
     let cached = coordinator
         .cached_prepared_block(STARTUP_GENERATION, block.block_id())
         .unwrap();
@@ -576,10 +576,243 @@ async fn prepared_sidecar_cache_checks_generation_parent_and_retained_budget() {
     );
     let retained = coordinator.read_cache_budget.used();
     assert!(retained >= cached.block.retained_cache_bytes());
-    *coordinator.prepared_block.lock().unwrap() = None;
+    coordinator.prepared_block.lock().unwrap().blocks.clear();
     assert_eq!(coordinator.read_cache_budget.used(), retained);
     drop(cached);
     assert_eq!(coordinator.read_cache_budget.used(), 0);
+}
+
+#[test]
+fn sidecar_preparation_is_nonblocking_deduplicated_and_survives_waiter_cancellation() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let genesis = retained_genesis();
+        let (_directory, coordinator) = coordinator_for(&genesis);
+        let chain = empty_chain(&genesis, 2);
+        let block = &chain[0];
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = paused.recv();
+        });
+        ready.await.unwrap();
+        let sidecar = runtime_transport::ProtocolContentSidecar {
+            object_ref: regular_block_ref(block.block_id()),
+            canonical_bytes: block.canonical_block_bytes().into(),
+        };
+        for _ in 0..32 {
+            assert!(coordinator.start_sidecar(STARTUP_GENERATION, sidecar.clone(), None));
+        }
+        assert_eq!(coordinator.sidecar_workers.available_permits(), 3);
+        assert_eq!(
+            coordinator.peer_budget.used(),
+            sidecar.canonical_bytes.len()
+        );
+        assert!(
+            coordinator
+                .cached_prepared_block(STARTUP_GENERATION, block.block_id())
+                .is_none()
+        );
+        let waiter = coordinator.clone();
+        let id = block.block_id();
+        let waiter = tokio::spawn(async move {
+            waiter.wait_for_sidecar(STARTUP_GENERATION, id).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        waiter.abort();
+        resume.send(()).unwrap();
+        blocker.await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            coordinator.wait_for_sidecar(STARTUP_GENERATION, id),
+        )
+        .await
+        .unwrap();
+        let cached = coordinator
+            .cached_prepared_block(STARTUP_GENERATION, id)
+            .unwrap();
+        assert_eq!(coordinator.peer_budget.used(), 0);
+        assert_eq!(coordinator.sidecar_workers.available_permits(), 4);
+        assert!(coordinator.start_sidecar(STARTUP_GENERATION, sidecar.clone(), None));
+        assert!(Arc::ptr_eq(
+            &cached,
+            &coordinator
+                .cached_prepared_block(STARTUP_GENERATION, id)
+                .unwrap()
+        ));
+        let mut corrupt = sidecar;
+        corrupt.canonical_bytes = Arc::<[u8]>::from([0_u8; 8]);
+        assert!(!coordinator.start_sidecar(STARTUP_GENERATION, corrupt, None));
+        assert!(coordinator.start_sidecar(
+            STARTUP_GENERATION,
+            runtime_transport::ProtocolContentSidecar {
+                object_ref: regular_block_ref(chain[1].block_id()),
+                canonical_bytes: chain[1].canonical_block_bytes().into(),
+            },
+            None
+        ));
+        coordinator
+            .wait_for_sidecar(STARTUP_GENERATION, chain[1].block_id())
+            .await;
+        assert!(
+            coordinator
+                .cached_prepared_block(STARTUP_GENERATION, chain[1].block_id())
+                .is_some()
+        );
+        assert!(Arc::ptr_eq(
+            &cached,
+            &coordinator
+                .cached_prepared_block(STARTUP_GENERATION, id)
+                .unwrap()
+        ));
+    });
+}
+
+#[tokio::test]
+async fn failed_sidecar_preparation_releases_key_and_cache_eviction_preserves_leases() {
+    let genesis = retained_genesis();
+    let (_directory, coordinator) = coordinator_for(&genesis);
+    let chain = empty_chain(&genesis, 10);
+    let first = chain[0].block_id();
+    assert!(coordinator.start_sidecar(
+        STARTUP_GENERATION,
+        runtime_transport::ProtocolContentSidecar {
+            object_ref: regular_block_ref(first),
+            canonical_bytes: Arc::<[u8]>::from([0_u8; 8]),
+        },
+        None
+    ));
+    coordinator
+        .wait_for_sidecar(STARTUP_GENERATION, first)
+        .await;
+    assert!(
+        coordinator
+            .cached_prepared_block(STARTUP_GENERATION, first)
+            .is_none()
+    );
+    assert_eq!(coordinator.peer_budget.used(), 0);
+    let mut retained = None;
+    for block in &chain {
+        assert!(coordinator.start_sidecar(
+            STARTUP_GENERATION,
+            runtime_transport::ProtocolContentSidecar {
+                object_ref: regular_block_ref(block.block_id()),
+                canonical_bytes: block.canonical_block_bytes().into(),
+            },
+            None
+        ));
+        coordinator
+            .wait_for_sidecar(STARTUP_GENERATION, block.block_id())
+            .await;
+        if block.block_id() == first {
+            retained = coordinator.cached_prepared_block(STARTUP_GENERATION, first);
+        }
+        assert!(coordinator.prepared_block.lock().unwrap().blocks.len() <= 8);
+    }
+    assert!(
+        coordinator
+            .cached_prepared_block(STARTUP_GENERATION, first)
+            .is_none()
+    );
+    let retained = retained.unwrap();
+    coordinator.prepared_block.lock().unwrap().blocks.clear();
+    assert!(coordinator.read_cache_budget.used() >= retained.block.retained_cache_bytes());
+    drop(retained);
+    assert_eq!(coordinator.read_cache_budget.used(), 0);
+}
+
+#[test]
+fn different_sidecar_bytes_with_one_block_id_are_prepared_within_worker_bounds() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let genesis = retained_genesis();
+        let (_directory, coordinator) = coordinator_for(&genesis);
+        let block = empty_chain(&genesis, 1).pop().unwrap();
+        let id = block.block_id();
+        let bytes: Arc<[u8]> = block.canonical_block_bytes().into();
+        let sidecar = |variant: u8| {
+            let mut canonical_bytes = bytes.to_vec();
+            // Same length and claimed ID, but a different chain domain.
+            canonical_bytes[0] ^= variant;
+            runtime_transport::ProtocolContentSidecar {
+                object_ref: regular_block_ref(id),
+                canonical_bytes: canonical_bytes.into(),
+            }
+        };
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = paused.recv();
+        });
+        ready.await.unwrap();
+        assert!(coordinator.start_sidecar(STARTUP_GENERATION, sidecar(1), None));
+        let waiter = coordinator.clone();
+        let waiter = tokio::spawn(async move {
+            waiter.wait_for_sidecar(STARTUP_GENERATION, id).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        // Stop between the first rejection and the later variants so the
+        // waiter must discover work registered after it began waiting.
+        let (rejected, first_done) = tokio::sync::oneshot::channel();
+        let (resume_variants, paused_variants) = std::sync::mpsc::channel();
+        let between = tokio::task::spawn_blocking(move || {
+            let _ = rejected.send(());
+            let _ = paused_variants.recv();
+        });
+        assert!(coordinator.start_sidecar(STARTUP_GENERATION, sidecar(0), None));
+        assert!(coordinator.start_sidecar(STARTUP_GENERATION, sidecar(2), None));
+        assert!(coordinator.start_sidecar(STARTUP_GENERATION, sidecar(3), None));
+        // Repeated bytes coalesce even when all worker slots are occupied.
+        for _ in 0..8 {
+            assert!(coordinator.start_sidecar(STARTUP_GENERATION, sidecar(0), None));
+        }
+        let rejected_fifth = !coordinator.start_sidecar(STARTUP_GENERATION, sidecar(4), None);
+        let used = coordinator.peer_budget.used();
+        let workers_left = coordinator.sidecar_workers.available_permits();
+        resume.send(()).unwrap();
+        blocker.await.unwrap();
+        first_done.await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "later variants still need preparation"
+        );
+        assert_eq!(coordinator.peer_budget.used(), 3 * bytes.len());
+        assert_eq!(coordinator.sidecar_workers.available_permits(), 1);
+        resume_variants.send(()).unwrap();
+        between.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        let cached = coordinator
+            .cached_block_content(STARTUP_GENERATION, id)
+            .await
+            .unwrap();
+        assert_eq!(cached.as_deref(), Some(bytes.as_ref()));
+        assert!(
+            coordinator
+                .cached_prepared_block(STARTUP_GENERATION, id)
+                .is_some()
+        );
+        assert!(rejected_fifth);
+        assert_eq!(workers_left, 0);
+        assert_eq!(used, 4 * bytes.len());
+        assert_eq!(coordinator.peer_budget.used(), 0);
+        assert_eq!(coordinator.sidecar_workers.available_permits(), 4);
+    });
 }
 
 #[tokio::test]

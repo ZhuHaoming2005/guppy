@@ -45,6 +45,7 @@ impl HostHandle {
         completion: ActionCompletion,
     ) -> Result<CompletionDisposition, HostError> {
         loop {
+            let capacity_changed = self.capacity_changed();
             match self.complete(completion.clone()).await {
                 Ok(disposition) => return Ok(disposition),
                 Err(
@@ -52,8 +53,7 @@ impl HostHandle {
                     | HostError::PendingBackpressured { .. }
                     | HostError::AttachmentBackpressured { .. },
                 ) => {
-                    tokio::task::yield_now().await;
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    capacity_changed.await;
                 }
                 Err(error) => return Err(error),
             }

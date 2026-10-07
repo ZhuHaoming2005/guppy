@@ -66,7 +66,8 @@ pub fn hash_borsh<T: BorshSerialize>(domain: &str, value: &T) -> Result<Hash32, 
     let mut context = domain_hash_context(domain, payload_len)?;
     let mut small = [0_u8; 512];
     if payload_len <= small.len() {
-        value.serialize(&mut &mut small[..payload_len])?;
+        let mut output = &mut small[..payload_len];
+        value.serialize(&mut output)?;
         context.update(&small[..payload_len]);
         return Ok(finish_hash(context));
     }

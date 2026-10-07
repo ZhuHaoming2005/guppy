@@ -28,6 +28,52 @@ fn oracle(accounts: &BTreeMap<Address32, AccountState>) -> Hash32 {
 }
 
 #[test]
+fn batched_reads_match_scalar_reads_for_sparse_backed_and_retained_trees() {
+    let accounts = (0_u32..257)
+        .map(|index| {
+            (
+                Address32(crypto::raw_sha256(&index.to_le_bytes()).0),
+                state(u128::from(index), u64::from(index)),
+            )
+        })
+        .collect::<Vec<_>>();
+    let memory = StateSnapshot::new(accounts.clone()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let backed = memory
+        .backed_by(StateStorage::temporary(directory.path(), 3, 8 * 1024 * 1024).unwrap())
+        .unwrap();
+    let child = backed
+        .apply_batch([(accounts[11].0, state(999, 999))])
+        .unwrap();
+    let queries = accounts
+        .iter()
+        .rev()
+        .map(|(address, _)| *address)
+        .chain([
+            Address32([0; 32]),
+            Address32([255; 32]),
+            accounts[11].0,
+            accounts[11].0,
+        ])
+        .chain((257_u32..514).map(|index| Address32(crypto::raw_sha256(&index.to_le_bytes()).0)))
+        .collect::<Vec<_>>();
+    for snapshot in [StateSnapshot::empty(), memory, backed, child] {
+        assert_eq!(snapshot.try_accounts(&[]).unwrap(), []);
+        let expected = queries
+            .iter()
+            .map(|address| snapshot.try_account(*address).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(snapshot.try_accounts(&queries).unwrap(), expected);
+        for query in &queries {
+            assert_eq!(
+                snapshot.try_accounts(&[*query]).unwrap(),
+                [snapshot.try_account(*query).unwrap()]
+            );
+        }
+    }
+}
+
+#[test]
 fn planned_updates_are_bounded_and_preserve_retained_versions() {
     let updates = (0_u32..1024)
         .map(|index| {

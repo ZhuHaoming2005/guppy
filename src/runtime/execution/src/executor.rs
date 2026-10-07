@@ -21,6 +21,10 @@ use crate::{
 
 const PROPOSAL_OVERSCAN_FACTOR: usize = 4;
 
+/// Parent-independent admission index. Snapshots share immutable tree nodes;
+/// they retain only bounded transaction IDs, never additional transaction bodies.
+pub type ProposalIndex = im::OrdMap<Address32, im::OrdSet<(Nonce, TxId)>>;
+
 /// Applies account updates using the caller's existing execution budget.
 ///
 /// # Errors
@@ -273,11 +277,20 @@ fn execute_prepared_block_with_pool(
 
     let mut changes = Arc::new(BTreeMap::<Address32, AccountState>::new());
     let waves = dependency_waves(prepared.transactions());
+    let mut addresses = prepared
+        .transactions()
+        .iter()
+        .flat_map(|transaction| transaction.access_set().iter())
+        .collect::<Vec<_>>();
+    addresses.sort_unstable();
+    addresses.dedup();
+    let accounts = parent.state.try_accounts(&addresses)?;
+    let parent_accounts = Arc::new(addresses.into_iter().zip(accounts).collect());
     let mut completed = vec![None; prepared.transactions().len()];
     for wave in waves {
         let view = OwnedExecutionView {
             base: parent.state.clone(),
-            base_accounts: None,
+            base_accounts: Some(Arc::clone(&parent_accounts)),
             changes: Arc::clone(&changes),
         };
         let results = execute_wave(pool, view, prepared.transactions(), &wave)?;
@@ -401,10 +414,10 @@ where
         config,
         parent,
         candidates,
-        requested_max_transactions,
-        requested_max_block_bytes,
+        (requested_max_transactions, requested_max_block_bytes),
         false,
         pool,
+        None,
     )
 }
 
@@ -427,10 +440,10 @@ where
         config,
         parent,
         candidates,
-        requested_max_transactions,
-        requested_max_block_bytes,
+        (requested_max_transactions, requested_max_block_bytes),
         true,
         &pool,
+        None,
     )
 }
 
@@ -454,10 +467,39 @@ where
         config,
         parent,
         candidates,
-        requested_max_transactions,
-        requested_max_block_bytes,
+        (requested_max_transactions, requested_max_block_bytes),
         true,
         pool,
+        None,
+    )
+}
+
+/// Builds from a bounded candidate window and its immutable admission index.
+/// Entries outside the window are ignored; account nonces and balances are
+/// always read from the supplied parent, including when building a fork.
+///
+/// # Errors
+/// Returns a capability mismatch, execution, encoding, or configured-limit failure.
+pub fn build_block_from_indexed_verified_with_pool<I>(
+    config: ExecutionConfig,
+    parent: &ParentState,
+    candidates: I,
+    limits: (u32, u32),
+    allow_empty: bool,
+    pool: &ExecutionPool,
+    index: &ProposalIndex,
+) -> Result<ExecutedBlock, ExecutionError>
+where
+    I: IntoIterator<Item = Arc<VerifiedTransaction>>,
+{
+    build_block_from_verified_with_empty_policy_and_pool(
+        config,
+        parent,
+        candidates,
+        limits,
+        allow_empty,
+        pool,
+        Some(index),
     )
 }
 
@@ -465,15 +507,16 @@ fn build_block_from_verified_with_empty_policy_and_pool<I>(
     config: ExecutionConfig,
     parent: &ParentState,
     candidates: I,
-    requested_max_transactions: u32,
-    requested_max_block_bytes: u32,
+    limits: (u32, u32),
     allow_empty: bool,
     pool: &ExecutionPool,
+    index: Option<&ProposalIndex>,
 ) -> Result<ExecutedBlock, ExecutionError>
 where
     I: IntoIterator<Item = Arc<VerifiedTransaction>>,
 {
     let config = config.validate()?;
+    let (requested_max_transactions, requested_max_block_bytes) = limits;
     if requested_max_transactions == 0 || requested_max_block_bytes == 0 {
         return Err(ExecutionError::BlockLimit);
     }
@@ -517,30 +560,31 @@ where
     let mut transactions = Vec::new();
     let mut selected = Vec::new();
 
-    // Only the current nonce's alternatives need TxId ordering. Future nonces
-    // stay in lookup buckets until execution makes them ready; consumed nonces
-    // remain in the host pool for other parents but need no proposal index.
+    // Admission maintains nonce and TxId ordering once. The per-parent overlay
+    // chooses only the current nonce; future and consumed nonces are not rebuilt.
     let mut parent_accounts = HashMap::new();
     for candidate in by_id.values() {
         parent_accounts.entry(candidate.sender()).or_default();
     }
     let mut candidate_senders = parent_accounts.keys().copied().collect::<Vec<_>>();
     candidate_senders.sort_unstable();
-    for sender in &candidate_senders {
-        parent_accounts.insert(*sender, parent.state.try_account(*sender)?);
-    }
+    parent_accounts.extend(
+        candidate_senders
+            .iter()
+            .copied()
+            .zip(parent.state.try_accounts(&candidate_senders)?),
+    );
     let parent_accounts = Arc::new(parent_accounts);
-    let mut by_spend_key = HashMap::<(Address32, Nonce), Vec<TxId>>::new();
-    for (tx_id, candidate) in &by_id {
-        if candidate.transaction().unsigned.nonce < parent_accounts[&candidate.sender()].next_nonce
-        {
-            continue;
+    let mut local_index = ProposalIndex::new();
+    if index.is_none() {
+        for (tx_id, candidate) in &by_id {
+            local_index
+                .entry(candidate.sender())
+                .or_default()
+                .insert((candidate.transaction().unsigned.nonce, *tx_id));
         }
-        by_spend_key
-            .entry((candidate.sender(), candidate.transaction().unsigned.nonce))
-            .or_default()
-            .push(*tx_id);
     }
+    let index = index.unwrap_or(&local_index);
     let mut ready = BTreeSet::new();
     let mut ready_by_sender = HashMap::with_capacity(candidate_senders.len());
     let mut ineligible = BTreeSet::new();
@@ -554,7 +598,7 @@ where
             *sender,
             &initial_view,
             &by_id,
-            &mut by_spend_key,
+            index,
             &ineligible,
             &mut ready,
             &mut ready_by_sender,
@@ -640,7 +684,7 @@ where
                 sender,
                 &updated_view,
                 &by_id,
-                &mut by_spend_key,
+                index,
                 &ineligible,
                 &mut ready,
                 &mut ready_by_sender,
@@ -806,10 +850,16 @@ fn execute_wave(
     transactions: &[Arc<VerifiedTransaction>],
     indexes: &[usize],
 ) -> Result<Vec<IndexedExecution>, ExecutionError> {
-    if indexes.len() == 1 {
-        let index = indexes[0];
-        let (transaction, updates) = execute_one(&state, &transactions[index])?;
-        return Ok(vec![(index, transaction, updates)]);
+    // Tiny independent waves cost less than a worker handoff. Keep cryptographic
+    // verification on its own batching policy; this path only executes transfers.
+    if indexes.len() <= 256 || pool.worker_count() == 1 {
+        return indexes
+            .iter()
+            .map(|&index| {
+                let (transaction, updates) = execute_one(&state, &transactions[index])?;
+                Ok((index, transaction, updates))
+            })
+            .collect();
     }
     let state = Arc::new(state);
     let inputs = indexes
@@ -1048,7 +1098,7 @@ fn refresh_ready_candidate(
     sender: Address32,
     state: &impl StateView,
     by_id: &HashMap<TxId, Arc<VerifiedTransaction>>,
-    by_spend_key: &mut HashMap<(Address32, Nonce), Vec<TxId>>,
+    index: &ProposalIndex,
     ineligible: &BTreeSet<TxId>,
     ready: &mut BTreeSet<TxId>,
     ready_by_sender: &mut HashMap<Address32, TxId>,
@@ -1057,14 +1107,11 @@ fn refresh_ready_candidate(
         ready.remove(&previous);
     }
     let nonce = state.try_account(sender)?.next_nonce;
-    let Some(alternatives) = by_spend_key.get_mut(&(sender, nonce)) else {
+    let Some(alternatives) = index.get(&sender) else {
         return Ok(());
     };
-    // Each spend key is bounded by admission. Sorting on activation avoids
-    // sorting every resident future-nonce transaction on every proposal.
-    alternatives.sort_unstable();
     let mut candidate = None;
-    for tx_id in alternatives.iter() {
+    for (_, tx_id) in alternatives.range((nonce, TxId::ZERO)..=(nonce, TxId([u8::MAX; 32]))) {
         if !ineligible.contains(tx_id)
             && let Some(value) = by_id.get(tx_id)
             && is_currently_executable(state, value)?

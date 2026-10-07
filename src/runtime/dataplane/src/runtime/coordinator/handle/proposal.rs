@@ -4,7 +4,6 @@ use super::{
     Arc, BlockId, CoordinatorCommand, CoordinatorHandle, Duration, ExecutionError, HostHandle,
     ParentReplayCapture, ParentReplayResult, ParentState, ProposalExecution, ProposalFollowup,
     ProposalPlan, ProposalResult, Result, SPECULATIVE_CACHE_FULL, TxId, anyhow, block_value,
-    build_block_from_verified_allowing_empty_with_pool, build_block_from_verified_with_pool,
     ensure,
 };
 use anyhow::Context;
@@ -80,25 +79,15 @@ impl CoordinatorHandle {
         before_execute();
         let candidates = plan.candidates.iter().cloned();
         let execution_pool = self.consensus_verifier.execution_pool();
-        let result = if plan.allow_empty {
-            build_block_from_verified_allowing_empty_with_pool(
-                plan.execution,
-                &plan.parent,
-                candidates,
-                plan.max_tx_count,
-                plan.max_block_bytes,
-                &execution_pool,
-            )
-        } else {
-            build_block_from_verified_with_pool(
-                plan.execution,
-                &plan.parent,
-                candidates,
-                plan.max_tx_count,
-                plan.max_block_bytes,
-                &execution_pool,
-            )
-        };
+        let result = execution::build_block_from_indexed_verified_with_pool(
+            plan.execution,
+            &plan.parent,
+            candidates,
+            (plan.max_tx_count, plan.max_block_bytes),
+            plan.allow_empty,
+            &execution_pool,
+            &plan.candidate_index,
+        );
         let executed = match result {
             Ok(executed) => executed,
             Err(ExecutionError::NoExecutableTransactions) => {

@@ -27,9 +27,8 @@ use super::{
     StateSnapshot, Store, StoreDomain, StoreMode, SyncObjectSelector, SyncSender,
     TransactionVerifier, TransactionWakeup, TxId, Validate, ValidationError, VecDeque,
     VerificationCache, VerificationCacheLimits, VerifiedTransaction, WorkSubject, anyhow, bail,
-    block_value, build_block_from_verified_allowing_empty_with_pool,
-    build_block_from_verified_with_pool, content_byte_bound, ensure, execution_config,
-    finalized_anchor, mpsc, regular_block_ref, size_of, thread,
+    block_value, content_byte_bound, ensure, execution_config, finalized_anchor, mpsc,
+    regular_block_ref, size_of, thread,
 };
 use crate::RetainedBlock;
 use anyhow::Context;
@@ -39,7 +38,7 @@ mod handle;
 mod owner;
 mod receipts;
 mod state;
-use handle::content::CachedPreparedBlock;
+use handle::content::PreparedBlockCache;
 pub(super) use owner::run_coordinator;
 use receipts::PreparedReceiptBlock;
 pub(super) use receipts::ReceiptSigningContext;
@@ -63,7 +62,7 @@ impl ByteBudget {
     fn try_acquire(self: &Arc<Self>, bytes: usize) -> Option<BytePermit> {
         let charge = bytes.max(1);
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(charge)
                     .filter(|next| *next <= self.capacity)
             })
@@ -525,6 +524,7 @@ pub(super) struct ProposalPlan {
     pub(super) allow_empty: bool,
     pub(super) execution: ExecutionConfig,
     pub(super) candidates: Vec<Arc<VerifiedTransaction>>,
+    pub(super) candidate_index: execution::ProposalIndex,
     pub(super) followup: ProposalFollowup,
     pub(super) captured_pool_len: usize,
     #[cfg(feature = "performance")]
@@ -1074,7 +1074,7 @@ pub(super) struct CoordinatorHandle {
     pub(super) peer_budget: Arc<ByteBudget>,
     pub(super) sidecar_workers: Arc<tokio::sync::Semaphore>,
     pub(super) read_cache_budget: Arc<ByteBudget>,
-    prepared_block: Arc<Mutex<Option<Arc<CachedPreparedBlock>>>>,
+    prepared_block: Arc<Mutex<PreparedBlockCache>>,
     receipt_block: Arc<Mutex<Option<Arc<PreparedReceiptBlock>>>>,
     pub(super) peer_max_object_bytes: usize,
     pub(super) peer_max_canonical_bytes: usize,
@@ -1563,7 +1563,7 @@ pub(super) fn spawn_coordinator_with_fatal(
         snapshot_archive,
         sidecar_workers: Arc::new(tokio::sync::Semaphore::new(4)),
         read_cache_budget: Arc::new(ByteBudget::new(max_content_resident_bytes)?),
-        prepared_block: Arc::new(Mutex::new(None)),
+        prepared_block: Arc::new(Mutex::new(PreparedBlockCache::default())),
         receipt_block: Arc::new(Mutex::new(None)),
         peer_max_object_bytes: max_content_object_bytes,
         peer_max_canonical_bytes: max_content_bytes,

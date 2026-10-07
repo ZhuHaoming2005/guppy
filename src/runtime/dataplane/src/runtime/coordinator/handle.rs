@@ -15,8 +15,7 @@ use super::{
     ProtocolStateMutation, ProtocolWritePlan, Reply, RestartReferences, Result, RuntimeSnapshot,
     SPECULATIVE_CACHE_FULL, SharedContentAttachment, SnapshotExportPlan, SnapshotExportResult,
     SnapshotInstallPlan, SyncObjectSelector, SyncResolvePlan, TxId, VecDeque, WorkSubject,
-    admission_input_charge, anyhow, bail, build_block_from_verified_allowing_empty_with_pool,
-    build_block_from_verified_with_pool, checkpoint_snapshot_object, ensure,
+    admission_input_charge, anyhow, bail, checkpoint_snapshot_object, ensure,
     materialize_block_sync_objects, mpsc, peer_input_charge, prepare_finalization,
     prepare_peer_blocks,
 };
@@ -44,7 +43,7 @@ impl CoordinatorHandle {
         // All publishers, including fail-stop outside the transition mutex,
         // share this terminal-state fence.
         self.lifecycle
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current != Lifecycle::ShuttingDown as u8 || lifecycle == Lifecycle::ShuttingDown)
                     .then_some(lifecycle as u8)
             })

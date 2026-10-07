@@ -34,7 +34,6 @@ use execution::StateSnapshot;
 use execution::{
     ExecutedBlock, ExecutionConfig, ExecutionError, ExecutionPool, ParentState, VerificationCache,
     VerificationCacheLimits, VerifiedTransaction,
-    build_block_from_verified_allowing_empty_with_pool, build_block_from_verified_with_pool,
 };
 use runtime_host::{
     ActionCompletion, ActionLanes, CompletionDisposition, DataSource, DeliveryTask,
@@ -916,9 +915,11 @@ impl ValidatorRuntime {
             "authenticated protocol message ID mismatch"
         );
         if let Some(sidecar) = sidecar {
-            self.coordinator
-                .cache_sidecar(consensus.lifecycle_generation, sidecar)
-                .await;
+            self.coordinator.start_sidecar(
+                consensus.lifecycle_generation,
+                sidecar,
+                Some(pending_ingress.clone()),
+            );
         }
         require_applied(
             submit_event_with_backpressure_registered(
@@ -1822,7 +1823,10 @@ fn spool_lane<T: Send + 'static>(
     lane: &'static str,
     failure: ConsensusFailureContext,
 ) -> (tokio::sync::mpsc::Receiver<T>, RuntimeTask) {
-    let (receiver, drain) = runtime_host::lane_spool(source, capacity, |_| {});
+    let host = failure.host.clone();
+    let (receiver, drain) = runtime_host::lane_spool(source, capacity, move |_| {
+        host.notify_lane_dequeued();
+    });
     let task = supervised_once(lane, failure, async move {
         drain.await.map_err(anyhow::Error::msg)
     });
@@ -1838,7 +1842,9 @@ fn spool_send_lane(
     absolute_timing: Option<Arc<dyn AbsoluteTiming>>,
     failure: ConsensusFailureContext,
 ) -> (tokio::sync::mpsc::Receiver<SendPeerTask>, RuntimeTask) {
+    let host = failure.host.clone();
     let (receiver, drain) = runtime_host::lane_spool(source, capacity, move |item| {
+        host.notify_lane_dequeued();
         let latency_start =
             types::strict_decode(&item.message_core_borsh, item.message_core_borsh.len())
                 .ok()
@@ -1988,6 +1994,7 @@ async fn submit_event_with_backpressure_registered(
 ) -> Result<EventDisposition> {
     let event = Arc::new(event);
     loop {
+        let capacity_changed = host.capacity_changed();
         let result = if local {
             host.submit_local_shared_registered(Arc::clone(&event), pending_ingress)
                 .await
@@ -2003,8 +2010,7 @@ async fn submit_event_with_backpressure_registered(
                 | HostError::AttachmentBackpressured { .. }
                 | HostError::MailboxFull,
             ) => {
-                tokio::task::yield_now().await;
-                tokio::time::sleep(HOST_BACKPRESSURE_RETRY_DELAY).await;
+                capacity_changed.await;
             }
             Err(error) => return Err(error.into()),
         }

@@ -50,6 +50,10 @@ impl CoordinatorHandle {
         available: &mut bool,
     ) -> Result<BlockValidationResult> {
         let lifecycle_generation = ticket.lifecycle_generation;
+        // Preparation is registered before protocol dispatch. Keep validation
+        // available while joining it instead of fetching content already here.
+        self.wait_for_sidecar(lifecycle_generation, value.block_id)
+            .await;
         let capture = async || {
             self.call_async(false, |reply| CoordinatorCommand::CaptureBlockValidation {
                 lifecycle_generation,

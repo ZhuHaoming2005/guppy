@@ -1144,6 +1144,7 @@ impl HostActor {
             task.send(&mut permits);
         }
         lanes.ensure_open()?;
+        self.attachment_budget.capacity_changed.notify_waiters();
         Ok(())
     }
 

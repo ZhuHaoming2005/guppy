@@ -1150,6 +1150,42 @@ async fn routes_all_lanes_and_closes_the_completion_loop() {
     task.await.expect("host task join").expect("host task");
 }
 
+#[tokio::test(start_paused = true)]
+async fn capacity_notification_before_wait_does_not_require_a_retry_tick() {
+    let running = spawn_host(
+        host_config(RunMode::Default, false),
+        Box::new(RecordingEngine::with_events(Arc::new(Mutex::new(
+            Vec::new(),
+        )))),
+        Arc::new(DisabledProtocolStateJournal),
+    )
+    .unwrap();
+    let before = tokio::time::Instant::now();
+    let capacity = running.handle.capacity_changed();
+    running.handle.notify_lane_dequeued();
+    capacity.await;
+    assert_eq!(
+        tokio::time::Instant::now(),
+        before,
+        "release before first poll must not be lost"
+    );
+
+    let capacity = running.handle.capacity_changed();
+    running
+        .handle
+        .submit_external(transaction_event(7))
+        .await
+        .unwrap();
+    capacity.await;
+    assert_eq!(
+        tokio::time::Instant::now(),
+        before,
+        "a committed turn wakes pending-action retries"
+    );
+    running.handle.shutdown().await.unwrap();
+    running.task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn delivery_claim_allows_unrelated_completions_during_commit() {
     let running = spawn_host(

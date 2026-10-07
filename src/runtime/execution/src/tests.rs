@@ -68,6 +68,81 @@ fn parent(accounts: impl IntoIterator<Item = (Address32, AccountState)>) -> Pare
 }
 
 #[test]
+fn admission_index_snapshots_preserve_parent_specific_selection_and_window_bounds() {
+    let sender = key(77);
+    let recipient = key(78);
+    let parent = parent([(
+        address(&sender),
+        AccountState {
+            balance: Balance(100),
+            next_nonce: Nonce(0),
+        },
+    )]);
+    let verifier = BatchVerifier::new(2, 16);
+    let candidates = verifier
+        .verify_typed_batch(
+            config(),
+            vec![
+                transfer(&sender, address(&sender), 1, 0),
+                transfer(&sender, address(&recipient), 2, 0),
+                transfer(&sender, address(&sender), 1, 1),
+                transfer(&sender, address(&sender), 1, 2),
+            ],
+        )
+        .unwrap();
+    let mut index = ProposalIndex::new();
+    for candidate in &candidates {
+        index
+            .entry(candidate.sender())
+            .or_default()
+            .insert((candidate.transaction().unsigned.nonce, candidate.tx_id()));
+    }
+    let captured = index.clone();
+    index.clear();
+    for nonce in 0..=2 {
+        let mut fork = parent.clone();
+        fork.state = parent
+            .state
+            .apply_batch([(
+                address(&sender),
+                AccountState {
+                    balance: Balance(100),
+                    next_nonce: Nonce(nonce),
+                },
+            )])
+            .unwrap();
+        for window in [&candidates[..], &candidates[1..], &candidates[2..]] {
+            let regular = build_block_from_verified_allowing_empty_with_pool(
+                config(),
+                &fork,
+                window.iter().cloned(),
+                3,
+                1_000_000,
+                &verifier.execution_pool(),
+            )
+            .unwrap();
+            let indexed = build_block_from_indexed_verified_with_pool(
+                config(),
+                &fork,
+                window.iter().cloned(),
+                (3, 1_000_000),
+                true,
+                &verifier.execution_pool(),
+                &captured,
+            )
+            .unwrap();
+            assert_eq!(indexed, regular);
+            assert!(
+                indexed
+                    .transactions()
+                    .iter()
+                    .all(|tx| window.iter().any(|candidate| candidate.tx_id() == tx.tx_id))
+            );
+        }
+    }
+}
+
+#[test]
 fn verifier_preserves_order_and_reuses_success_tokens() {
     let first = key(1);
     let second = key(2);
@@ -491,10 +566,12 @@ fn shared_new_recipient_matches_parallel_and_serial_execution() {
 #[test]
 fn multi_partition_blocks_match_serial_execution_across_retained_parents() {
     let config = ExecutionConfig {
-        max_transactions_per_block: 256,
+        max_transactions_per_block: 512,
         ..config()
     };
-    let keys = (0_u8..=255).map(key).collect::<Vec<_>>();
+    let keys = (0_u32..512)
+        .map(|index| Ed25519KeyPair::from_seed(crypto::raw_sha256(&index.to_le_bytes()).0).unwrap())
+        .collect::<Vec<_>>();
     let mut parent = parent(keys.iter().map(|key| {
         (
             address(key),
@@ -515,22 +592,24 @@ fn multi_partition_blocks_match_serial_execution_across_retained_parents() {
         let candidates = verifier
             .verify_typed_batch(
                 config,
-                keys.iter()
-                    .zip(0_u8..=255)
-                    .map(|(key, index)| transfer(key, Address32([index; 32]), 1, nonce)),
+                keys.iter().zip(0_u32..512).map(|(key, index)| {
+                    let mut recipient = [0; 32];
+                    recipient[..4].copy_from_slice(&index.to_le_bytes());
+                    transfer(key, Address32(recipient), 1, nonce)
+                }),
             )
             .unwrap();
         let serial = build_block_from_verified_with_pool(
             config,
             &parent,
             candidates.clone(),
-            256,
+            512,
             1_000_000,
             &pools[0],
         )
         .unwrap();
-        assert_eq!(serial.block().header.tx_count, 256);
-        assert_eq!(serial.account_updates().len(), 512);
+        assert_eq!(serial.block().header.tx_count, 512);
+        assert_eq!(serial.account_updates().len(), 1024);
         let prepared = prepare_block(
             config,
             &parent,
@@ -548,7 +627,7 @@ fn multi_partition_blocks_match_serial_execution_across_retained_parents() {
                 config,
                 &parent,
                 candidates.iter().rev().cloned(),
-                256,
+                512,
                 1_000_000,
                 pool,
             )

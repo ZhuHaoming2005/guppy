@@ -152,6 +152,7 @@ pub struct HostStatus {
 
 #[derive(Clone)]
 pub struct HostHandle {
+    capacity_changed: Arc<tokio::sync::Notify>,
     pub(crate) observes_validation_availability: bool,
     external_mailbox: mpsc::Sender<ExternalCommand>,
     priority_mailbox: mpsc::Sender<PriorityCommand>,
@@ -171,6 +172,27 @@ pub struct BlockCacheGuard {
 }
 
 impl HostHandle {
+    /// Wakes bounded-turn retries after a runtime drains an action lane.
+    /// Call at dequeue, before waiting on a downstream worker or I/O.
+    pub fn notify_lane_dequeued(&self) {
+        self.capacity_changed.notify_waiters();
+    }
+
+    /// Registers before attempting admission so releases during that attempt
+    /// cannot be missed. This waits without reserving completion headroom.
+    pub fn capacity_changed(&self) -> impl std::future::Future<Output = ()> + '_ {
+        let changed = self.capacity_changed.notified();
+        async move {
+            tokio::select! {
+                () = changed => {},
+                () = self.priority_mailbox.closed() => {},
+                // ponytail: raw action receivers and engine-private pressure
+                // cannot signal capacity; retain the bounded retry fallback.
+                () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {},
+            }
+        }
+    }
+
     /// Readiness of the last successfully published engine transition.
     #[must_use]
     pub fn engine_recovery_complete(&self) -> bool {
@@ -545,9 +567,11 @@ pub fn spawn_host_with_bindings(
     let ingress = Arc::clone(&actor.ingress);
     let engine_recovery_complete = Arc::clone(&actor.engine_recovery_complete);
     let observes_validation_availability = actor.engine.observes_validation_availability();
+    let capacity_changed = Arc::clone(&actor.attachment_budget.capacity_changed);
     let task = tokio::spawn(actor.run(external_commands, priority_commands, senders));
     Ok(RunningHost {
         handle: HostHandle {
+            capacity_changed,
             observes_validation_availability,
             external_mailbox,
             priority_mailbox,

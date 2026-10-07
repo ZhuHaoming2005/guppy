@@ -13,8 +13,8 @@ use std::{collections::BTreeMap, error::Error, fmt::Write as _, time::Instant};
 use crypto::{Ed25519KeyPair, address_from_public_key, raw_sha256};
 use execution::{
     AccountState, BatchVerifier, ExecutionConfig, ParentState, StateSnapshot,
-    apply_state_updates_with_pool, build_block_from_verified_with_pool, execute_prepared_block,
-    prepare_block,
+    apply_state_updates_with_pool, build_block_from_indexed_verified_with_pool,
+    execute_prepared_block, prepare_block,
 };
 use types::{Amount, Balance, BlockId, ChainId, Hash32, Nonce, UnsignedTransfer};
 
@@ -126,15 +126,31 @@ fn probe(
         candidates.extend(verifier.verify_typed_batch(config, transactions)?);
     }
     let pool = verifier.execution_pool();
+    // The live admission pool maintains this index during insertion/removal.
+    // Report its one-time maintenance separately from each proposal's CPU cost.
+    let index_started = Instant::now();
+    let mut index = execution::ProposalIndex::new();
+    for transaction in &candidates {
+        index.entry(transaction.sender()).or_default().insert((
+            transaction.transaction().unsigned.nonce,
+            transaction.tx_id(),
+        ));
+    }
+    eprintln!(
+        "proposal_index size={size} candidates={} insert_ms={:.3}",
+        candidates.len(),
+        index_started.elapsed().as_secs_f64() * 1000.0
+    );
     for repeat in 0..=repeats {
         let start = Instant::now();
-        let block = build_block_from_verified_with_pool(
+        let block = build_block_from_indexed_verified_with_pool(
             config,
             &parent,
             candidates.iter().cloned(),
-            size,
-            config.max_block_bytes,
+            (size, config.max_block_bytes),
+            false,
             &pool,
+            &index,
         )?;
         let build_ms = start.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(block.block().header.tx_count, size);
