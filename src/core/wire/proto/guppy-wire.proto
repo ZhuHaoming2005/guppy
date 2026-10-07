@@ -23,7 +23,31 @@ message SessionFrame {
     TransactionFrame transaction = 11;
     SyncFrame sync = 12;
     TransportControl control = 13;
+    FrameFragment fragment = 14;
   }
+}
+
+// Complete body encoding carried by FrameFragment. Nested fragments are invalid.
+message FrameContent {
+  oneof body {
+    ProtocolFrame protocol = 10;
+    TransactionFrame transaction = 11;
+    SyncFrame sync = 12;
+    TransportControl control = 13;
+    FrameFragment fragment = 14;
+  }
+}
+
+// One incomplete body per lane and session, with contiguous byte offsets.
+// Every piece retains the exact next outer frame_seq.
+message FrameFragment {
+  uint32 lane = 1;
+  uint32 total_bytes = 2;
+  uint32 offset = 3;
+  bytes body_bytes = 4;
+  // Zero for literal FrameContent, otherwise the bounded reconstructed length
+  // of the session-local byte delta. Dictionary state is direction/lane local.
+  uint32 decoded_bytes = 5;
 }
 
 message ProtocolFrame {

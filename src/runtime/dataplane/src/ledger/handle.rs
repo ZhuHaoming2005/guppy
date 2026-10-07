@@ -313,6 +313,23 @@ impl LedgerHandle {
     /// # Errors
     /// Returns the exact storage error, or [`LedgerBlockingError::Closed`] when
     /// the owner cannot accept or complete the command.
+    pub async fn load_existing_transaction_ids(
+        &self,
+        tx_ids: Vec<TxId>,
+    ) -> Result<BTreeSet<TxId>, LedgerBlockingError> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        let command = ReadCommand::ExistingTransactions { tx_ids, reply };
+        self.enqueue_async(
+            &self.read_sender,
+            &self.read_byte_budget,
+            read_command_weight(&command),
+            command,
+            receiver,
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub fn load_existing_transaction_ids_blocking(
         &self,
         tx_ids: Vec<TxId>,
@@ -518,19 +535,34 @@ impl LedgerHandle {
         command: HighPriorityCommand,
         receiver: Response<T>,
     ) -> Result<T, LedgerBlockingError> {
-        let permit = self
-            .high_byte_budget
-            .acquire_async(high_command_weight(&command))
-            .await;
+        self.enqueue_async(
+            &self.high_sender,
+            &self.high_byte_budget,
+            high_command_weight(&command),
+            command,
+            receiver,
+        )
+        .await
+    }
+
+    async fn enqueue_async<T, C>(
+        &self,
+        sender: &super::SyncSender<WeightedCommand<C>>,
+        budget: &Arc<super::ByteBudget>,
+        weight: usize,
+        command: C,
+        receiver: Response<T>,
+    ) -> Result<T, LedgerBlockingError> {
+        let permit = budget.acquire_async(weight).await;
         let mut weighted = WeightedCommand {
             command,
             _permit: permit,
         };
         loop {
-            let notified = self.high_byte_budget.async_available.notified();
+            let notified = budget.async_available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match self.high_sender.try_send(weighted) {
+            match sender.try_send(weighted) {
                 Ok(()) => break,
                 Err(TrySendError::Full(command)) => weighted = command,
                 Err(TrySendError::Disconnected(_)) => return Err(LedgerBlockingError::Closed),
@@ -565,6 +597,7 @@ impl LedgerHandle {
             .map_err(LedgerBlockingError::from)
     }
 
+    #[cfg(test)]
     fn enqueue_read_blocking<T>(
         &self,
         command: ReadCommand,

@@ -44,6 +44,7 @@ impl CoordinatorState {
 
     pub(super) fn gossip_rescan(
         &self,
+        peer: types::NodeId,
         first_transaction_id: TxId,
         max_items: usize,
         max_bytes: usize,
@@ -58,7 +59,11 @@ impl CoordinatorState {
         let mut items = Vec::with_capacity(max_items.min(self.pool.len()));
         let mut bytes = 0_usize;
         let mut next = None;
-        for prepared in self.pool.iter_prepared_from(first_transaction_id) {
+        for prepared in self
+            .pool
+            .iter_gossip_from(first_transaction_id)
+            .filter(|item| item.needs_delivery(peer))
+        {
             if items.len() == max_items {
                 next = Some(prepared.tx_id());
                 break;
@@ -198,7 +203,7 @@ impl CoordinatorState {
                 AdmissionStatus::Accepted => {
                     let prepared = self
                         .pool
-                        .get_prepared(&item.tx_id)
+                        .gossip_item(&item.tx_id)
                         .cloned()
                         .expect("accepted transaction remains resident");
                     gossip_items.push(prepared);
@@ -207,7 +212,7 @@ impl CoordinatorState {
                 AdmissionStatus::Duplicate => {
                     let prepared = self
                         .pool
-                        .get_prepared(&item.tx_id)
+                        .gossip_item(&item.tx_id)
                         .cloned()
                         .expect("pending duplicate remains resident");
                     gossip_items.push(prepared);

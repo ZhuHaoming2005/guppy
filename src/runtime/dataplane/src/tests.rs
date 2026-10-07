@@ -1111,6 +1111,7 @@ fn gossip_flushes_by_count_time_and_explicit_request() {
         .map(|transaction| transaction.canonical_len())
         .sum::<usize>();
     let mut byte_gossip = GossipCoalescer::new(GossipConfig {
+        max_in_flight_batches: 1,
         max_peers: 1,
         max_pending_items_per_peer: 4,
         max_pending_bytes_per_peer: byte_threshold,
@@ -1829,6 +1830,7 @@ fn execution_config() -> ExecutionConfig {
 fn gossip_config(max_pending_items: usize, max_batch_items: usize) -> GossipConfig {
     GossipConfig {
         max_peers: 4,
+        max_in_flight_batches: 1,
         max_pending_items_per_peer: max_pending_items,
         max_pending_bytes_per_peer: 10_000_000,
         max_batch_items,
@@ -1897,4 +1899,76 @@ fn execute_commit(parent: &mut execution::ParentState, seed: u8) -> CommitBatch 
         executed,
         Some(store::FinalityRecord::Inline(vec![seed])),
     )
+}
+
+#[test]
+fn gossip_rescan_preserves_delivery_knowledge_until_pool_retirement() {
+    let prepared = prepared_transactions(66);
+    let mut pool = admission_pool(100, 1_000_000, 100, 1_000_000);
+    pool.admit_prepared(prepared.clone()).unwrap();
+    let prepared = prepared
+        .iter()
+        .map(|item| pool.gossip_item(&item.tx_id()).unwrap().clone())
+        .collect::<Vec<_>>();
+    assert!(prepared.iter().all(|item| !item.needs_delivery(NodeId(2))));
+    for item in &prepared {
+        item.request();
+    }
+    let mut gossip = GossipCoalescer::new(gossip_config(1, 1)).unwrap();
+    let peer = NodeId(2);
+    let now = Instant::now();
+    for item in &prepared[2..] {
+        gossip.try_enqueue(peer, [item.clone()], now).unwrap();
+        let batch = gossip.flush_peer(peer, now).unwrap().unwrap();
+        gossip
+            .complete(peer, batch.sequence, GossipDisposition::Delivered)
+            .unwrap();
+    }
+    gossip
+        .try_enqueue(peer, [prepared[1].clone()], now)
+        .unwrap();
+    assert_eq!(
+        gossip.try_enqueue(peer, [prepared[0].clone()], now),
+        Err(GossipError::Overloaded)
+    );
+    let batch = gossip.flush_peer(peer, now).unwrap().unwrap();
+    gossip
+        .complete(peer, batch.sequence, GossipDisposition::Delivered)
+        .unwrap();
+    let mut resent = 0;
+    let mut total = 0;
+    while let Some(cursor) = gossip.retry_cursor(peer) {
+        let mut retained = pool
+            .iter_gossip_from(cursor.first_rejected)
+            .filter(|item| item.needs_delivery(peer));
+        let item = retained.next().unwrap().clone();
+        let next = retained.next().map(|item| item.tx_id());
+        gossip.try_enqueue(peer, [item], now).unwrap();
+        assert!(gossip.advance_retry_cursor(peer, cursor, next));
+        let batch = gossip.flush_peer(peer, now).unwrap().unwrap();
+        total += batch.items().len();
+        resent += batch
+            .items()
+            .iter()
+            .filter(|item| item.tx_id() != prepared[0].tx_id())
+            .count();
+        gossip
+            .complete(peer, batch.sequence, GossipDisposition::Delivered)
+            .unwrap();
+    }
+    eprintln!("CPU_PROBE gossip rejected=1 rescan_sent={total} already_acknowledged={resent}");
+    assert_eq!((total, resent), (1, 0));
+    assert!(prepared.iter().all(|item| !item.needs_delivery(peer)));
+    assert!(prepared.iter().all(|item| item.needs_delivery(NodeId(3))));
+    let duplicate = pool
+        .admit_prepared(prepared.iter().map(|item| Arc::clone(item)).collect())
+        .unwrap();
+    assert_eq!(duplicate.accepted_items, 0);
+    assert!(
+        prepared
+            .iter()
+            .all(|item| pool.gossip_item(&item.tx_id()).unwrap().delivered_to(peer))
+    );
+    pool.remove_ids(&prepared.iter().map(|item| item.tx_id()).collect::<Vec<_>>());
+    assert!(pool.iter_gossip_from(TxId::ZERO).next().is_none());
 }

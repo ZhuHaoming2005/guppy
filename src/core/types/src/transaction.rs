@@ -122,18 +122,30 @@ pub struct ExecutionResultCore {
 
 impl Validate for ExecutionResultCore {
     fn validate(&self) -> Result<(), ValidationError> {
-        if self.result_code != EXECUTION_SUCCESS {
+        Self::validate_parts(self.result_code, &self.changed_accounts)
+    }
+}
+
+impl ExecutionResultCore {
+    /// Validates a borrowed execution result without allocating its account list.
+    /// # Errors
+    /// Rejects an unknown result code or accounts not in strictly increasing order.
+    pub fn validate_parts(
+        result_code: u8,
+        changed_accounts: &[ChangedAccount],
+    ) -> Result<(), ValidationError> {
+        if result_code != EXECUTION_SUCCESS {
             return Err(ValidationError::UnknownDiscriminant {
                 field: "ExecutionResultCore.result_code",
-                value: u64::from(self.result_code),
+                value: u64::from(result_code),
             });
         }
         ensure_strictly_sorted_by(
-            &self.changed_accounts,
+            changed_accounts,
             "ExecutionResultCore.changed_accounts",
             |entry| entry.address,
         )?;
-        for account in &self.changed_accounts {
+        for account in changed_accounts {
             account.validate()?;
         }
         Ok(())

@@ -72,6 +72,7 @@ async fn open_runtime(
     write_fresh_report(&report_path, 60_000);
     let gate = Arc::new(AbsoluteTimingGate::load(&report_path, contract, 10).unwrap());
     let resources = ResourceLimits {
+        network: dataplane::config::NetworkTuning::default(),
         execution_workers: std::num::NonZeroUsize::new(2),
         runtime_workers: None,
         state_storage: dataplane::config::StateStorageLimits::default(),

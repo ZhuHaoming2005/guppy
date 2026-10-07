@@ -25,7 +25,7 @@ pub(crate) fn decode<T: BorshDeserialize + BorshSerialize>(
         });
     }
     let value = T::try_from_slice(bytes).map_err(bad)?;
-    if encode(&value)? != bytes {
+    if !types::is_canonical_encoding(&value, bytes).map_err(bad)? {
         return Err(CodecError::NonCanonical);
     }
     Ok(value)
@@ -87,7 +87,7 @@ pub struct Codec {
     #[cfg(feature = "engine")]
     pub(crate) params: Params,
     pub(crate) authentication: Arc<Authentication>,
-    authenticated_messages: MessageVerificationCache<Arc<WirePayload>>,
+    authenticated_messages: MessageVerificationCache<(Arc<WirePayload>, Option<Hash32>)>,
     domain: CodecDomain,
     payloads: Vec<PayloadDescriptor>,
     pub(crate) proposal_piece_capacity: usize,
@@ -212,7 +212,7 @@ impl Codec {
         &self,
         message: &ProtocolMessage,
         signature: Option<&crypto::VerifiedProtocolSignature>,
-    ) -> Result<Arc<WirePayload>, CodecError> {
+    ) -> Result<(Arc<WirePayload>, Option<Hash32>), CodecError> {
         self.authenticated_messages.get_or_verify(message, || {
             message.validate()?;
             let id = crypto::message_id(&message.core).map_err(bad)?;
@@ -231,7 +231,17 @@ impl Codec {
             }
             let payload = self.decode_payload(message.core.payload_kind, &message.payload_borsh)?;
             self.validate_projection(&message.core, &message.payload_borsh, &payload)?;
-            Ok(Arc::new(payload))
+            let proposal_id = if let WirePayload::Propose(p) = &payload {
+                Some(crate::Authentication::proposal_id(
+                    &p.block,
+                    u32::try_from(p.view.len()).map_err(bad)?,
+                    crate::Authentication::view_hash(&p.view)?,
+                    &p.signature,
+                )?)
+            } else {
+                None
+            };
+            Ok((Arc::new(payload), proposal_id))
         })
     }
 
@@ -252,6 +262,7 @@ impl Codec {
             return Err(bad("invalid Goldfish proposal partition"));
         }
         let mut previous = None;
+        let verified = self.authentication.verified_piece_sets();
         for piece in &part.pieces {
             let bytes = borsh::to_vec(piece).map_err(bad)?;
             if previous.as_ref().is_some_and(|p| *p >= bytes) {
@@ -261,7 +272,8 @@ impl Codec {
             if piece.slot() >= part.block.slot {
                 return Err(bad("partition contains nonhistorical piece"));
             }
-            self.authentication.verify_payload(&piece.clone().into())?;
+            self.authentication
+                .verify_historical_piece(piece, &verified)?;
         }
         Ok(())
     }
@@ -354,6 +366,34 @@ impl ProtocolCodec for Codec {
     fn native_proof_descriptors(&self) -> &[NativeProofDescriptor] {
         &[]
     }
+    fn is_priority_payload(&self, kind: u16) -> bool {
+        kind == crate::VOTE
+    }
+    fn preferred_sidecar(
+        &self,
+        kind: u16,
+        bytes: &[u8],
+    ) -> Result<Option<ActionObjectRef>, CodecError> {
+        // The caller has validated the complete payload. Block-bearing kinds
+        // all start with their proposed block; avoid copying the historical view.
+        let Some((&tag, mut fields)) = bytes.split_first() else {
+            return Err(bad("empty Goldfish payload"));
+        };
+        if u16::from(tag) != kind {
+            return Err(bad("Goldfish payload kind mismatch"));
+        }
+        if kind == crate::VOTE {
+            return Ok(None);
+        }
+        if !matches!(kind, crate::PROPOSE | crate::PROPOSAL_PART | crate::BLOCK) {
+            return Err(CodecError::UnknownPayload { kind });
+        }
+        let block = Block::deserialize(&mut fields).map_err(bad)?;
+        Ok(Some(ActionObjectRef {
+            object_kind: ActionObjectKind::RegularBlock,
+            object_id: Hash32(block.value.block_id.0),
+        }))
+    }
     fn strict_decode_and_reencode_payload(
         &self,
         kind: u16,
@@ -389,7 +429,7 @@ impl ProtocolCodec for Codec {
         signature: Option<&crypto::VerifiedProtocolSignature>,
         extract: bool,
     ) -> Result<Vec<ActionObjectRef>, CodecError> {
-        let payload = self.authenticate_message(message, signature)?;
+        let (payload, _) = self.authenticate_message(message, signature)?;
         Ok(if extract {
             object_refs(&payload)
         } else {

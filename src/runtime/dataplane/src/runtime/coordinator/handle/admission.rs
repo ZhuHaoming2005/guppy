@@ -3,7 +3,7 @@
 use super::{
     AdmissionFailure, AdmissionInstallResult, AdmissionJob, AdmissionReply, AdmissionReservation,
     Arc, CoordinatorCommand, CoordinatorHandle, GossipRescanPage, Lifecycle, Ordering, P2pHandle,
-    Result, TxId, admission_input_charge, mpsc,
+    Result, TxId, admission_input_charge,
 };
 
 impl CoordinatorHandle {
@@ -58,15 +58,15 @@ impl CoordinatorHandle {
         transactions: Vec<Arc<[u8]>>,
         on_admitted: impl FnOnce(&AdmissionReply) + Send + 'static,
     ) -> std::result::Result<AdmissionReply, AdmissionFailure> {
-        let (reply, response) = mpsc::sync_channel(1);
+        let (reply, response) = tokio::sync::oneshot::channel();
         reservation.queue_permit.send(AdmissionJob {
             transactions,
             reply,
             byte_permit: reservation.byte_permit,
         });
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let reply = this.finish_admission(response)?;
+        tokio::spawn(async move {
+            let reply = this.finish_admission(response).await?;
             // Installing a batch and notifying its consumers is one owned
             // operation, even if the HTTP/peer request stops waiting.
             on_admitted(&reply);
@@ -96,13 +96,15 @@ impl CoordinatorHandle {
         }
     }
 
-    pub(in crate::runtime::coordinator) fn finish_admission(
+    pub(in crate::runtime::coordinator) async fn finish_admission(
         &self,
-        mut response: mpsc::Receiver<Result<AdmissionInstallResult, AdmissionFailure>>,
+        mut response: tokio::sync::oneshot::Receiver<
+            Result<AdmissionInstallResult, AdmissionFailure>,
+        >,
     ) -> Result<AdmissionReply, AdmissionFailure> {
         let mut rechecks = 0;
         loop {
-            let result = response.recv().map_err(|_| {
+            let result = response.await.map_err(|_| {
                 AdmissionFailure::Unavailable(
                     "data-plane coordinator dropped its response".to_owned(),
                 )
@@ -126,32 +128,45 @@ impl CoordinatorHandle {
                     rechecks += 1;
                     finalized.extend(
                         self.ledger
-                            .load_existing_transaction_ids_blocking(tx_ids)
+                            .load_existing_transaction_ids(tx_ids)
+                            .await
                             .map_err(|error| AdmissionFailure::from_ledger(&error))?,
                     );
-                    let consumed = prepared
-                        .iter()
-                        .map(|item| {
-                            state.try_account(item.sender()).map(|account| {
-                                (item.transaction().unsigned.nonce < account.next_nonce)
+                    let (prepared, consumed) = tokio::task::spawn_blocking(move || {
+                        let mut senders = prepared
+                            .iter()
+                            .map(|item| item.sender())
+                            .collect::<Vec<_>>();
+                        senders.sort_unstable();
+                        senders.dedup();
+                        let accounts = state
+                            .try_accounts(&senders)
+                            .map_err(|error| AdmissionFailure::Internal(error.to_string()))?;
+                        let consumed = prepared
+                            .iter()
+                            .filter_map(|item| {
+                                let index = senders
+                                    .binary_search(&item.sender())
+                                    .expect("captured sender");
+                                (item.transaction().unsigned.nonce < accounts[index].next_nonce)
                                     .then_some(item.tx_id())
                             })
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|error| AdmissionFailure::Internal(error.to_string()))?
-                        .into_iter()
-                        .flatten()
-                        .collect();
+                            .collect();
+                        Ok::<_, AdmissionFailure>((prepared, consumed))
+                    })
+                    .await
+                    .map_err(|error| AdmissionFailure::Internal(error.to_string()))??;
                     let check = super::super::AdmissionStateCheck { cursor, consumed };
-                    let (reply, next_response) = mpsc::sync_channel(1);
-                    self.sender
-                        .blocking_send(CoordinatorCommand::InstallAdmission {
+                    let (reply, next_response) = tokio::sync::oneshot::channel();
+                    self.admission_install_sender
+                        .send(CoordinatorCommand::InstallAdmission {
                             prepared,
                             finalized,
                             checked_cursor: Some(check),
                             reply,
                             byte_permit,
                         })
+                        .await
                         .map_err(|_| {
                             AdmissionFailure::Unavailable(
                                 "data-plane coordinator is closed".to_owned(),
@@ -165,11 +180,13 @@ impl CoordinatorHandle {
 
     pub(in crate::runtime) async fn gossip_rescan(
         &self,
+        peer: types::NodeId,
         first_transaction_id: TxId,
         max_items: usize,
         max_bytes: usize,
     ) -> Result<Option<GossipRescanPage>> {
         self.call_async(false, |reply| CoordinatorCommand::GossipRescan {
+            peer,
             first_transaction_id,
             max_items,
             max_bytes,

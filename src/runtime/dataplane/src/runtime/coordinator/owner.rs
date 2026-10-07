@@ -3,13 +3,15 @@ use super::{
     Ordering, Reply, Result,
 };
 
-pub(crate) fn run_coordinator(
+pub(crate) async fn run_coordinator(
     receiver: &mut tokio::sync::mpsc::Receiver<CoordinatorCommand>,
+    admissions: &mut tokio::sync::mpsc::Receiver<CoordinatorCommand>,
     mut state: CoordinatorState,
     lifecycle: &AtomicU8,
     ledger_owner: LedgerWorker,
 ) {
-    while let Some(command) = receiver.blocking_recv() {
+    let mut priority_budget = 8;
+    while let Some(command) = next_command(receiver, admissions, &mut priority_budget).await {
         match command {
             CoordinatorCommand::InstallAdmission {
                 prepared,
@@ -28,13 +30,20 @@ pub(crate) fn run_coordinator(
                 let _ = reply.send(result);
             }
             CoordinatorCommand::GossipRescan {
+                peer,
                 first_transaction_id,
                 max_items,
                 max_bytes,
                 reply,
             } => respond(
                 reply,
-                Ok(state.gossip_rescan(first_transaction_id, max_items, max_bytes, lifecycle)),
+                Ok(state.gossip_rescan(
+                    peer,
+                    first_transaction_id,
+                    max_items,
+                    max_bytes,
+                    lifecycle,
+                )),
             ),
             CoordinatorCommand::CaptureProposal {
                 lifecycle_generation,
@@ -333,6 +342,76 @@ pub(crate) fn run_coordinator(
     let _ = ledger_owner.shutdown();
 }
 
+async fn next_command<T>(
+    priority: &mut tokio::sync::mpsc::Receiver<T>,
+    admissions: &mut tokio::sync::mpsc::Receiver<T>,
+    budget: &mut usize,
+) -> Option<T> {
+    loop {
+        if priority.is_closed() && priority.is_empty() {
+            return admissions.recv().await;
+        }
+        if admissions.is_closed() && admissions.is_empty() {
+            return priority.recv().await;
+        }
+        let (admission, command) = if *budget == 0 {
+            tokio::select! { biased;
+                value = admissions.recv() => (true, value),
+                value = priority.recv() => (false, value),
+            }
+        } else {
+            tokio::select! { biased;
+                value = priority.recv() => (false, value),
+                value = admissions.recv() => (true, value),
+            }
+        };
+        if let Some(command) = command {
+            *budget = if admission {
+                8
+            } else {
+                budget.saturating_sub(1)
+            };
+            return Some(command);
+        }
+    }
+}
+
 pub(crate) fn respond<T>(reply: Reply<T>, result: Result<T, String>) {
     let _ = reply.send(result);
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    #[tokio::test]
+    async fn priority_bypasses_admission_backlog_without_starving_it_and_drains_closed_lanes() {
+        let (priority, mut commands) = tokio::sync::mpsc::channel(12);
+        let (admission, mut admissions) = tokio::sync::mpsc::channel(2);
+        for value in 0..12 {
+            priority.send(value).await.unwrap();
+        }
+        admission.send(99).await.unwrap();
+        let mut budget = 8;
+        for value in 0..8 {
+            assert_eq!(
+                super::next_command(&mut commands, &mut admissions, &mut budget).await,
+                Some(value)
+            );
+        }
+        assert_eq!(
+            super::next_command(&mut commands, &mut admissions, &mut budget).await,
+            Some(99)
+        );
+        drop(priority);
+        drop(admission);
+        for value in 8..12 {
+            assert_eq!(
+                super::next_command(&mut commands, &mut admissions, &mut budget).await,
+                Some(value)
+            );
+        }
+        assert_eq!(
+            super::next_command(&mut commands, &mut admissions, &mut budget).await,
+            None
+        );
+    }
 }

@@ -653,6 +653,7 @@ mod tests {
 
     fn resources(outbound_queue_bound: u32) -> ResourceLimits {
         ResourceLimits {
+            network: dataplane::config::NetworkTuning::default(),
             execution_workers: None,
             runtime_workers: None,
             state_storage: dataplane::config::StateStorageLimits::default(),
@@ -736,6 +737,29 @@ mod tests {
         limits.max_pending_transactions = MAX_TRANSACTION_BATCH_ITEMS;
         validate_transaction_batch_capacity(&limits, u32::MAX)
             .expect("the local transport ceiling caps very large genesis batches");
+    }
+
+    #[test]
+    fn network_tuning_defaults_and_explicit_targets_are_validated() {
+        let defaults = toml::from_str::<dataplane::config::NetworkTuning>("").unwrap();
+        assert_eq!(defaults.gossip_window.get(), 4);
+        assert_eq!(defaults.gossip_batch_bytes.get(), 128 * 1024);
+        assert_eq!(defaults.gossip_flush_micros, 1000);
+        let custom = toml::from_str::<dataplane::config::NetworkTuning>(
+            "gossip_window = 8\ngossip_batch_bytes = 65536\ngossip_flush_micros = 0",
+        )
+        .unwrap();
+        assert_eq!(custom.gossip_window.get(), 8);
+        assert_eq!(custom.gossip_batch_bytes.get(), 65536);
+        assert_eq!(custom.gossip_flush_micros, 0);
+        for invalid in [
+            "gossip_window = 0",
+            "gossip_batch_bytes = 0",
+            "gossip_flush_micros = -1",
+            "unknown = 1",
+        ] {
+            assert!(toml::from_str::<dataplane::config::NetworkTuning>(invalid).is_err());
+        }
     }
 
     #[test]

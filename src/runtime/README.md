@@ -12,6 +12,13 @@ These workers also run Default state-index reads and writes; they never wait
 on coordinator or ledger queues. Snapshot/SYNC materialization uses bounded
 blocking work.
 
+Admission has two bounded preparation slots using the existing ingress verification
+pool. Its installation queue is separate from consensus work; eight priority
+commands yield to a waiting admission command. Finalized-ID queries wait
+asynchronously, and sender nonces are read in a deduplicated batch before the
+owner rechecks the captured cursor. Delivery proof preparation overlaps the
+preceding commit through a one-slot queue; there remains one ordered committer.
+
 Accepted finalization tasks continue through storage response and coordinator
 completion even if the caller cancels its waiter. The optional restart-projection
 port serializes reloads and writes and orders actions after projection persistence.
@@ -39,15 +46,53 @@ validation joins pending jobs for the block before checking content availability
 Up to eight prepared blocks avoid repeated decoding and signature preparation;
 execution still checks the captured parent and resulting state root.
 Both optional caches share a byte budget derived from the genesis content bounds.
-TLS writers reuse a bounded encoding buffer and flush each complete frame before
-reporting send completion.
+TLS writers run independently of the reader's codec work. Large protocol bodies
+and transaction results use the data/SYNC lane; small protocol/control messages
+retain their reserved lane. Bodies above 16 KiB use `SessionFrame.fragment` (tag
+14), interleaving chunks of at most `min(16 KiB, max_sync_chunk_bytes)` on the same
+mTLS stream. Each chunk has the exact next session sequence. Reassembly retains
+at most one body per lane, each bounded by the configured frame limit; offsets,
+total length, lane identity and final semantic validation are checked. Nested
+fragments are rejected. Writers retain one deadline for the entire fragmented
+message and complete its lane-specific receipt only after its final chunk flush.
+All peers must use this wire contract. Protocol payloads and canonical consensus
+objects retain their encodings; no fallback transport parser is provided.
+
+Large bodies can reference identical byte ranges in the preceding eight fragmented
+bodies of the same session direction and lane. Each dictionary retains at most
+`min(2 * max_frame_bytes, 16 MiB)`; reconnect clears it. Delta output is bounded by
+the frame limit, reconstructed exactly, and subjected to ordinary canonical,
+membership, hash and signature checks. Bounded sampling skips the full delta scan
+when cold bodies have no sampled match. Only the selected lane prepares its large
+body. This removes repeated attachments/history without a cache-miss round trip
+or changes to protocol forwarding.
+
+Broadcast recipients share canonical core/payload allocations and one asynchronous
+sidecar lookup. Codec metadata reserves SEND capacity and independent FIFO write
+turns for Guppy VOTE/READY and Goldfish VOTE; consensus coordinates are unchanged.
+Goldfish attaches the proposal's current application block rather than a sorted
+historical reference.
+
+`resources.network` accepts `gossip_window` (default 4), `gossip_batch_bytes`
+(131072), and `gossip_flush_micros` (1000; zero flushes immediately). Window size
+is capped at the shared transport receive window (4), the outbound queue and
+pending item bounds. The receiver buffers a full window while admission is busy.
+Batch targets are capped
+by genesis/pending byte limits and still admit any single legal transaction.
+Each batch owns its write receipt and ACK deadline; out-of-order results release
+only matching batches, and session replacement retries only that session's flights.
+Per-peer delivery knowledge remains with each resident transaction until pool
+retirement. Overflow rescans select only requested, undelivered transactions;
+enqueue batches obey both item and byte limits.
+Tune the window from bandwidth-delay product and observed admission pressure;
+larger queues do not increase the admission worker's capacity.
 
 Action spool queues break a dependency cycle: a host turn may need every
 broadcast slot before publishing, while worker completion needs another host
 turn. Host reference guards, live work and content ownership bound reclamation
 and speculative execution. Lane dequeues, published host turns and released
 attachment leases wake backpressure retries without reserving completion headroom.
-A one-millisecond fallback covers raw lane consumers and engine-private pressure;
+A 100-millisecond fallback covers raw lane consumers and engine-private pressure;
 rolling back a failed reservation does not wake its own retry.
 
 Default uses a binary Merkle Patricia tree with content-addressed SQLite nodes and
@@ -92,10 +137,14 @@ Proposal captures share its metadata and retain only the bounded candidate windo
 transaction bodies. Each build reads its own parent's nonces and balances to select
 the ready frontier; future and consumed nonce entries remain available to other
 parents. Candidate capabilities, byte limits and parent validation still apply.
-Batch account reads traverse shared Patricia prefixes once. Proposals reuse captured
-sender accounts; peer validation captures all accessed accounts from its own parent.
-Executed changes always take precedence, and uncaptured recipients use the parent
-tree. Independent transfer waves of at most 256 transactions execute inline;
+Batch account reads traverse shared Patricia prefixes once. Proposals capture sender
+accounts and read other recipients on demand. Validation captures all accessed
+accounts into contiguous slots for its own parent; workers read immutable waves
+and account deltas update these slots between waves.
+Transfer deltas and result hashing use fixed-capacity stack storage. Canonical
+block preparation retains the original shared bytes and borrows transaction ranges
+for cache lookup; misses still undergo full validation and signature verification.
+Independent transfer waves of at most 256 transactions execute inline;
 larger waves use the existing bounded pool and retain deterministic result order.
 
 Run `cargo run --release -p execution --example state_commitment_bench --locked --offline`

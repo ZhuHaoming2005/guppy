@@ -6,10 +6,6 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(super) enum Outbound {
     Broadcast(Arc<Payload>),
-    Retry {
-        recipient: types::NodeId,
-        payload: Arc<WirePayload>,
-    },
     Proposal {
         proposal: Arc<Proposal>,
         view_hash: types::Hash32,
@@ -19,11 +15,6 @@ pub(super) enum Outbound {
 impl Outbound {
     pub(super) fn proposal_slot(&self) -> Option<u64> {
         match self {
-            Self::Retry { payload, .. } => match payload.as_ref() {
-                WirePayload::Propose(p) => Some(p.block.slot),
-                WirePayload::ProposalPart(p) => Some(p.block.slot),
-                _ => None,
-            },
             Self::Broadcast(payload) => match payload.as_ref() {
                 Payload::Propose(p) => Some(p.block.slot),
                 _ => None,
@@ -660,62 +651,11 @@ mod tests {
 
     #[test]
     fn conflicting_pending_parts_release_piece_indexes_across_candidate_snapshots() {
-        use consensus_api::{CandidateVec, EngineRuntimeContext};
-        use types::{BootId, FinalizedExecutionAnchor};
         let (_, bundle, keys) = crate::tests::setup(822);
         let codec = bundle.codec.clone();
         let auth = codec.authentication.clone();
         let root = codec.genesis_block;
-        let protocol = crate::Protocol::new(
-            codec.params.clone(),
-            auth.clone(),
-            keys[0].clone(),
-            NodeId(1),
-            1,
-            Hash32(root.0),
-            BlockValue {
-                block_id: root,
-                parent_block_id: root,
-                height: 0,
-            },
-        )
-        .unwrap();
-        let mut engine = Engine {
-            codec,
-            protocol,
-            local: NodeId(1),
-            generation: 1,
-            runtime: EngineRuntimeContext::new(BootId([77; 32]), None),
-            next: None,
-            scheduled: None,
-            build: None,
-            waiting_build: None,
-            validations: CandidateMap::new(),
-            queued_validations: CandidateVec::new(),
-            deferred_validations: CandidateMap::new(),
-            prefer_validation_retry: false,
-            fetches: CandidateMap::new(),
-            headers: CandidateMap::new(),
-            finalized: FinalizedExecutionAnchor {
-                genesis_hash: bundle.codec.genesis_hash,
-                block_id: root,
-                height: 0,
-                state_root: bundle.codec.context.genesis.initial_state_root,
-            },
-            delivery: None,
-            deliveries: CandidateVec::new(),
-            serial: 0,
-            outbox: CandidateVec::new(),
-            sends: CandidateMap::new(),
-            continuation_timer: None,
-            proposal_assemblies: CandidateMap::new(),
-            proposal_pieces: CandidateMap::new(),
-            fetch_timer: None,
-            now: 0,
-            console_dedup: consensus_api::ConsoleDedup::default(),
-            console_events: Vec::new(),
-            confirmation_observer: None,
-        };
+        let mut engine = super::super::test_engine(&bundle, keys[0].clone());
         let now = 51_800;
         engine.protocol.apply(now, Event::Wake).unwrap();
         assert_eq!(engine.protocol.slot(), 128);

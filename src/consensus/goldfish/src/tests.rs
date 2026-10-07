@@ -12,6 +12,102 @@ use types::{
 mod phase_timers;
 
 #[test]
+fn broadcast_reuses_core_and_payload_across_all_recipients() {
+    let (mut engine, bundle, _) = setup(4096);
+    wake(engine.as_mut());
+    for now in [1001, 1101, 1201, 1301, 1401] {
+        tick(engine.as_mut(), now);
+    }
+    let transition = apply(
+        engine.as_mut(),
+        proposal_ready(BlockValue {
+            block_id: types::BlockId([9; 32]),
+            parent_block_id: bundle.codec.genesis_block,
+            height: 1,
+        }),
+        1403,
+    );
+    let sends = transition
+        .action_intents
+        .iter()
+        .filter_map(|intent| match intent {
+            EngineActionIntent::Direct {
+                body:
+                    CanonicalActionBody::SendPeer {
+                        message_core_borsh,
+                        payload_borsh,
+                        ..
+                    },
+                ..
+            } => Some((message_core_borsh, payload_borsh)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sends.len(), 6); // Block announcement and proposal, each to three peers.
+    for broadcast in sends.as_chunks::<3>().0 {
+        assert!(
+            broadcast.iter().all(
+                |(core, payload)| std::sync::Arc::ptr_eq(core, broadcast[0].0)
+                    && std::sync::Arc::ptr_eq(payload, broadcast[0].1)
+            )
+        );
+    }
+    assert!(bundle.codec.is_priority_payload(VOTE));
+    assert!(!bundle.codec.is_priority_payload(PROPOSE));
+}
+
+#[test]
+fn proposal_sidecar_selects_the_current_block_before_sorted_historical_refs() {
+    let (_, bundle, keys) = setup(4096);
+    let codec = bundle.codec();
+    let historical = codec
+        .authentication
+        .sign_block(
+            &keys[0],
+            NodeId(1),
+            1,
+            Hash32(codec.genesis_block.0),
+            BlockValue {
+                block_id: types::BlockId([1; 32]),
+                parent_block_id: codec.genesis_block,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let block = codec
+        .authentication
+        .sign_block(
+            &keys[0],
+            NodeId(1),
+            2,
+            Authentication::block_id(&historical).unwrap(),
+            BlockValue {
+                block_id: types::BlockId([9; 32]),
+                parent_block_id: historical.value.block_id,
+                height: 2,
+            },
+        )
+        .unwrap();
+    let proposal = codec
+        .authentication
+        .sign_proposal(&keys[0], block, vec![Piece::Block(historical)])
+        .unwrap();
+    let bytes = borsh::to_vec(&WirePayload::Propose(proposal)).unwrap();
+    assert_eq!(
+        codec.extract_object_refs(PROPOSE, &bytes).unwrap()[0].object_id,
+        Hash32([1; 32])
+    );
+    assert_eq!(
+        codec
+            .preferred_sidecar(PROPOSE, &bytes)
+            .unwrap()
+            .unwrap()
+            .object_id,
+        Hash32([9; 32])
+    );
+}
+
+#[test]
 fn proposal_latency_starts_at_the_four_delta_slot_boundary() {
     let (_, bundle, keys) = setup(1001);
     let vote = bundle
@@ -862,14 +958,22 @@ fn continuation_survives_sleep_and_shares_send_retries() {
         );
         let output = apply(&mut *engine, current, 7413);
         assert_eq!(frames(&output).len(), 8);
+        let retry_intent = output
+            .action_intents
+            .iter()
+            .find(|intent| {
+                matches!(intent,
+                    EngineActionIntent::Direct { body: CanonicalActionBody::SendPeer {
+                        recipient: peer, message_id: id, ..
+                    }, .. } if *peer == recipient && id.0 == message_id.0
+                )
+            })
+            .expect("due retries share the first publication budget after wake")
+            .clone();
         let mut retry_timer = continuations(&output);
         assert_eq!(retry_timer.len(), 1);
         let retried = apply(&mut *engine, retry_timer.remove(0), 7414);
-        assert!(retried.action_intents.iter().any(|intent| matches!(intent,
-            EngineActionIntent::Direct { body: CanonicalActionBody::SendPeer {
-                recipient: peer, message_id: id, ..
-            }, .. } if *peer == recipient && id.0 == message_id.0
-        )));
+        assert_eq!(frames(&retried).len(), 1);
         assert!(continuations(&retried).is_empty());
         let feedback = apply(
             &mut *engine,
@@ -888,8 +992,8 @@ fn continuation_survives_sleep_and_shares_send_retries() {
             1,
             "a retry without an existing timer must arm one"
         );
-        let output = apply(&mut *engine, rearmed.remove(0), 7416);
-        assert_eq!(output.action_intents, retried.action_intents);
+        let output = apply(&mut *engine, rearmed.remove(0), 7417);
+        assert_eq!(output.action_intents, vec![retry_intent]);
     }
 }
 
@@ -1831,8 +1935,8 @@ fn verified_frame_reuse_rechecks_changed_envelopes_and_payloads() {
     };
     let verified = bundle.codec.authenticate_message(&message, None).unwrap();
     assert!(std::sync::Arc::ptr_eq(
-        &verified,
-        &bundle.codec.authenticate_message(&message, None).unwrap()
+        &verified.0,
+        &bundle.codec.authenticate_message(&message, None).unwrap().0
     ));
     let mut bad = message.clone();
     bad.auth_tag[0] ^= 1;
@@ -1846,8 +1950,8 @@ fn verified_frame_reuse_rechecks_changed_envelopes_and_payloads() {
     bad.payload_borsh = bytes.into();
     assert!(bundle.codec.authenticate_message(&bad, None).is_err());
     assert!(std::sync::Arc::ptr_eq(
-        &verified,
-        &bundle.codec.authenticate_message(&message, None).unwrap()
+        &verified.0,
+        &bundle.codec.authenticate_message(&message, None).unwrap().0
     ));
 }
 #[test]
@@ -2116,4 +2220,144 @@ fn simulator_drives_real_engine_at_absolute_slot_boundary() {
             ..
         }
     )));
+}
+
+#[test]
+fn send_retries_reuse_bytes_and_back_off_without_blocking_new_sends() {
+    let (mut engine, bundle, keys) = setup(4096);
+    wake(engine.as_mut());
+    for now in [1001, 1101, 1201, 1301, 1401] {
+        tick(engine.as_mut(), now);
+    }
+    let initial = apply(
+        engine.as_mut(),
+        proposal_ready(BlockValue {
+            block_id: BlockId([9; 32]),
+            parent_block_id: bundle.codec.genesis_block,
+            height: 1,
+        }),
+        1403,
+    );
+    let (recipient, id, mut previous) = initial
+        .action_intents
+        .iter()
+        .find_map(|intent| match intent {
+            EngineActionIntent::Direct {
+                body:
+                    CanonicalActionBody::SendPeer {
+                        recipient,
+                        message_id,
+                        payload_borsh,
+                        ..
+                    },
+                ..
+            } if matches!(
+                borsh::from_slice::<WirePayload>(payload_borsh).unwrap(),
+                WirePayload::Propose(_)
+            ) =>
+            {
+                Some((
+                    *recipient,
+                    types::MessageId(message_id.0),
+                    payload_borsh.clone(),
+                ))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(continuations(&initial).is_empty());
+    let start = std::time::Instant::now();
+    let mut attempts = 0;
+    let mut now = 1404;
+    let mut previous_delay = 0;
+    let mut bytes = 0;
+    loop {
+        let feedback = apply(
+            engine.as_mut(),
+            EngineEventBody::TransportFeedback {
+                source_action_id: ActionId([3; 32]),
+                recipient,
+                message_id: Some(id),
+                outcome: 3,
+            },
+            now,
+        );
+        let mut timers = continuations(&feedback);
+        assert_eq!(timers.len(), 1);
+        let deadline = feedback
+            .action_intents
+            .iter()
+            .find_map(|intent| match intent {
+                EngineActionIntent::Direct {
+                    body:
+                        CanonicalActionBody::Timer {
+                            timer:
+                                types::TimerOperation::Schedule {
+                                    timer_kind: 2,
+                                    deadline_value_ms,
+                                    ..
+                                },
+                        },
+                    ..
+                } => Some(*deadline_value_ms),
+                _ => None,
+            })
+            .unwrap();
+        let delay = deadline - now;
+        assert!(delay > previous_delay);
+        previous_delay = delay;
+        if deadline >= 1504 {
+            break;
+        }
+        now = deadline;
+        let output = apply(engine.as_mut(), timers.remove(0), now);
+        let payload = output
+            .action_intents
+            .iter()
+            .find_map(|intent| match intent {
+                EngineActionIntent::Direct {
+                    body:
+                        CanonicalActionBody::SendPeer {
+                            recipient: target,
+                            message_id,
+                            payload_borsh,
+                            ..
+                        },
+                    ..
+                } if *target == recipient && message_id.0 == id.0 => Some(payload_borsh.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&previous, &payload));
+        attempts += 1;
+        bytes += payload.len();
+        previous = payload;
+    }
+    eprintln!(
+        "CPU_PROBE retry simulated_ms=100 attempts={attempts} fresh_buffers=0 payload_bytes={bytes} elapsed_us={}",
+        start.elapsed().as_micros()
+    );
+    assert_eq!(attempts, 6);
+    let vote = bundle
+        .codec
+        .authentication()
+        .sign_vote(&keys[1], NodeId(2), 2, Hash32(bundle.codec.genesis_block.0))
+        .unwrap();
+    let received = apply(
+        engine.as_mut(),
+        peer_payload(&bundle, WirePayload::Vote(vote), 2),
+        now + 1,
+    );
+    let mut timers = continuations(&received);
+    assert_eq!(
+        timers.len(),
+        1,
+        "new traffic preempts the delayed retry timer"
+    );
+    let output = apply(engine.as_mut(), timers.remove(0), now + 2);
+    assert!(
+        frames(&output)
+            .iter()
+            .any(|payload| matches!(payload, WirePayload::Vote(_)))
+    );
 }

@@ -11,6 +11,12 @@ use crate::ContentInsertError;
 use crate::peers::ProtocolSendReservation;
 
 #[derive(Clone)]
+struct PreparedSend {
+    canonical: runtime_transport::CanonicalProtocolSend,
+    with_sidecar: Arc<tokio::sync::OnceCell<runtime_transport::CanonicalProtocolSend>>,
+}
+
+#[derive(Clone)]
 pub(super) struct SendWorkerContext {
     pub(super) host: HostHandle,
     pub(super) local_auth: Arc<LocalProtocolAuthenticator>,
@@ -36,14 +42,13 @@ pub(super) async fn send_loop(
     transport_active_capacity: usize,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
-    let mut prepared: Option<runtime_transport::CanonicalProtocolSend> = None;
-    let mut queue: PeerSendQueue<(SendPeerTask, runtime_transport::CanonicalProtocolSend)> =
-        PeerSendQueue::new(
-            capacity,
-            peer_count,
-            transport_active_capacity,
-            context.control_send_reserve,
-        );
+    let mut prepared: Option<PreparedSend> = None;
+    let mut queue: PeerSendQueue<(SendPeerTask, PreparedSend)> = PeerSendQueue::new(
+        capacity,
+        peer_count,
+        transport_active_capacity,
+        context.control_send_reserve,
+    );
     let mut workers = tokio::task::JoinSet::new();
     let mut capacity_waiters = tokio::task::JoinSet::new();
     let (worker_shutdown, _) = tokio::sync::watch::channel(false);
@@ -57,7 +62,7 @@ pub(super) async fn send_loop(
                 let reservation = if peer == context.local_node_id {
                     None
                 } else {
-                    match context.p2p.reserve_protocol_send(peer, &send) {
+                    match context.p2p.reserve_protocol_send(peer, &send.canonical) {
                         Ok(reservation) => Some(reservation),
                         Err(P2pSendError::Transport(
                             runtime_transport::TransportError::WouldBlock,
@@ -79,8 +84,14 @@ pub(super) async fn send_loop(
                     }
                 };
                 let context = context.clone();
-                let shutdown = worker_shutdown.subscribe();
+                let mut shutdown = worker_shutdown.subscribe();
                 workers.spawn(async move {
+                    let send = tokio::select! {
+                        _ = shutdown.changed() => return (peer, control, Ok(())),
+                        send = send.with_sidecar.get_or_init(|| attach_proposal_sidecar(
+                            send.canonical.clone(), &task, &context.coordinator, context.max_object_bytes,
+                        )) => send.clone(),
+                    };
                     (
                         peer,
                         control,
@@ -105,26 +116,14 @@ pub(super) async fn send_loop(
                 }
                 task = receiver.recv(), if source_open => {
                     let Some(task) = task else { source_open = false; continue; };
-                    if prepared.as_ref().is_none_or(|send| !send.shares_bytes(&task.message_core_borsh, &task.payload_borsh)) {
-                        prepared = Some(attach_proposal_sidecar(
-                            context.local_auth.prepare(
-                                Arc::clone(&task.message_core_borsh),
-                                Arc::clone(&task.payload_borsh),
-                                factory.verifier_bundle().codec(),
-                            )?,
-                            &task,
-                            &context.coordinator,
-                            context.max_object_bytes,
-                        ).await);
-                    }
-                    let prepared_send = prepared.as_ref().expect("prepared send");
+                    let codec = factory.verifier_bundle();
+                    let core: types::ProtocolMessageCore = types::strict_decode(
+                        &task.message_core_borsh, task.message_core_borsh.len(),
+                    )?;
                     let control = task.recipient == context.local_node_id
-                        || prepared_send.uses_control_position();
+                        || core.consensus_position.position_kind == types::ConsensusPositionKind::Control
+                        || codec.codec().is_priority_payload(core.payload_kind);
                     if !queue.can_accept(task.recipient, control) {
-                        // No reservation, content lease, or exact outbox ownership
-                        // exists yet. Complete this exact action as retryable so
-                        // its correlated message ID can advance the engine while
-                        // the saturated peer cannot consume another peer's share.
                         context.host.complete_with_backpressure(ActionCompletion::SendPeer {
                             ticket: task.context.ticket,
                             outcome: TransportOutcome::new(TRANSPORT_RETRYABLE_FAILURE)
@@ -132,6 +131,17 @@ pub(super) async fn send_loop(
                         }).await?;
                         continue;
                     }
+                    if prepared.as_ref().is_none_or(|send| !send.canonical.shares_bytes(&task.message_core_borsh, &task.payload_borsh)) {
+                        prepared = Some(PreparedSend {
+                            canonical: context.local_auth.prepare(
+                                Arc::clone(&task.message_core_borsh),
+                                Arc::clone(&task.payload_borsh),
+                                codec.codec(),
+                            )?,
+                            with_sidecar: Arc::new(tokio::sync::OnceCell::new()),
+                        });
+                    }
+                    let prepared_send = prepared.as_ref().expect("prepared send");
                     let send = prepared_send.clone();
                     queue.push(task.recipient, (task, send), control);
                 }
@@ -347,6 +357,7 @@ struct PeerSendQueue<T> {
     peer_resident_capacity: usize,
     peer_non_control_resident_capacity: usize,
     peer_active_capacity: usize,
+    peer_non_control_active_capacity: usize,
 }
 
 struct PeerWaiting<T> {
@@ -424,6 +435,8 @@ impl<T> PeerSendQueue<T> {
             peer_resident_capacity,
             peer_non_control_resident_capacity: peer_resident_capacity - resident_reserve,
             peer_active_capacity,
+            peer_non_control_active_capacity: peer_active_capacity
+                - progress_reserve.min(peer_active_capacity.saturating_sub(1)),
         }
     }
 
@@ -482,21 +495,16 @@ impl<T> PeerSendQueue<T> {
             if active_total >= active_capacity {
                 return None;
             }
-            let front_control = waiting.entries.front().map(|(_, control)| *control)?;
-            if !reservation_blocked.contains(&(*peer, front_control)) {
-                return Some((*peer, 0));
-            }
-            if *peer == local_node_id
-                || front_control
-                || !reservation_blocked.contains(&(*peer, false))
-                || reservation_blocked.contains(&(*peer, true))
-            {
-                return None;
-            }
+            let non_control_active = self.active.get(peer).map_or(0, |active| active.non_control);
             waiting
                 .entries
                 .iter()
-                .position(|(_, control)| *control)
+                .position(|(_, control)| {
+                    !reservation_blocked.contains(&(*peer, *control))
+                        && (*control
+                            || *peer == local_node_id
+                            || non_control_active < self.peer_non_control_active_capacity)
+                })
                 .map(|index| (*peer, index))
         })?;
         let waiting = self.waiting.get_mut(&peer).expect("queued peer");
@@ -621,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn control_reserve_changes_admission_without_changing_peer_fifo() {
+    fn control_reserve_keeps_active_capacity_and_preserves_each_class_fifo() {
         let mut queue = PeerSendQueue::new(20, 2, 8, 4);
         let no_local_peer = NodeId(u32::MAX);
         let blocked = BTreeSet::new();
@@ -634,7 +642,7 @@ mod tests {
         assert!(!queue.can_accept(NodeId(1), false));
         assert!(queue.can_accept(NodeId(1), true));
         queue.push(NodeId(1), 99, true);
-        for expected in 0..6 {
+        for expected in 0..4 {
             assert_eq!(
                 queue.pop_ready(no_local_peer, &blocked),
                 Some((NodeId(1), expected, false))
@@ -645,6 +653,13 @@ mod tests {
             Some((NodeId(1), 99, true))
         );
         assert_eq!(queue.pop_ready(no_local_peer, &blocked), None);
+        for expected in 4..6 {
+            queue.complete(NodeId(1), false);
+            assert_eq!(
+                queue.pop_ready(no_local_peer, &blocked),
+                Some((NodeId(1), expected, false))
+            );
+        }
     }
 
     #[test]

@@ -9,7 +9,9 @@
 
 mod bridge;
 mod codec;
+mod delta;
 mod handshake;
+mod multiplex;
 mod session;
 mod startup_ignore;
 mod sync;

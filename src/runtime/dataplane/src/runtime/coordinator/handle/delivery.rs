@@ -5,9 +5,10 @@ use super::CommittedBlockMeasurement;
 #[cfg(feature = "performance")]
 use super::Instant;
 use super::{
-    Address32, BTreeMap, CoordinatorCommand, CoordinatorHandle, DeliveryIntent, DeliveryResult,
-    ExecutedBlock, FinalizationPlan, FinalizationUpdate, FinalizedBatch, LedgerFinalization, Nonce,
-    ParentState, PreparedFinalization, Result, VecDeque, ensure, prepare_finalization,
+    Address32, Arc, BTreeMap, CoordinatorCommand, CoordinatorHandle, DeliveryIntent,
+    DeliveryResult, ExecutedBlock, FinalizationPlan, FinalizationUpdate, FinalizedBatch,
+    LedgerFinalization, Nonce, ParentState, PreparedFinalization, Result, VecDeque, ensure,
+    prepare_finalization,
 };
 
 impl CoordinatorHandle {
@@ -105,13 +106,12 @@ impl CoordinatorHandle {
             let executed = if let Some(executed) = execution {
                 ExecutedBlock::clone(executed.as_ref())
             } else {
-                let decoded =
-                    types::strict_decode(&block.canonical_bytes, self.peer_max_object_bytes)?;
-                self.consensus_verifier.execute_and_validate_block(
-                    &parent,
+                let prepared = self.consensus_verifier.prepare_canonical_block(
                     block.value.block_id,
-                    decoded,
-                )?
+                    Arc::clone(&block.canonical_bytes),
+                )?;
+                self.consensus_verifier
+                    .execute_prepared_block(&parent, &prepared)?
             };
             ensure!(
                 super::super::block_value(&executed) == block.value

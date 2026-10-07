@@ -74,11 +74,41 @@ where
     }
     let value: T = from_slice(bytes).map_err(StrictBorshError::Decode)?;
     value.validate()?;
-    let canonical = to_vec(&value).map_err(StrictBorshError::Encode)?;
-    if canonical != bytes {
+    if !is_canonical_encoding(&value, bytes).map_err(StrictBorshError::Encode)? {
         return Err(StrictBorshError::NonCanonical);
     }
     Ok(value)
+}
+
+/// Compares the entire canonical encoding without an input-sized allocation.
+/// This does not replace the owning type's semantic validation.
+/// # Errors
+/// Returns an error if the value cannot be serialized.
+pub fn is_canonical_encoding<T: BorshSerialize>(value: &T, bytes: &[u8]) -> io::Result<bool> {
+    let mut canonical = CanonicalComparison {
+        remaining: bytes,
+        matches: true,
+    };
+    value.serialize(&mut canonical)?;
+    Ok(canonical.matches && canonical.remaining.is_empty())
+}
+
+// Compare the complete re-encoding without allocating another input-sized buffer.
+struct CanonicalComparison<'a> {
+    remaining: &'a [u8],
+    matches: bool,
+}
+
+impl io::Write for CanonicalComparison<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.matches &= self.remaining.get(..bytes.len()) == Some(bytes);
+        self.remaining = self.remaining.get(bytes.len()..).unwrap_or_default();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error)]

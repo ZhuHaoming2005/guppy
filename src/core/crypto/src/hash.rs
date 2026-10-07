@@ -176,8 +176,17 @@ pub fn block_id(header: &BlockHeader) -> Result<BlockId, CryptoError> {
 }
 
 pub fn execution_result_digest(result: &ExecutionResultCore) -> Result<Hash32, CryptoError> {
-    result.validate()?;
-    hash_borsh("execution/result", result)
+    execution_result_digest_parts(result.tx_id, result.result_code, &result.changed_accounts)
+}
+
+/// Hashes the same canonical result using a borrowed account list.
+pub fn execution_result_digest_parts(
+    tx_id: TxId,
+    result_code: u8,
+    accounts: &[types::ChangedAccount],
+) -> Result<Hash32, CryptoError> {
+    ExecutionResultCore::validate_parts(result_code, accounts)?;
+    hash_borsh("execution/result", &(tx_id, result_code, accounts))
 }
 
 pub fn payload_hash(payload_borsh: &[u8]) -> Result<Hash32, CryptoError> {

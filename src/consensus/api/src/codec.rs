@@ -32,6 +32,12 @@ pub trait ProtocolCodec: Send + Sync {
 
     fn native_proof_descriptors(&self) -> &[NativeProofDescriptor];
 
+    /// Reserves host SEND capacity for latency-sensitive payloads, independently
+    /// of their consensus coordinate. This is not an authentication decision.
+    fn is_priority_payload(&self, _kind: u16) -> bool {
+        false
+    }
+
     /// Nominal start of a locally authored proposal's scheduled round, for
     /// performance measurement only. The host maps it through its boot clock.
     /// Return None when proposal latency starts at SEND dispatch instead.

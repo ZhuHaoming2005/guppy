@@ -58,7 +58,7 @@ pub struct SessionFrame {
     #[prost(uint64, optional, tag = "4")]
     pub frame_seq: Option<u64>,
     /// Exactly one semantic body must be present.
-    #[prost(oneof = "session_frame::Body", tags = "10, 11, 12, 13")]
+    #[prost(oneof = "session_frame::Body", tags = "10, 11, 12, 13, 14")]
     pub body: Option<session_frame::Body>,
 }
 
@@ -79,11 +79,38 @@ pub mod session_frame {
         /// Transport-only acknowledgement/liveness/close/error control.
         #[prost(message, tag = "13")]
         Control(super::TransportControl),
+        /// One bounded piece of a larger body, multiplexed between traffic lanes.
+        #[prost(message, tag = "14")]
+        Fragment(super::FrameFragment),
     }
 }
 
 /// Stable convenience alias for the generated-style nested oneof.
 pub use session_frame::Body as SessionBody;
+
+/// Encoding of one reassembled session body; nested fragments are rejected.
+#[derive(Clone, Eq, PartialEq, prost::Message)]
+pub struct FrameContent {
+    #[prost(oneof = "session_frame::Body", tags = "10, 11, 12, 13, 14")]
+    pub body: Option<SessionBody>,
+}
+
+/// Each lane has at most one incomplete body in an authenticated session.
+/// Every piece still carries the exact next outer session sequence.
+#[derive(Clone, Eq, PartialEq, prost::Message)]
+pub struct FrameFragment {
+    #[prost(uint32, tag = "1")]
+    pub lane: u32,
+    #[prost(uint32, tag = "2")]
+    pub total_bytes: u32,
+    #[prost(uint32, tag = "3")]
+    pub offset: u32,
+    #[prost(bytes = "bytes", tag = "4")]
+    pub body_bytes: prost::bytes::Bytes,
+    /// Zero for literal content; otherwise the exact bounded delta output size.
+    #[prost(uint32, tag = "5")]
+    pub decoded_bytes: u32,
+}
 
 /// A transport wrapper for a canonical semantic protocol message.
 #[derive(Clone, Eq, PartialEq, prost::Message)]
@@ -280,6 +307,21 @@ impl SessionBody {
             SessionBody::Transaction(frame) => frame.validate(limits),
             SessionBody::Sync(frame) => frame.validate(limits),
             SessionBody::Control(frame) => frame.validate(),
+            SessionBody::Fragment(frame) => {
+                if frame.lane >= 3
+                    || frame.total_bytes == 0
+                    || frame.body_bytes.is_empty()
+                    || frame.body_bytes.len() > limits.max_sync_chunk_bytes.min(16 * 1024)
+                    || (frame.offset as usize)
+                        .checked_add(frame.body_bytes.len())
+                        .is_none_or(|end| end > frame.total_bytes as usize)
+                {
+                    return Err(WireValidationError::AllocationLimitExceeded(
+                        "fragment bounds",
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 }

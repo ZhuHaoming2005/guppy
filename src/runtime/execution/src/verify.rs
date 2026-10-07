@@ -3,6 +3,7 @@
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque, hash_map::Entry, hash_map::RandomState},
     hash::BuildHasher,
     mem::size_of,
@@ -330,7 +331,7 @@ impl PreparedTransactionBatch<'_> {
 #[derive(Debug)]
 struct PreparedTypedTransaction<'a> {
     config: ExecutionConfig,
-    canonical_bytes: Arc<[u8]>,
+    canonical_bytes: Cow<'a, [u8]>,
     transaction: &'a SignedTransfer,
     tx_id: TxId,
     sender: Address32,
@@ -564,6 +565,18 @@ impl BatchVerifier {
         let mut prepared = Vec::with_capacity(canonical_transactions.len());
         for bytes in canonical_transactions {
             budget.add(bytes.len())?;
+            let tx_id = transaction_id_from_canonical_bytes(&bytes)?;
+            if let Some(cached) = self.cache.lookup_parts(config, tx_id, &bytes)? {
+                prepared.push(UnverifiedTransaction {
+                    config,
+                    canonical_bytes: Arc::clone(&cached.canonical_bytes),
+                    transaction: Arc::clone(&cached.transaction),
+                    tx_id,
+                    sender: cached.sender,
+                    access: cached.access,
+                });
+                continue;
+            }
             let transaction: SignedTransfer =
                 strict_decode(bytes.as_ref(), config.max_tx_bytes as usize)
                     .map_err(|_| ExecutionError::Encoding)?;
@@ -589,30 +602,42 @@ impl BatchVerifier {
         I: IntoIterator<Item = SignedTransfer>,
     {
         let transactions = transactions.into_iter().collect::<Vec<_>>();
-        let prepared = Self::prepare_typed_batch(config, &transactions)?;
+        let prepared = Self::prepare_typed_batch(config, &transactions, None)?;
         self.verify_prepared_typed_batch(prepared)
     }
 
     /// Canonically encodes and projects a typed batch without scheduling
     /// signature work.
-    pub(crate) fn prepare_typed_batch(
+    pub(crate) fn prepare_typed_batch<'a>(
         config: ExecutionConfig,
-        transactions: &[SignedTransfer],
-    ) -> Result<PreparedTransactionBatch<'_>, ExecutionError> {
+        transactions: &'a [SignedTransfer],
+        mut canonical: Option<&'a [u8]>,
+    ) -> Result<PreparedTransactionBatch<'a>, ExecutionError> {
         let config = config.validate()?;
+        if transactions.len() > config.max_transactions_per_block as usize {
+            return Err(ExecutionError::CandidateBatchLimit);
+        }
         let mut budget = BatchBudget::new(
             config.max_transactions_per_block as usize,
             config.max_block_bytes as usize,
         );
-        let mut prepared = Vec::new();
-        let mut transaction_ids = Vec::new();
+        let mut prepared = Vec::with_capacity(transactions.len());
+        let mut transaction_ids = Vec::with_capacity(transactions.len());
         for transaction in transactions {
             if transaction.unsigned.memo.len() > budget.max_bytes {
                 return Err(ExecutionError::CandidateBatchLimit);
             }
-            let canonical = to_vec(&transaction).map_err(|_| ExecutionError::Encoding)?;
-            budget.add(canonical.len())?;
-            let canonical_bytes: Arc<[u8]> = Arc::from(canonical);
+            // Borrow only from the full block's already checked canonical encoding.
+            let canonical_bytes = if let Some(bytes) = canonical {
+                let len =
+                    borsh::object_length(transaction).map_err(|_| ExecutionError::Encoding)?;
+                let transaction_bytes = bytes.get(..len).ok_or(ExecutionError::Encoding)?;
+                canonical = Some(&bytes[len..]);
+                Cow::Borrowed(transaction_bytes)
+            } else {
+                Cow::Owned(to_vec(transaction).map_err(|_| ExecutionError::Encoding)?)
+            };
+            budget.add(canonical_bytes.len())?;
             let (tx_id, sender, access) =
                 project_unverified(config, canonical_bytes.as_ref(), transaction)?;
             transaction_ids.push(tx_id);
@@ -624,6 +649,9 @@ impl BatchVerifier {
                 sender,
                 access,
             });
+        }
+        if canonical.is_some_and(|remaining| !remaining.is_empty()) {
+            return Err(ExecutionError::Encoding);
         }
         let canonical_body_bytes = budget
             .bytes
@@ -742,7 +770,7 @@ impl BatchVerifier {
             };
             let candidate = UnverifiedTransaction {
                 config: candidate.config,
-                canonical_bytes: candidate.canonical_bytes,
+                canonical_bytes: Arc::from(candidate.canonical_bytes.as_ref()),
                 transaction: Arc::new(candidate.transaction.clone()),
                 tx_id: candidate.tx_id,
                 sender: candidate.sender,

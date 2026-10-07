@@ -19,7 +19,7 @@ use tokio::{
     task::JoinHandle,
 };
 use types::{GenesisContext, Hash32, MessageAck, NodeId, SessionId, TxGossipResult};
-use wire::{ConnectionBody, ConnectionFrame, ConnectionPhase, SessionBody};
+use wire::ConnectionPhase;
 
 use crate::{
     AcceptedInbound, AuthenticatedFrameTransport, CanonicalProtocolSend, ControlEvent,
@@ -32,6 +32,10 @@ use crate::{
 const FRAME_WRITE_BASE_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_WRITE_MAX_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAME_WRITE_MIN_BYTES_PER_SECOND: usize = 64 * 1024;
+
+/// Maximum unacknowledged transaction batches per peer in either direction.
+// ponytail: fixed receive window; negotiate peer credits before raising it.
+pub const MAX_TRANSACTION_GOSSIP_WINDOW: usize = 4;
 
 struct ProtocolDispatchQueue {
     capacity: usize,
@@ -265,6 +269,7 @@ pub struct RemotePeerSender {
     sync_authenticator: SyncAuthenticator,
     ready: Arc<AtomicBool>,
     protocol_writes: Arc<FrameWriteTracker>,
+    protocol_data_writes: Arc<FrameWriteTracker>,
     candidate_writes: Arc<FrameWriteTracker>,
     sync_writes: Arc<FrameWriteTracker>,
 }
@@ -405,21 +410,28 @@ impl FrameWriteTracker {
     }
 
     fn complete_next(&self) -> Result<(), TransportError> {
-        let (token, completed) = self
+        let mut state = self
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .pop_front()
-            .ok_or(TransportError::Domain(
-                "frame writer completion without queued receipt",
-            ))?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TransportError::QueueClosed);
+        }
+        let (token, completed) = state.pending.pop_front().ok_or(TransportError::Domain(
+            "frame writer completion without queued receipt",
+        ))?;
         self.completed.store(token, Ordering::Release);
         completed.notify_waiters();
         Ok(())
     }
 
     fn close(&self) {
+        // Teardown and the independent writer serialize the final watermark:
+        // a receipt reported closed cannot later become written.
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.closed_changed.notify_waiters();
         }
@@ -428,6 +440,7 @@ impl FrameWriteTracker {
 
 struct FrameWriteLifecycle {
     protocol: Arc<FrameWriteTracker>,
+    protocol_data: Arc<FrameWriteTracker>,
     candidate: Arc<FrameWriteTracker>,
     sync: Arc<FrameWriteTracker>,
 }
@@ -435,6 +448,7 @@ struct FrameWriteLifecycle {
 impl Drop for FrameWriteLifecycle {
     fn drop(&mut self) {
         self.protocol.close();
+        self.protocol_data.close();
         self.candidate.close();
         self.sync.close();
     }
@@ -494,11 +508,17 @@ impl RemotePeerSender {
         send: &CanonicalProtocolSend,
     ) -> Result<FrameWriteReceipt, TransportError> {
         self.ensure_ready()?;
-        let permit = self.queue.reserve_protocol().await?;
+        let large = send.is_large();
+        let permit = self.queue.reserve_protocol(large).await?;
         let body = self.authenticator.protocol_body(send)?;
         self.ensure_ready()?;
         self.queue.validate_protocol(&body)?;
-        self.protocol_writes.try_enqueue(|| {
+        let tracker = if large {
+            &self.protocol_data_writes
+        } else {
+            &self.protocol_writes
+        };
+        tracker.try_enqueue(|| {
             permit.send(body);
             Ok(())
         })
@@ -510,8 +530,14 @@ impl RemotePeerSender {
         send: &CanonicalProtocolSend,
     ) -> Result<FrameWriteReceipt, TransportError> {
         self.ensure_ready()?;
-        self.protocol_writes.try_enqueue(|| {
-            self.queue.try_send_protocol_with(move || {
+        let large = send.is_large();
+        let tracker = if large {
+            &self.protocol_data_writes
+        } else {
+            &self.protocol_writes
+        };
+        tracker.try_enqueue(|| {
+            self.queue.try_send_protocol_with(large, move || {
                 let body = self.authenticator.protocol_body(send)?;
                 self.ensure_ready()?;
                 Ok(body)
@@ -610,6 +636,7 @@ pub struct PeerSessionHandle {
     sender: RemotePeerSender,
     active: Arc<AtomicBool>,
     activation: Arc<Notify>,
+    cancelled: Arc<AtomicBool>,
     task: Option<JoinHandle<Result<(), TransportError>>>,
 }
 
@@ -661,6 +688,7 @@ impl PeerSessionHandle {
 
     /// Cancels both halves. Readiness is cleared before cancellation.
     pub fn abort(&self) {
+        self.cancelled.store(true, Ordering::Release);
         self.sender.ready.store(false, Ordering::Release);
         if let Some(task) = &self.task {
             task.abort();
@@ -670,10 +698,7 @@ impl PeerSessionHandle {
 
 impl Drop for PeerSessionHandle {
     fn drop(&mut self) {
-        self.sender.ready.store(false, Ordering::Release);
-        if let Some(task) = &self.task {
-            task.abort();
-        }
+        self.abort();
     }
 }
 
@@ -726,7 +751,10 @@ pub fn spawn_peer_session(
     let ready = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicBool::new(false));
     let activation = Arc::new(Notify::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let writer_cancelled = Arc::clone(&cancelled);
     let protocol_writes = Arc::new(FrameWriteTracker::new());
+    let protocol_data_writes = Arc::new(FrameWriteTracker::new());
     let candidate_writes = Arc::new(FrameWriteTracker::new());
     let sync_writes = Arc::new(FrameWriteTracker::new());
     let sender = RemotePeerSender {
@@ -744,6 +772,7 @@ pub fn spawn_peer_session(
         sync_authenticator,
         ready: Arc::clone(&ready),
         protocol_writes: Arc::clone(&protocol_writes),
+        protocol_data_writes: Arc::clone(&protocol_data_writes),
         candidate_writes: Arc::clone(&candidate_writes),
         sync_writes: Arc::clone(&sync_writes),
     };
@@ -752,6 +781,7 @@ pub fn spawn_peer_session(
     // The unpolled future must own teardown too: abort can precede its first poll.
     let write_lifecycle = FrameWriteLifecycle {
         protocol: Arc::clone(&protocol_writes),
+        protocol_data: Arc::clone(&protocol_data_writes),
         candidate: Arc::clone(&candidate_writes),
         sync: Arc::clone(&sync_writes),
     };
@@ -761,8 +791,9 @@ pub fn spawn_peer_session(
             task_activation.notified().await;
         }
         let (mut reader, mut writer) = transport.into_split();
-        let (candidate_sender, mut candidate_receiver) =
-            tokio::sync::mpsc::channel::<DeferredTransactionCandidates>(1);
+        let (candidate_sender, mut candidate_receiver) = tokio::sync::mpsc::channel::<
+            DeferredTransactionCandidates,
+        >(MAX_TRANSACTION_GOSSIP_WINDOW);
         let protocol_dispatch = Arc::new(ProtocolDispatchQueue::new(
             config.max_pending_protocol_sends_per_peer,
         ));
@@ -829,12 +860,14 @@ pub fn spawn_peer_session(
                 let accepted =
                     session.accept_inbound_deferred_candidates(frame, config.codec.codec())?;
                 match accepted {
+                    AcceptedInbound::Pending => {}
                     AcceptedInbound::TransactionCandidates(candidates) => {
                         match candidate_sender.try_send(candidates) {
                             // Keep reading the shared ordered stream without decoding
-                            // another inner transaction batch when admission is full. The
-                            // sender retains its batch until a result and therefore retries
-                            // under its independently bounded gossip policy.
+                            // another inner batch when admission is full. The buffer holds
+                            // the entire sender window, even before candidate_loop polls.
+                            // Excess traffic (including timed-out retransmissions) remains
+                            // bounded and unacknowledged for the sender's retry policy.
                             Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                                 return Err(TransportError::QueueClosed);
@@ -881,41 +914,61 @@ pub fn spawn_peer_session(
             Ok::<(), TransportError>(())
         };
         let (writer_shutdown, writer_shutdown_receiver) = oneshot::channel();
-        let writer_loop = write_peer_frames(
-            &mut writer,
-            receiver,
-            frame_limits,
-            &protocol_writes,
-            &candidate_writes,
-            &sync_writes,
-            writer_shutdown_receiver,
-        );
-        tokio::pin!(candidate_loop, protocol_loop, reader_loop, writer_loop);
-        let result = tokio::select! {
-            value = &mut reader_loop => match value {
-                Err(TransportError::QueueFull) => {
-                    ready.store(false, Ordering::Release);
-                    protocol_dispatch.close();
-                    tokio::select! {
-                        value = &mut protocol_loop => match value {
-                            Ok(()) => {
-                                let _ = writer_shutdown.send(());
-                                match (&mut writer_loop).await {
-                                    Ok(()) => Err(TransportError::QueueFull),
-                                    Err(error) => Err(error),
+        // A reader's synchronous codec work must not prevent the writer from
+        // being polled on another runtime worker. The set aborts it on teardown.
+        let mut writers = tokio::task::JoinSet::new();
+        writers.spawn(async move {
+            write_peer_frames(
+                &mut writer,
+                receiver,
+                frame_limits,
+                [
+                    &protocol_writes,
+                    &protocol_data_writes,
+                    &candidate_writes,
+                    &sync_writes,
+                ],
+                writer_shutdown_receiver,
+                writer_cancelled,
+            )
+            .await
+        });
+        let result = {
+            let writer_loop = async {
+                writers
+                    .join_next()
+                    .await
+                    .ok_or(TransportError::QueueClosed)?
+                    .map_err(|_| TransportError::Domain("peer writer task"))?
+            };
+            tokio::pin!(candidate_loop, protocol_loop, reader_loop, writer_loop);
+            tokio::select! {
+                value = &mut reader_loop => match value {
+                    Err(TransportError::QueueFull) => {
+                        ready.store(false, Ordering::Release);
+                        protocol_dispatch.close();
+                        tokio::select! {
+                            value = &mut protocol_loop => match value {
+                                Ok(()) => {
+                                    let _ = writer_shutdown.send(());
+                                    match (&mut writer_loop).await {
+                                        Ok(()) => Err(TransportError::QueueFull),
+                                        Err(error) => Err(error),
+                                    }
                                 }
-                            }
-                            Err(error) => Err(error),
-                        },
-                        value = &mut writer_loop => value,
+                                Err(error) => Err(error),
+                            },
+                            value = &mut writer_loop => value,
+                        }
                     }
-                }
-                value => value,
-            },
-            value = &mut writer_loop => value,
-            value = &mut candidate_loop => value,
-            value = &mut protocol_loop => value,
+                    value => value,
+                },
+                value = &mut writer_loop => value,
+                value = &mut candidate_loop => value,
+                value = &mut protocol_loop => value,
+            }
         };
+        writers.abort_all();
         ready.store(false, Ordering::Release);
         ingress.disconnected(remote_node_id).await;
         result
@@ -924,6 +977,7 @@ pub fn spawn_peer_session(
         sender,
         active,
         activation,
+        cancelled,
         task: Some(task),
     })
 }
@@ -932,10 +986,9 @@ async fn write_peer_frames(
     writer: &mut crate::AuthenticatedFrameWriter,
     mut receiver: PeerOutboundReceiver,
     frame_limits: crate::FrameLimits,
-    protocol_writes: &FrameWriteTracker,
-    candidate_writes: &FrameWriteTracker,
-    sync_writes: &FrameWriteTracker,
+    trackers: [&FrameWriteTracker; 4],
     mut shutdown: oneshot::Receiver<()>,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<(), TransportError> {
     let mut draining = false;
     loop {
@@ -961,11 +1014,14 @@ async fn write_peer_frames(
                 Err(TransportError::QueueClosed)
             };
         };
-        let protocol = is_protocol(&frame);
-        let transaction_candidate = is_transaction_candidate(&frame);
-        let sync = is_sync(&frame);
-        let deadline = frame_write_timeout(frame.encoded_len());
-        tokio::time::timeout(
+        if cancelled.load(Ordering::Acquire) {
+            return Err(TransportError::QueueClosed);
+        }
+        let completion = receiver.take_write_completion();
+        let deadline = receiver.write_deadline().unwrap_or_else(|| {
+            tokio::time::Instant::now() + frame_write_timeout(frame.encoded_len())
+        });
+        tokio::time::timeout_at(
             deadline,
             writer.send_connection_frame(&frame, ConnectionPhase::Established, frame_limits),
         )
@@ -976,27 +1032,20 @@ async fn write_peer_frames(
                 "established peer frame write timed out",
             ))
         })??;
-        if protocol {
-            protocol_writes.complete_next()?;
-        }
-        if transaction_candidate {
-            candidate_writes.complete_next()?;
-        }
-        if sync {
-            sync_writes.complete_next()?;
+        if let Some(completion) = completion {
+            use crate::multiplex::WriteCompletion;
+            let index = match completion {
+                WriteCompletion::Protocol => 0,
+                WriteCompletion::ProtocolData => 1,
+                WriteCompletion::Candidates => 2,
+                WriteCompletion::Sync => 3,
+            };
+            trackers[index].complete_next()?;
         }
     }
 }
 
-fn is_protocol(frame: &ConnectionFrame) -> bool {
-    matches!(
-        frame.body.as_ref(),
-        Some(ConnectionBody::Session(session))
-            if matches!(session.body.as_ref(), Some(SessionBody::Protocol(_)))
-    )
-}
-
-fn frame_write_timeout(encoded_bytes: usize) -> Duration {
+pub(crate) fn frame_write_timeout(encoded_bytes: usize) -> Duration {
     let transfer_seconds = encoded_bytes
         .div_ceil(FRAME_WRITE_MIN_BYTES_PER_SECOND)
         .max(1);
@@ -1005,25 +1054,6 @@ fn frame_write_timeout(encoded_bytes: usize) -> Duration {
             u64::try_from(transfer_seconds).unwrap_or(u64::MAX),
         ))
         .min(FRAME_WRITE_MAX_TIMEOUT)
-}
-
-fn is_transaction_candidate(frame: &ConnectionFrame) -> bool {
-    matches!(
-        frame.body.as_ref(),
-        Some(ConnectionBody::Session(session))
-            if matches!(
-                session.body.as_ref(),
-                Some(SessionBody::Transaction(transaction)) if transaction.kind == Some(1)
-            )
-    )
-}
-
-fn is_sync(frame: &ConnectionFrame) -> bool {
-    matches!(
-        frame.body.as_ref(),
-        Some(ConnectionBody::Session(session))
-            if matches!(session.body.as_ref(), Some(SessionBody::Sync(_)))
-    )
 }
 
 #[cfg(test)]
@@ -1075,5 +1105,12 @@ mod frame_write_tracker_tests {
             unfinished.wait_for_write().await,
             Err(TransportError::QueueClosed)
         ));
+        assert!(matches!(
+            tracker.complete_next(),
+            Err(TransportError::QueueClosed)
+        ));
+        assert!(!unfinished.is_written());
+        first.wait_for_write().await.unwrap();
+        second.wait_for_write().await.unwrap();
     }
 }

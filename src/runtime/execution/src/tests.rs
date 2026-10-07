@@ -10,6 +10,57 @@ use types::{
 
 use super::*;
 
+#[test]
+fn canonical_block_reuses_bytes_but_rechecks_content_parent_and_configuration() {
+    let sender = key(64);
+    let parent = parent([(
+        address(&sender),
+        AccountState {
+            balance: Balance(100),
+            next_nonce: Nonce(0),
+        },
+    )]);
+    let verifier = BatchVerifier::new(2, 64);
+    let candidates = verifier
+        .verify_typed_batch(config(), [transfer(&sender, address(&sender), 1, 0)])
+        .unwrap();
+    let block = build_block_from_verified_allowing_empty_with_pool(
+        config(),
+        &parent,
+        candidates.iter().cloned(),
+        1,
+        config().max_block_bytes,
+        &verifier.execution_pool(),
+    )
+    .unwrap();
+    let bytes = block.shared_canonical_block_bytes();
+    let prepared =
+        prepare_canonical_block(config(), block.block_id(), Arc::clone(&bytes), &verifier).unwrap();
+    assert!(Arc::ptr_eq(&bytes, &prepared.canonical_block_bytes()));
+    assert!(Arc::ptr_eq(&candidates[0], &prepared.transactions()[0]));
+    assert_eq!(
+        execute_prepared_block(config(), &parent, &prepared).unwrap(),
+        block
+    );
+    let mut wrong_parent = parent.clone();
+    wrong_parent.block_id = BlockId([0xff; 32]);
+    assert!(execute_prepared_block(config(), &wrong_parent, &prepared).is_err());
+    let mut corrupt = bytes.to_vec();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(
+        prepare_canonical_block(config(), block.block_id(), Arc::from(corrupt), &verifier).is_err()
+    );
+    let mut trailing = bytes.to_vec();
+    trailing.push(0);
+    assert!(
+        prepare_canonical_block(config(), block.block_id(), Arc::from(trailing), &verifier)
+            .is_err()
+    );
+    let mut constrained = config();
+    constrained.max_tx_bytes = 100;
+    assert!(prepare_canonical_block(constrained, block.block_id(), bytes, &verifier).is_err());
+}
+
 fn config() -> ExecutionConfig {
     ExecutionConfig {
         chain_id: ChainId([0x11; 32]),

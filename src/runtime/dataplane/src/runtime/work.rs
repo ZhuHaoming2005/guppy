@@ -4,10 +4,10 @@ use super::coordinator::BlockValidationResult;
 use super::sync::fetch_validation_block;
 use super::{
     ActionCompletion, ActionObjectRef, Arc, CompletionDisposition, ConsensusFailureContext,
-    HOST_BACKPRESSURE_RETRY_DELAY, HostError, LocalWorkBody, LocalWorkTask, ProposalCompletion,
-    ProposalResult, Result, RuntimeTask, SnapshotExportCompletion, SnapshotExportResult,
-    SnapshotInstallCompletion, TransactionWakeup, ValidationCompletion, VecDeque, anyhow,
-    request_fresh_transaction_wakeup, supervised, thread,
+    HostError, LocalWorkBody, LocalWorkTask, ProposalCompletion, ProposalResult, Result,
+    RuntimeTask, SnapshotExportCompletion, SnapshotExportResult, SnapshotInstallCompletion,
+    TransactionWakeup, ValidationCompletion, VecDeque, anyhow, request_fresh_transaction_wakeup,
+    supervised, thread,
 };
 use super::{SYNC_INITIAL_RETRY_DELAY, SYNC_MAX_RETRY_DELAY, SyncWorkerContext};
 
@@ -299,6 +299,7 @@ pub(super) async fn local_work_loop(
                         supplied_checkpoint_bytes.clone(),
                     )
                     .await?;
+                let capacity_changed = host.capacity_changed();
                 match host.claim_durable_action(task.context.ticket).await {
                     Ok(CompletionDisposition::Applied) => {
                         snapshot_install_result = Some(match materialized {
@@ -327,7 +328,7 @@ pub(super) async fn local_work_loop(
                         // then recapture the checkpoint stamp from scratch.
                         drop(guard);
                         tokio::task::yield_now().await;
-                        tokio::time::sleep(HOST_BACKPRESSURE_RETRY_DELAY).await;
+                        capacity_changed.await;
                     }
                     Err(error) => return Err(error.into()),
                 }

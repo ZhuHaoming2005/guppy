@@ -343,7 +343,6 @@ impl Authentication {
         self.digest("GOLDFISH_PROPOSAL", &(block, count, view_hash))
     }
 
-    #[cfg(feature = "engine")]
     pub(crate) fn proposal_id(
         block: &Block,
         count: u32,
@@ -388,22 +387,40 @@ impl Authentication {
         self.verify_proposal_digest(p, digest)
     }
 
+    pub(crate) fn verified_piece_sets(&self) -> Vec<Arc<BTreeSet<Hash32>>> {
+        self.verified_views
+            .lock()
+            .map(|views| {
+                views
+                    .values()
+                    .map(|view| Arc::clone(&view.pieces))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn verify_historical_piece(
+        &self,
+        piece: &Piece,
+        verified: &[Arc<BTreeSet<Hash32>>],
+    ) -> Result<(), CodecError> {
+        let id = self.digest("GOLDFISH_VERIFIED_PIECE", piece)?;
+        if verified.iter().any(|pieces| pieces.contains(&id)) {
+            return Ok(());
+        }
+        match piece {
+            Piece::Block(block) => self.prevalidate_block(block),
+            Piece::Vote(vote) => self.verify_vote(vote),
+        }
+    }
+
     // Only callers that derived the digest from this exact proposal may reuse it.
     fn verify_proposal_digest(&self, p: &Proposal, digest: Hash32) -> Result<(), CodecError> {
         self.verified_proposals
             .verify(p.block.proposer, digest, p.signature, || {
                 self.prevalidate_block(&p.block)?;
                 self.verify(p.block.proposer, digest, &p.signature)?;
-                let verified_views = self
-                    .verified_views
-                    .lock()
-                    .map(|views| {
-                        views
-                            .values()
-                            .map(|view| Arc::clone(&view.pieces))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
+                let verified_views = self.verified_piece_sets();
                 let mut verified_pieces = BTreeSet::new();
                 let genesis = Hash32(self.genesis.block_id.0);
                 let mut blocks = BTreeMap::new();
@@ -662,5 +679,93 @@ mod tests {
             );
         }
         auth.verify_proposal(&p).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "engine"))]
+mod partition_cache_tests {
+    use super::*;
+    #[test]
+    fn partition_verification_reuses_exact_history_and_rejects_changed_pieces() {
+        let (_, bundle, keys) = crate::tests::setup(4096);
+        let codec = bundle.codec();
+        let auth = codec.authentication();
+        let mut value = auth.genesis.clone();
+        let mut head = Hash32(value.block_id.0);
+        let mut view = Vec::new();
+        for slot in 1_u64..=512 {
+            let mut id = [5; 32];
+            id[..8].copy_from_slice(&slot.to_le_bytes());
+            let block = auth
+                .sign_block(
+                    &keys[1],
+                    NodeId(2),
+                    slot,
+                    head,
+                    BlockValue {
+                        block_id: types::BlockId(id),
+                        parent_block_id: value.block_id,
+                        height: slot,
+                    },
+                )
+                .unwrap();
+            head = Authentication::block_id(&block).unwrap();
+            value = block.value.clone();
+            view.push(Piece::Block(block));
+        }
+        let block = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                513,
+                head,
+                BlockValue {
+                    block_id: types::BlockId([6; 32]),
+                    parent_block_id: value.block_id,
+                    height: 513,
+                },
+            )
+            .unwrap();
+        let proposal = auth.sign_proposal(&keys[1], block, view).unwrap();
+        let count = || {
+            auth.verifications
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = count();
+        auth.verify_proposal(&proposal).unwrap();
+        eprintln!("CPU_PROBE whole_view warm_pairings={}", count() - before);
+        let parts = proposal
+            .view
+            .chunks(codec.part_piece_capacity)
+            .enumerate()
+            .map(|(index, pieces)| crate::ProposalPart {
+                block: proposal.block.clone(),
+                signature: proposal.signature,
+                piece_count: u32::try_from(proposal.view.len()).unwrap(),
+                view_hash: Authentication::view_hash(&proposal.view).unwrap(),
+                offset: u32::try_from(index * codec.part_piece_capacity).unwrap(),
+                pieces: pieces.to_vec(),
+            })
+            .collect::<Vec<_>>();
+        for pass in 1..=2 {
+            let before = count();
+            let start = std::time::Instant::now();
+            for part in &parts {
+                codec.verify_part(part).unwrap();
+            }
+            let pairings = count() - before;
+            eprintln!(
+                "CPU_PROBE multipart pass={pass} pieces=512 parts={} pairings={pairings} elapsed_us={}",
+                parts.len(),
+                start.elapsed().as_micros()
+            );
+            assert!(pairings <= 3, "historical pieces repeated BLS checks");
+        }
+        let mut forged = parts[0].clone();
+        let Piece::Block(block) = &mut forged.pieces[0] else {
+            unreachable!()
+        };
+        block.signature[0] ^= 1;
+        assert!(codec.verify_part(&forged).is_err());
     }
 }

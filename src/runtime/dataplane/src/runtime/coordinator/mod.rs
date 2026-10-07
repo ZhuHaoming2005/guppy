@@ -24,11 +24,11 @@ use super::{
     P2pHandle, ParentState, ProtocolStateMutation, ReceiptMatchCore, ReplicaFinalizedReceipt,
     ResourceLimits, RestartBlocks, RestartReferences, Result, RuntimeFailure, RuntimeSnapshot,
     SPECULATIVE_CACHE_FULL, STARTUP_GENERATION, SharedContentAttachment, StableStateEntry,
-    StateSnapshot, Store, StoreDomain, StoreMode, SyncObjectSelector, SyncSender,
-    TransactionVerifier, TransactionWakeup, TxId, Validate, ValidationError, VecDeque,
-    VerificationCache, VerificationCacheLimits, VerifiedTransaction, WorkSubject, anyhow, bail,
-    block_value, content_byte_bound, ensure, execution_config, finalized_anchor, mpsc,
-    regular_block_ref, size_of, thread,
+    StateSnapshot, Store, StoreDomain, StoreMode, SyncObjectSelector, TransactionVerifier,
+    TransactionWakeup, TxId, Validate, ValidationError, VecDeque, VerificationCache,
+    VerificationCacheLimits, VerifiedTransaction, WorkSubject, anyhow, bail, block_value,
+    content_byte_bound, ensure, execution_config, finalized_anchor, regular_block_ref, size_of,
+    thread,
 };
 use crate::RetainedBlock;
 use anyhow::Context;
@@ -882,7 +882,7 @@ pub(super) struct PendingProtocolWrite {
 
 pub(super) type Reply<T> = tokio::sync::oneshot::Sender<Result<T, String>>;
 pub(super) type AdmissionCommandReply =
-    SyncSender<Result<AdmissionInstallResult, AdmissionFailure>>;
+    tokio::sync::oneshot::Sender<Result<AdmissionInstallResult, AdmissionFailure>>;
 
 pub(super) enum CoordinatorCommand {
     InstallAdmission {
@@ -893,6 +893,7 @@ pub(super) enum CoordinatorCommand {
         byte_permit: BytePermit,
     },
     GossipRescan {
+        peer: types::NodeId,
         first_transaction_id: TxId,
         max_items: usize,
         max_bytes: usize,
@@ -1064,6 +1065,7 @@ pub(super) struct CoordinatorHandle {
     pub(super) protocol_bundle: Arc<dyn consensus_api::ProtocolVerifierBundle>,
     pub(super) sender: tokio::sync::mpsc::Sender<CoordinatorCommand>,
     pub(super) admission_sender: tokio::sync::mpsc::Sender<AdmissionJob>,
+    pub(super) admission_install_sender: tokio::sync::mpsc::Sender<CoordinatorCommand>,
     pub(super) lifecycle: Arc<AtomicU8>,
     pub(super) transaction_wakeup: Arc<Mutex<TransactionWakeup>>,
     pub(super) ledger: LedgerHandle,
@@ -1139,13 +1141,20 @@ pub(super) fn execution_worker_pools(available_workers: usize) -> (ExecutionPool
 }
 
 pub(super) fn run_admission_dispatcher(
-    receiver: &mut tokio::sync::mpsc::Receiver<AdmissionJob>,
+    receiver: &Mutex<tokio::sync::mpsc::Receiver<AdmissionJob>>,
     coordinator: &tokio::sync::mpsc::Sender<CoordinatorCommand>,
     lifecycle: &AtomicU8,
     verifier: &TransactionVerifier,
     limits: AdmissionLimits,
 ) {
-    while let Some(job) = receiver.blocking_recv() {
+    loop {
+        let Some(job) = receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .blocking_recv()
+        else {
+            break;
+        };
         let AdmissionJob {
             transactions,
             reply,
@@ -1169,19 +1178,22 @@ pub(super) fn run_admission_dispatcher(
                 continue;
             }
         };
-        let failure_reply = reply.clone();
-        if coordinator
-            .blocking_send(CoordinatorCommand::InstallAdmission {
-                prepared,
-                // The first owner reply captures the state/cursor. Check the
-                // ledger once against that capture, then recheck the cursor.
-                finalized: BTreeSet::new(),
-                checked_cursor: None,
-                reply,
-                byte_permit,
-            })
-            .is_err()
-        {
+        if let Err(error) = coordinator.blocking_send(CoordinatorCommand::InstallAdmission {
+            prepared,
+            // The first owner reply captures the state/cursor. Check the
+            // ledger once against that capture, then recheck the cursor.
+            finalized: BTreeSet::new(),
+            checked_cursor: None,
+            reply,
+            byte_permit,
+        }) {
+            let CoordinatorCommand::InstallAdmission {
+                reply: failure_reply,
+                ..
+            } = error.0
+            else {
+                unreachable!("admission dispatcher only submits admission")
+            };
             let _ = failure_reply.send(Err(AdmissionFailure::Unavailable(
                 "data-plane coordinator is closed".to_owned(),
             )));
@@ -1484,6 +1496,9 @@ pub(super) fn spawn_coordinator_with_fatal(
     )?);
     let lifecycle = Arc::new(AtomicU8::new(Lifecycle::Awake as u8));
     let (sender, mut receiver) = tokio::sync::mpsc::channel(COORDINATOR_QUEUE_CAPACITY);
+    let (admission_install_sender, mut admission_installs) =
+        tokio::sync::mpsc::channel(ADMISSION_QUEUE_CAPACITY);
+    let owner_runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let state = CoordinatorState {
         node_id,
         chain_id: genesis.genesis.chain_id,
@@ -1530,29 +1545,42 @@ pub(super) fn spawn_coordinator_with_fatal(
         .name("guppy-data-plane".to_owned())
         .spawn(move || {
             let _fatal_on_exit = FatalOnDrop(coordinator_fatal);
-            run_coordinator(&mut receiver, state, owner_lifecycle.as_ref(), ledger_owner);
+            owner_runtime.block_on(run_coordinator(
+                &mut receiver,
+                &mut admission_installs,
+                state,
+                owner_lifecycle.as_ref(),
+                ledger_owner,
+            ));
         })?;
-    let (admission_sender, mut admission_receiver) =
+    let (admission_sender, admission_receiver) =
         tokio::sync::mpsc::channel::<AdmissionJob>(ADMISSION_QUEUE_CAPACITY);
-    let admission_coordinator = sender.clone();
-    let admission_lifecycle = Arc::clone(&lifecycle);
-    let admission_fatal = fatal;
-    thread::Builder::new()
-        .name("guppy-admission-prepare".to_owned())
-        .spawn(move || {
-            let _fatal_on_exit = FatalOnDrop(admission_fatal);
-            run_admission_dispatcher(
-                &mut admission_receiver,
-                &admission_coordinator,
-                admission_lifecycle.as_ref(),
-                &ingress_verifier,
-                admission_limits,
-            );
-        })?;
+    let admission_receiver = Arc::new(Mutex::new(admission_receiver));
+    // Two bounded preparation slots overlap parsing with the existing ingress
+    // pool's verification. They do not create additional signature workers.
+    for (worker, admission_fatal) in [Arc::clone(&fatal), fatal].into_iter().enumerate() {
+        let admission_receiver = Arc::clone(&admission_receiver);
+        let ingress_verifier = ingress_verifier.clone();
+        let admission_coordinator = admission_install_sender.clone();
+        let admission_lifecycle = Arc::clone(&lifecycle);
+        thread::Builder::new()
+            .name(format!("guppy-admission-prepare-{worker}"))
+            .spawn(move || {
+                let _fatal_on_exit = FatalOnDrop(admission_fatal);
+                run_admission_dispatcher(
+                    &admission_receiver,
+                    &admission_coordinator,
+                    admission_lifecycle.as_ref(),
+                    &ingress_verifier,
+                    admission_limits,
+                );
+            })?;
+    }
     Ok(CoordinatorHandle {
         protocol_bundle,
         sender,
         admission_sender,
+        admission_install_sender,
         lifecycle,
         transaction_wakeup: Arc::new(Mutex::new(TransactionWakeup::new())),
         ledger,

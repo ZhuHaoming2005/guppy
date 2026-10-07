@@ -161,6 +161,7 @@ fn coordinator_in_mode(
 
 fn test_resources() -> ResourceLimits {
     ResourceLimits {
+        network: crate::config::NetworkTuning::default(),
         execution_workers: std::num::NonZeroUsize::new(2),
         runtime_workers: None,
         state_storage: crate::config::StateStorageLimits::default(),

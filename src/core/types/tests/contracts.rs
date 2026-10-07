@@ -2,6 +2,39 @@ use borsh::to_vec;
 use std::sync::Arc;
 use types::*;
 
+#[test]
+fn streaming_canonical_comparison_rejects_mismatched_content_and_lengths() {
+    #[derive(Debug, borsh::BorshDeserialize)]
+    struct Value(u8);
+    impl Validate for Value {
+        fn validate(&self) -> Result<(), ValidationError> {
+            Ok(())
+        }
+    }
+    impl borsh::BorshSerialize for Value {
+        fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+            match self.0 {
+                0 => writer.write_all(&[0]),
+                1 => writer.write_all(&[9]),
+                2 => writer.write_all(&[2, 2]),
+                3 => Ok(()),
+                _ => Err(std::io::Error::other("encoding failure")),
+            }
+        }
+    }
+    assert_eq!(strict_decode::<Value>(&[0], 1).unwrap().0, 0);
+    for byte in 1..=3 {
+        assert!(matches!(
+            strict_decode::<Value>(&[byte], 1),
+            Err(StrictBorshError::NonCanonical)
+        ));
+    }
+    assert!(matches!(
+        strict_decode::<Value>(&[4], 1),
+        Err(StrictBorshError::Encode(_))
+    ));
+}
+
 fn unsigned_transfer() -> UnsignedTransfer {
     UnsignedTransfer {
         chain_id: ChainId([0x11; 32]),

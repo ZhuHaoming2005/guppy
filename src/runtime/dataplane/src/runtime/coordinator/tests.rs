@@ -2,6 +2,7 @@ use super::super::sync::*;
 use super::super::*;
 use super::*;
 use consensus_api::{ConsensusEngine, EngineError, EngineTransition, WorkAuthorization};
+use std::sync::mpsc;
 use types::BootId;
 
 #[test]

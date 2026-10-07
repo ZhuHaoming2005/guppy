@@ -29,6 +29,8 @@ use types::{
 use super::network::*;
 use super::*;
 
+const GOSSIP_FLUSH_INTERVAL: Duration = Duration::from_millis(1);
+
 #[path = "tests/slow_peer.rs"]
 pub(crate) mod slow_peer;
 
@@ -204,6 +206,7 @@ pub(crate) fn fixture() -> Fixture {
 
 fn resources() -> ResourceLimits {
     ResourceLimits {
+        network: crate::config::NetworkTuning::default(),
         execution_workers: None,
         runtime_workers: None,
         state_storage: crate::config::StateStorageLimits::default(),
@@ -219,7 +222,7 @@ fn resources() -> ResourceLimits {
     }
 }
 
-fn prepared_transactions(fixture: &Fixture, count: usize) -> Vec<Arc<VerifiedTransaction>> {
+fn prepared_transactions(fixture: &Fixture, count: usize) -> Vec<crate::gossip::GossipItem> {
     let limits = fixture.genesis.genesis.consensus_critical_limits.clone();
     let execution = ExecutionConfig {
         chain_id: fixture.genesis.genesis.chain_id,
@@ -255,7 +258,7 @@ fn prepared_transactions(fixture: &Fixture, count: usize) -> Vec<Arc<VerifiedTra
         .prepare_canonical_batch_with_limits(&candidates, count.max(1), 1 << 20)
         .expect("prepare transactions");
     prepared.sort_unstable_by_key(|transaction| transaction.tx_id());
-    prepared
+    prepared.into_iter().map(Into::into).collect()
 }
 
 fn tls_identity(pki: &TestMtlsPki, index: usize) -> MtlsIdentityPem {
@@ -513,14 +516,19 @@ fn large_legal_sync_manifest_fits_the_frame_bound_and_overlimits_are_rejected() 
     sender
         .try_send(body)
         .expect("queue the complete manifest frame");
-    let frame = frames
-        .try_recv()
-        .expect("frame dequeue")
-        .expect("manifest frame");
-    let InboundEvent::Sync(SyncEvent::Manifest(decoded)) = receiver
-        .accept_inbound(frame, &TestCodec)
-        .expect("decode and authenticate the complete manifest frame")
-    else {
+    let event = loop {
+        let frame = frames
+            .try_recv()
+            .expect("frame dequeue")
+            .expect("manifest fragment");
+        if let Some(event) = receiver
+            .accept_inbound(frame, &TestCodec)
+            .expect("authenticate manifest fragment")
+        {
+            break event;
+        }
+    };
+    let InboundEvent::Sync(SyncEvent::Manifest(decoded)) = event else {
         panic!("expected manifest frame")
     };
     assert_eq!(decoded, manifest);
@@ -808,7 +816,7 @@ async fn stale_registration_cannot_rewind_the_protocol_write_cursor() {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let order = orders.get(&NodeId(2)).expect("peer write order");
         assert_eq!(order.write_registration, Some(3));
-        assert_eq!(order.write_sequence, Some(first.sequence));
+        assert_eq!(order.write_sequence[0], Some(first.sequence));
         assert_eq!(
             order
                 .entries
@@ -828,7 +836,120 @@ async fn stale_registration_cannot_rewind_the_protocol_write_cursor() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let order = orders.get(&NodeId(2)).expect("peer write order");
     assert_eq!(order.write_registration, Some(3));
-    assert_eq!(order.write_sequence, None);
+    assert_eq!(order.write_sequence, [None; 2]);
+}
+
+#[tokio::test]
+async fn priority_send_bypasses_a_blocked_data_write_turn_without_releasing_it() {
+    let fixture = fixture();
+    let peers = P2pHandle::new(&fixture.genesis, &resources()).unwrap();
+    let make_send = |priority, index| {
+        let mut core = protocol_core(&fixture);
+        core.consensus_position.index = if priority { 0 } else { index };
+        core.consensus_position.position_kind = if priority {
+            ConsensusPositionKind::Control
+        } else {
+            ConsensusPositionKind::Slot
+        };
+        runtime_transport::CanonicalProtocolSend::new(
+            types::strict_encode(&core).unwrap().into(),
+            Arc::from(b"payload".as_slice()),
+            &TestCodec,
+            4096,
+        )
+        .unwrap()
+    };
+    let data = peers
+        .reserve_protocol_send(NodeId(2), &make_send(false, 1))
+        .unwrap();
+    let later_data = peers
+        .reserve_protocol_send(NodeId(2), &make_send(false, 2))
+        .unwrap();
+    let priority = peers
+        .reserve_protocol_send(NodeId(2), &make_send(true, 3))
+        .unwrap();
+    let held_data = data.acquire_write_turn(1).await;
+    tokio::time::timeout(Duration::from_secs(1), priority.acquire_write_turn(1))
+        .await
+        .expect("priority is independent of blocked data queue")
+        .admit();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), later_data.acquire_write_turn(1))
+            .await
+            .is_err()
+    );
+    held_data.admit();
+    later_data.acquire_write_turn(1).await.admit();
+}
+
+#[test]
+fn gossip_window_never_exceeds_the_transport_receive_capacity() {
+    let fixture = fixture();
+    let mut config = resources();
+    config.p2p_outbound_queue_bound = 64;
+    config.network.gossip_window = std::num::NonZeroUsize::new(64).unwrap();
+    let peers = P2pHandle::new(&fixture.genesis, &config).unwrap();
+    assert_eq!(
+        peers.inner.gossip_window,
+        runtime_transport::MAX_TRANSACTION_GOSSIP_WINDOW
+    );
+}
+
+#[test]
+fn gossip_window_accepts_out_of_order_results_and_retries_only_retired_session_flights() {
+    let fixture = fixture();
+    let mut config = resources();
+    config.network.gossip_window = std::num::NonZeroUsize::new(3).unwrap();
+    let peers = P2pHandle::new(&fixture.genesis, &config).unwrap();
+    let peer = NodeId(2);
+    peers.register_gossip_targets([peer]).unwrap();
+    let transactions = prepared_transactions(&fixture, 3);
+    let mut now = gossip_now();
+    for (sequence, transaction) in transactions.iter().enumerate() {
+        peers.gossip(std::slice::from_ref(transaction)).unwrap();
+        now = gossip_now() + GOSSIP_FLUSH_INTERVAL;
+        peers
+            .drive_gossip_peer_with_completion_at(peer, now, |batch| {
+                assert_eq!(batch.sequence, sequence as u64);
+                Ok(GossipWriteCompletion::Manual {
+                    written: Arc::new(AtomicBool::new(true)),
+                    registration: if sequence == 2 { 2 } else { 1 },
+                })
+            })
+            .unwrap();
+    }
+    let slot = peers.gossip_flight_slot(peer);
+    assert_eq!(slot.lock().unwrap().len(), 3);
+    let result = TxGossipResult {
+        tx_id: transactions[1].tx_id(),
+        result_code: TxGossipResultCode::ADMITTED,
+    };
+    assert_eq!(
+        peers.accept_gossip_results_for_registration(
+            peer,
+            std::slice::from_ref(&result),
+            now,
+            Some(2)
+        ),
+        GossipResultOutcome::Ignored
+    );
+    assert_eq!(
+        peers.accept_gossip_results_for_registration(peer, &[result], now, Some(1)),
+        GossipResultOutcome::Delivered
+    );
+    assert_eq!(slot.lock().unwrap().len(), 2);
+    peers.retry_session_gossip(peer, 1);
+    assert_eq!(
+        slot.lock().unwrap().keys().copied().collect::<Vec<_>>(),
+        vec![2]
+    );
+    peers
+        .drive_gossip_peer_with_at(peer, now, |batch| {
+            assert_eq!(batch.sequence, 0);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(slot.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -1869,7 +1990,7 @@ async fn an_exited_p2p_task_marks_the_supervisor_unhealthy() {
 }
 
 #[test]
-fn gossip_residency_is_capped_to_a_small_number_of_block_batches() {
+fn gossip_residency_is_capped_to_a_small_number_of_target_batches() {
     let fixture = fixture();
     let mut oversized = resources();
     oversized.max_pending_transactions = 10_000;
@@ -1908,6 +2029,7 @@ fn gossip_residency_is_capped_to_a_small_number_of_block_batches() {
                 .max_block_bytes
         )
         .expect("block byte bound")
+        .min(oversized.network.gossip_batch_bytes.get())
             * GOSSIP_RESIDENT_BATCHES_PER_PEER
     );
 }
@@ -2859,7 +2981,9 @@ async fn gossip_pump_coalesces_until_flush_deadline_before_retry_tick() {
 #[test]
 fn writer_stall_keeps_one_queued_gossip_copy_and_delays_ack_deadline() {
     let fixture = fixture();
-    let peers = P2pHandle::new(&fixture.genesis, &resources()).expect("registry");
+    let mut resources = resources();
+    resources.network.gossip_window = std::num::NonZeroUsize::new(1).unwrap();
+    let peers = P2pHandle::new(&fixture.genesis, &resources).expect("registry");
     let peer = NodeId(2);
     peers
         .register_gossip_targets([peer])

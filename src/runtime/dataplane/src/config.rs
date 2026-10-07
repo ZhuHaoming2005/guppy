@@ -49,6 +49,8 @@ pub struct ResourceLimits {
     pub runtime_workers: Option<std::num::NonZeroUsize>,
     #[serde(default)]
     pub state_storage: StateStorageLimits,
+    #[serde(default)]
+    pub network: NetworkTuning,
     pub max_pending_transactions: u32,
     pub max_candidates_per_spend_key: u32,
     pub max_delivery_items_per_batch: u32,
@@ -59,6 +61,28 @@ pub struct ResourceLimits {
     #[serde(default = "default_max_chain_items")]
     pub max_chain_items: u32,
     pub api_concurrency_limit: u32,
+}
+
+/// Local scheduling targets; genesis continues to bound every legal wire object.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkTuning {
+    pub gossip_window: std::num::NonZeroUsize,
+    pub gossip_batch_bytes: std::num::NonZeroUsize,
+    pub gossip_flush_micros: u64,
+}
+
+impl Default for NetworkTuning {
+    fn default() -> Self {
+        Self {
+            gossip_window: std::num::NonZeroUsize::new(
+                runtime_transport::MAX_TRANSACTION_GOSSIP_WINDOW,
+            )
+            .expect("positive window"),
+            gossip_batch_bytes: std::num::NonZeroUsize::new(128 * 1024).expect("positive batch"),
+            gossip_flush_micros: 1000,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

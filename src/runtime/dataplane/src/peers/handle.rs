@@ -1,8 +1,8 @@
 use super::{
     Arc, AtomicBool, AtomicU64, AtomicUsize, BTreeMap, Context, ControlEvent, FrameWriteReceipt,
-    Future, GOSSIP_ACK_TIMEOUT, GOSSIP_FLUSH_INTERVAL, GOSSIP_RESIDENT_BATCHES_PER_PEER,
-    GossipAcknowledgement, GossipCoalescer, GossipConfig, GossipDisposition, GossipDriveOutcome,
-    GossipError, GossipFlightState, GossipRescanOutcome, GossipRescanPage, GossipResultOutcome,
+    Future, GOSSIP_ACK_TIMEOUT, GOSSIP_RESIDENT_BATCHES_PER_PEER, GossipAcknowledgement,
+    GossipCoalescer, GossipConfig, GossipDisposition, GossipDriveOutcome, GossipError,
+    GossipFlightState, GossipFlights, GossipRescanOutcome, GossipRescanPage, GossipResultOutcome,
     GossipRetryCursor, GossipWriteCompletion, Hash32, Instant, MAX_TRANSACTION_BATCH_ITEMS, Mutex,
     NodeId, Notify, Ordering, P2pHandle, P2pRegistry, P2pSendError, PendingProtocolAckGuard,
     PendingProtocolAcknowledgement, PendingSync, PendingSyncGuard, PendingSyncState,
@@ -11,9 +11,9 @@ use super::{
     SYNC_IDLE_TIMEOUT, SYNC_QUEUE_RETRY_DELAY, SYNC_VALIDATION_TIMEOUT, Semaphore, SessionId,
     SyncByteBudget, SyncByteLease, SyncCancel, SyncComplete, SyncError, SyncEvent, SyncReassembler,
     SyncRequestCore, SyncResponsePermit, SyncResponsePlan, SyncScope, TransportError,
-    TxGossipResult, TxGossipResultCode, TxId, Validate, ValidatorRuntime, VerifiedTransaction,
-    Weak, anyhow, await_sync_completion, ensure, gossip_now, gossip_retry_delay,
-    hold_sync_bytes_until_write, oneshot, sync_scope, sync_transfer_deadline,
+    TxGossipResult, TxGossipResultCode, TxId, Validate, ValidatorRuntime, Weak, anyhow,
+    await_sync_completion, ensure, gossip_now, gossip_retry_delay, hold_sync_bytes_until_write,
+    oneshot, sync_scope, sync_transfer_deadline,
 };
 
 impl P2pHandle {
@@ -70,15 +70,25 @@ impl P2pHandle {
         .max(1);
         let maximum_batch_bytes =
             usize::try_from(genesis.genesis.consensus_critical_limits.max_block_bytes)?
+                .min(resources.network.gossip_batch_bytes.get())
                 .min(configured_pending_bytes)
                 .max(maximum_transaction_bytes);
+        let gossip_window = resources
+            .network
+            .gossip_window
+            .get()
+            .min(runtime_transport::MAX_TRANSACTION_GOSSIP_WINDOW)
+            .min(resources.p2p_outbound_queue_bound as usize)
+            .min(configured_pending_items)
+            .max(1);
+        let resident_batches = GOSSIP_RESIDENT_BATCHES_PER_PEER.max(gossip_window);
         let maximum_pending_items = maximum_batch_items
-            .checked_mul(GOSSIP_RESIDENT_BATCHES_PER_PEER)
+            .checked_mul(resident_batches)
             .context("P2P gossip resident item bound overflow")?
             .min(configured_pending_items)
             .max(maximum_batch_items);
         let maximum_pending_bytes = maximum_batch_bytes
-            .checked_mul(GOSSIP_RESIDENT_BATCHES_PER_PEER)
+            .checked_mul(resident_batches)
             .context("P2P gossip resident byte bound overflow")?
             .min(configured_pending_bytes)
             .max(maximum_batch_bytes);
@@ -88,7 +98,8 @@ impl P2pHandle {
             max_pending_bytes_per_peer: maximum_pending_bytes,
             max_batch_items: maximum_batch_items,
             max_batch_bytes: maximum_batch_bytes,
-            flush_interval: GOSSIP_FLUSH_INTERVAL,
+            max_in_flight_batches: gossip_window,
+            flush_interval: std::time::Duration::from_micros(resources.network.gossip_flush_micros),
         })?;
         crypto::validate_genesis_context(genesis)?;
         Ok(Self {
@@ -102,6 +113,7 @@ impl P2pHandle {
                 supervisor_stopped: Notify::new(),
                 gossip: Mutex::new(gossip),
                 gossip_flight_slots: Mutex::new(BTreeMap::new()),
+                gossip_window,
                 gossip_wakeup: Notify::new(),
                 gossip_rescan_max_items: maximum_batch_items,
                 gossip_rescan_max_bytes: maximum_batch_bytes,
@@ -240,7 +252,7 @@ impl P2pHandle {
             return Err(P2pSendError::Unavailable(peer));
         }
         let message_id = Hash32(send.message_id().0);
-        let control = send.uses_control_position();
+        let control = send.is_priority();
         let (sequence, write_ready, wake) = {
             let mut peers = self
                 .inner
@@ -274,8 +286,8 @@ impl P2pHandle {
                     control,
                 },
             );
-            let wake = if order.write_sequence.is_none() {
-                order.write_sequence = Some(sequence);
+            let wake = if order.write_sequence[usize::from(control)].is_none() {
+                order.write_sequence[usize::from(control)] = Some(sequence);
                 order
                     .write_registration
                     .is_some()
@@ -600,17 +612,6 @@ impl P2pHandle {
     ) -> Result<(), P2pSendError> {
         self.sender(peer)?
             .send_control(event)
-            .await
-            .map_err(P2pSendError::Transport)
-    }
-
-    pub(super) async fn send_transaction_results_backpressured(
-        &self,
-        peer: NodeId,
-        results: &[TxGossipResult],
-    ) -> Result<(), P2pSendError> {
-        self.sender(peer)?
-            .send_transaction_results(results)
             .await
             .map_err(P2pSendError::Transport)
     }
@@ -1034,9 +1035,12 @@ impl P2pHandle {
     /// admission succeeds, bounded propagation overload is asynchronous: the
     /// coalescer retains one fixed-size rescan cursor and the retry pump reloads
     /// a bounded page from the authoritative admission pool.
-    pub(crate) fn gossip(&self, transactions: &[Arc<VerifiedTransaction>]) -> Result<()> {
+    pub(crate) fn gossip(&self, transactions: &[crate::gossip::GossipItem]) -> Result<()> {
         if transactions.is_empty() {
             return Ok(());
+        }
+        for item in transactions {
+            item.request();
         }
         let peers = self
             .inner
@@ -1048,7 +1052,20 @@ impl P2pHandle {
         for peer in peers {
             // Admission batches can exceed peer residency. Bound each enqueue
             // and visit every suffix so overload remembers its lowest TxId.
-            for chunk in transactions.chunks(self.inner.gossip_rescan_max_items) {
+            let mut remaining = transactions;
+            while !remaining.is_empty() {
+                let mut bytes = 0_usize;
+                let count = remaining
+                    .iter()
+                    .take(self.inner.gossip_rescan_max_items)
+                    .take_while(|item| {
+                        bytes = bytes.saturating_add(item.canonical_len());
+                        bytes <= self.inner.gossip_rescan_max_bytes
+                    })
+                    .count()
+                    .max(1);
+                let (chunk, rest) = remaining.split_at(count);
+                remaining = rest;
                 let items = chunk.iter().cloned();
                 let outcome = {
                     let mut gossip = self
@@ -1095,7 +1112,7 @@ impl P2pHandle {
                 let runtime = Arc::clone(&runtime);
                 async move {
                     runtime
-                        .gossip_rescan(first_rejected, max_items, max_bytes)
+                        .gossip_rescan(peer, first_rejected, max_items, max_bytes)
                         .await
                 }
             },
@@ -1203,7 +1220,7 @@ impl P2pHandle {
     /// Returns one peer-sharded flight slot. The registry map is held only long
     /// enough to clone the slot, so batch construction and queue admission for
     /// one peer cannot block ACK/result processing for any other peer.
-    pub(super) fn gossip_flight_slot(&self, peer: NodeId) -> Arc<Mutex<Option<GossipFlightState>>> {
+    pub(super) fn gossip_flight_slot(&self, peer: NodeId) -> Arc<Mutex<GossipFlights>> {
         let mut flights = self
             .inner
             .gossip_flight_slots
@@ -1212,7 +1229,7 @@ impl P2pHandle {
         Arc::clone(
             flights
                 .entry(peer)
-                .or_insert_with(|| Arc::new(Mutex::new(None))),
+                .or_insert_with(|| Arc::new(Mutex::new(BTreeMap::new()))),
         )
     }
 
@@ -1222,7 +1239,7 @@ impl P2pHandle {
         let flight = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        flight.is_some()
+        !flight.is_empty()
     }
 
     #[cfg(test)]
@@ -1231,28 +1248,39 @@ impl P2pHandle {
         let flight = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        matches!(
-            flight.as_ref(),
-            Some(GossipFlightState::Queued { .. } | GossipFlightState::Awaiting { .. })
-        )
+        flight.values().any(|state| {
+            matches!(
+                state,
+                GossipFlightState::Queued { .. } | GossipFlightState::Awaiting { .. }
+            )
+        })
     }
 
     pub(super) fn drive_gossip_peer(&self, peer: NodeId) -> Result<GossipDriveOutcome> {
-        self.drive_gossip_peer_with_completion_at(peer, gossip_now(), |batch| {
-            let (registration, sender) = self.registered_sender(peer)?;
-            let candidates = batch
-                .items()
-                .iter()
-                .map(|transaction| transaction.canonical_bytes())
-                .collect::<Vec<_>>();
-            sender
-                .try_send_transaction_candidates(&candidates)
-                .map(|receipt| GossipWriteCompletion::Transport {
-                    receipt,
-                    registration,
-                })
-                .map_err(P2pSendError::Transport)
-        })
+        let mut outcome = GossipDriveOutcome::Idle;
+        for _ in 0..self.inner.gossip_window {
+            let mut sent = false;
+            outcome = self.drive_gossip_peer_with_completion_at(peer, gossip_now(), |batch| {
+                sent = true;
+                let (registration, sender) = self.registered_sender(peer)?;
+                let candidates = batch
+                    .items()
+                    .iter()
+                    .map(|transaction| transaction.canonical_bytes())
+                    .collect::<Vec<_>>();
+                sender
+                    .try_send_transaction_candidates(&candidates)
+                    .map(|receipt| GossipWriteCompletion::Transport {
+                        receipt,
+                        registration,
+                    })
+                    .map_err(P2pSendError::Transport)
+            })?;
+            if !sent || outcome == GossipDriveOutcome::RetryPending {
+                break;
+            }
+        }
+        Ok(outcome)
     }
 
     #[cfg(test)]
@@ -1284,105 +1312,98 @@ impl P2pHandle {
             &crate::GossipBatch,
         ) -> std::result::Result<GossipWriteCompletion, P2pSendError>,
     ) -> Result<GossipDriveOutcome> {
-        // Serialize only this peer's send selection with its result processing.
-        // The registry map is no longer held while candidate bytes are copied,
-        // encoded, and queued, so a large batch cannot stall unrelated peers.
-        // A queued writer receipt has no ACK deadline: the deadline begins only
-        // after the unique session writer reports that the frame was flushed.
-        let flight_slot = self.gossip_flight_slot(peer);
-        let mut flight = flight_slot
+        // One peer lock serializes selection with ACK processing. No registry
+        // lock spans encoding, and every batch keeps its own writer receipt.
+        let slot = self.gossip_flight_slot(peer);
+        let mut flights = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let queued_written = match flight.as_ref() {
-            Some(GossipFlightState::Queued { completion, .. }) => completion.is_written(),
-            _ => false,
-        };
-        if matches!(flight.as_ref(), Some(GossipFlightState::Queued { .. })) {
-            if !queued_written {
-                return Ok(GossipDriveOutcome::WriteQueued);
-            }
-            let Some(GossipFlightState::Queued {
-                acknowledgement, ..
-            }) = flight.take()
-            else {
-                unreachable!("queued gossip state was inspected under the same lock");
-            };
-            *flight = Some(GossipFlightState::Awaiting {
-                acknowledgement,
-                deadline: now.checked_add(GOSSIP_ACK_TIMEOUT).unwrap_or(now),
-            });
-            return Ok(GossipDriveOutcome::AwaitingAck);
-        }
-
-        let expired = match flight.as_ref() {
-            Some(GossipFlightState::Awaiting { deadline, .. }) if now < *deadline => {
-                return Ok(GossipDriveOutcome::AwaitingAck);
-            }
-            Some(GossipFlightState::RetryAfter { deadline, .. }) if now < *deadline => {
-                return Ok(GossipDriveOutcome::RetryPending);
-            }
-            Some(GossipFlightState::Awaiting {
-                acknowledgement, ..
-            }) => Some((
-                acknowledgement.sequence,
-                acknowledgement.retry_attempt,
-                false,
-            )),
-            Some(GossipFlightState::RetryAfter {
-                sequence,
-                retry_attempt,
-                split_batch,
-                ..
-            }) => Some((*sequence, *retry_attempt, *split_batch)),
-            Some(GossipFlightState::Queued { .. }) => {
-                unreachable!("queued gossip state returned above")
-            }
-            None => None,
-        };
-        let retry_attempt = expired.map_or(0, |(_, retry_attempt, _)| retry_attempt);
-        if let Some((expired_sequence, _, split_batch)) = expired {
-            *flight = None;
-            let mut gossip = self
-                .inner
-                .gossip
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if gossip
-                .complete(
-                    peer,
-                    expired_sequence,
-                    if split_batch {
-                        GossipDisposition::RetrySplit
-                    } else {
-                        GossipDisposition::Retry
+        for flight in flights.values_mut() {
+            if matches!(flight, GossipFlightState::Queued { completion, .. } if completion.is_written())
+            {
+                let GossipFlightState::Queued {
+                    acknowledgement, ..
+                } = std::mem::replace(
+                    flight,
+                    GossipFlightState::RetryAfter {
+                        retry_attempt: 0,
+                        split_batch: false,
+                        deadline: now,
                     },
                 )
-                .is_err()
-            {
-                return Ok(GossipDriveOutcome::Idle);
+                else {
+                    unreachable!("queued receipt inspected under peer lock")
+                };
+                *flight = GossipFlightState::Awaiting {
+                    acknowledgement,
+                    deadline: now.checked_add(GOSSIP_ACK_TIMEOUT).unwrap_or(now),
+                };
             }
         }
-
+        let expired = flights.iter().find_map(|(sequence, flight)| match flight {
+            GossipFlightState::Awaiting {
+                acknowledgement,
+                deadline,
+            } if now >= *deadline => Some((*sequence, acknowledgement.retry_attempt, false)),
+            GossipFlightState::RetryAfter {
+                retry_attempt,
+                split_batch,
+                deadline,
+                ..
+            } if now >= *deadline => Some((*sequence, *retry_attempt, *split_batch)),
+            _ => None,
+        });
         let batch = {
             let mut gossip = self
                 .inner
                 .gossip
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match gossip.retry_batch(peer) {
+            if let Some((sequence, _, split)) = expired {
+                flights.remove(&sequence);
+                gossip.complete(
+                    peer,
+                    sequence,
+                    if split {
+                        GossipDisposition::RetrySplit
+                    } else {
+                        GossipDisposition::Retry
+                    },
+                )?;
+            }
+            let retained = gossip
+                .batches(peer)
+                .into_iter()
+                .find(|batch| !flights.contains_key(&batch.sequence));
+            match retained {
                 Some(batch) => Some(batch),
                 None => gossip.poll_peer(peer, now)?,
             }
         };
         let Some(batch) = batch else {
-            return Ok(GossipDriveOutcome::Idle);
+            return Ok(
+                if flights
+                    .values()
+                    .any(|flight| matches!(flight, GossipFlightState::Queued { .. }))
+                {
+                    GossipDriveOutcome::WriteQueued
+                } else if flights
+                    .values()
+                    .any(|flight| matches!(flight, GossipFlightState::Awaiting { .. }))
+                {
+                    GossipDriveOutcome::AwaitingAck
+                } else if flights.is_empty() {
+                    GossipDriveOutcome::Idle
+                } else {
+                    GossipDriveOutcome::RetryPending
+                },
+            );
         };
-
-        let outcome = send(&batch);
-        match outcome {
+        let retry_attempt = expired
+            .filter(|(sequence, _, _)| *sequence == batch.sequence)
+            .map_or(0, |(_, attempt, _)| attempt);
+        let (flight, outcome) = match send(&batch) {
             Ok(completion) => {
-                let registration = completion.registration();
                 let acknowledgement = GossipAcknowledgement {
                     sequence: batch.sequence,
                     pending: batch
@@ -1392,43 +1413,44 @@ impl P2pHandle {
                         .collect(),
                     rejected: false,
                     retry_attempt,
-                    registration,
+                    registration: completion.registration(),
                 };
                 if completion.requires_write_observation() {
-                    *flight = Some(GossipFlightState::Queued {
-                        acknowledgement,
-                        completion,
-                    });
-                    Ok(GossipDriveOutcome::WriteQueued)
+                    (
+                        GossipFlightState::Queued {
+                            acknowledgement,
+                            completion,
+                        },
+                        GossipDriveOutcome::WriteQueued,
+                    )
                 } else {
-                    *flight = Some(GossipFlightState::Awaiting {
-                        acknowledgement,
-                        deadline: now.checked_add(GOSSIP_ACK_TIMEOUT).unwrap_or(now),
-                    });
-                    Ok(GossipDriveOutcome::AwaitingAck)
+                    (
+                        GossipFlightState::Awaiting {
+                            acknowledgement,
+                            deadline: now.checked_add(GOSSIP_ACK_TIMEOUT).unwrap_or(now),
+                        },
+                        GossipDriveOutcome::AwaitingAck,
+                    )
                 }
             }
             Err(error) => {
-                self.inner
-                    .gossip
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .complete(peer, batch.sequence, GossipDisposition::Retry)?;
                 let retry_attempt = retry_attempt.saturating_add(1);
-                *flight = Some(GossipFlightState::RetryAfter {
-                    sequence: batch.sequence,
-                    retry_attempt,
-                    split_batch: false,
-                    deadline: now
-                        .checked_add(gossip_retry_delay(retry_attempt))
-                        .unwrap_or(now),
-                });
                 tracing::trace!(target: "dataplane::peers", peer = peer.0, %error, "transaction gossip remains queued for retry");
-                Ok(GossipDriveOutcome::RetryPending)
+                (
+                    GossipFlightState::RetryAfter {
+                        retry_attempt,
+                        split_batch: false,
+                        deadline: now
+                            .checked_add(gossip_retry_delay(retry_attempt))
+                            .unwrap_or(now),
+                    },
+                    GossipDriveOutcome::RetryPending,
+                )
             }
-        }
+        };
+        flights.insert(batch.sequence, flight);
+        Ok(outcome)
     }
-
     #[cfg(test)]
     pub(super) fn accept_gossip_result(
         &self,
@@ -1451,24 +1473,73 @@ impl P2pHandle {
     pub(super) fn accept_gossip_results(
         &self,
         peer: NodeId,
+        session_id: SessionId,
         results: &[TxGossipResult],
     ) -> GossipResultOutcome {
-        self.accept_gossip_results_at(peer, results, gossip_now())
+        let Ok((registration, sender)) = self.registered_sender(peer) else {
+            return GossipResultOutcome::Ignored;
+        };
+        if sender.session_id() != session_id {
+            return GossipResultOutcome::Ignored;
+        }
+        self.accept_gossip_results_for_registration(peer, results, gossip_now(), Some(registration))
     }
 
+    #[cfg(test)]
     pub(super) fn accept_gossip_results_at(
         &self,
         peer: NodeId,
         results: &[TxGossipResult],
         now: Instant,
     ) -> GossipResultOutcome {
+        self.accept_gossip_results_for_registration(peer, results, now, None)
+    }
+
+    pub(super) fn accept_gossip_results_for_registration(
+        &self,
+        peer: NodeId,
+        results: &[TxGossipResult],
+        now: Instant,
+        registration: Option<u64>,
+    ) -> GossipResultOutcome {
         if results.is_empty() {
             return GossipResultOutcome::Ignored;
         }
         let flight_slot = self.gossip_flight_slot(peer);
-        let mut flight = flight_slot
+        let mut flights = flight_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sequences = flights.keys().copied().collect::<Vec<_>>();
+        let mut outcome = GossipResultOutcome::Ignored;
+        for sequence in sequences {
+            if registration.is_some_and(|registration| {
+                !matches!(&flights[&sequence],
+                    GossipFlightState::Queued { acknowledgement, .. }
+                    | GossipFlightState::Awaiting { acknowledgement, .. }
+                    if acknowledgement.registration == registration
+                )
+            }) {
+                continue;
+            }
+            let mut flight = flights.remove(&sequence);
+            let result = self.accept_gossip_flight_results(peer, &mut flight, results, now);
+            if let Some(flight) = flight {
+                flights.insert(sequence, flight);
+            }
+            if result != GossipResultOutcome::Ignored {
+                outcome = result;
+            }
+        }
+        outcome
+    }
+
+    fn accept_gossip_flight_results(
+        &self,
+        peer: NodeId,
+        flight: &mut Option<GossipFlightState>,
+        results: &[TxGossipResult],
+        now: Instant,
+    ) -> GossipResultOutcome {
         if matches!(
             flight.as_ref(),
             Some(GossipFlightState::Queued { completion, .. }) if !completion.is_written()
@@ -1520,7 +1591,6 @@ impl P2pHandle {
             let sequence = acknowledgement.sequence;
             let retry_attempt = acknowledgement.retry_attempt.saturating_add(1);
             *flight = Some(GossipFlightState::RetryAfter {
-                sequence,
                 retry_attempt,
                 split_batch,
                 deadline: now
@@ -1572,41 +1642,24 @@ impl P2pHandle {
     }
 
     pub(super) fn retry_session_gossip(&self, peer: NodeId, registration: u64) {
-        let flight_slot = self.gossip_flight_slot(peer);
-        let mut flight = flight_slot
+        let slot = self.gossip_flight_slot(peer);
+        let mut flights = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sequence = match flight.as_ref() {
-            Some(
-                GossipFlightState::Queued {
-                    acknowledgement, ..
-                }
-                | GossipFlightState::Awaiting {
-                    acknowledgement, ..
-                },
-            ) if acknowledgement.registration == registration => acknowledgement.sequence,
-            Some(
-                GossipFlightState::Queued { .. }
-                | GossipFlightState::Awaiting { .. }
-                | GossipFlightState::RetryAfter { .. },
+        let before = flights.len();
+        flights.retain(|_, flight| {
+            !matches!(flight,
+                GossipFlightState::Queued { acknowledgement, .. }
+                | GossipFlightState::Awaiting { acknowledgement, .. }
+                if acknowledgement.registration == registration
             )
-            | None => return,
-        };
-        let Some(_retired) = flight.take() else {
-            return;
-        };
-        let retained = self
-            .inner
-            .gossip
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .complete(peer, sequence, GossipDisposition::Retry)
-            .is_ok();
-        if retained {
+        });
+        // The coalescer retains each removed flight's bytes and exact sequence.
+        // Only the retired registration is eligible for immediate retransmission.
+        if flights.len() != before {
             self.inner.gossip_wakeup.notify_one();
         }
     }
-
     pub(super) fn sender(&self, peer: NodeId) -> Result<RemotePeerSender, P2pSendError> {
         self.registered_sender(peer).map(|(_, sender)| sender)
     }

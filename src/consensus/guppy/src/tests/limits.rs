@@ -16,6 +16,44 @@ mod timing_budget;
 mod validation_capacity;
 mod wake;
 
+#[test]
+fn broadcast_reuses_core_and_payload_across_all_recipients() {
+    let (mut engine, bundle, keys) = setup(4096);
+    wake(engine.as_mut());
+    tick(engine.as_mut(), 1000);
+    let transition = apply(
+        engine.as_mut(),
+        peer_vote(&bundle, &keys, 2, 1, Hash32(bundle.codec.genesis_block.0)),
+        1050,
+    );
+    let sends = transition
+        .action_intents
+        .iter()
+        .filter_map(|intent| match intent {
+            EngineActionIntent::Direct {
+                body:
+                    CanonicalActionBody::SendPeer {
+                        message_core_borsh,
+                        payload_borsh,
+                        ..
+                    },
+                ..
+            } => Some((message_core_borsh, payload_borsh)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sends.len(), 3);
+    assert!(
+        sends
+            .iter()
+            .all(|(core, payload)| std::sync::Arc::ptr_eq(core, sends[0].0)
+                && std::sync::Arc::ptr_eq(payload, sends[0].1))
+    );
+    assert!(bundle.codec.is_priority_payload(VOTE));
+    assert!(bundle.codec.is_priority_payload(READY));
+    assert!(!bundle.codec.is_priority_payload(PROPOSE));
+}
+
 fn setup(
     maximum: u32,
 ) -> (
@@ -430,4 +468,45 @@ fn fetch_clock_allowance_must_fit_validated_parameters() {
     params.delta_ms = u64::MAX / 2;
     assert!(params.delta_ms.checked_mul(2).is_some());
     assert!(params.validate_for(4, 1, 1).is_err());
+}
+
+#[test]
+fn verified_frame_reuse_rechecks_changed_envelopes_and_payloads() {
+    let (_, bundle, keys) = setup(822);
+    let EngineEventBody::PeerMessage {
+        message_id,
+        core,
+        payload_borsh,
+        verified_auth_tag,
+        ..
+    } = peer_vote(&bundle, &keys, 2, 1, Hash32(bundle.codec.genesis_block.0))
+    else {
+        unreachable!()
+    };
+    let message = types::ProtocolMessage {
+        message_id,
+        core,
+        payload_borsh,
+        auth_tag: verified_auth_tag,
+    };
+    let verified = bundle.codec.authenticate_message(&message, None).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &verified,
+        &bundle.codec.authenticate_message(&message, None).unwrap()
+    ));
+    let mut bad = message.clone();
+    bad.auth_tag[0] ^= 1;
+    assert!(bundle.codec.authenticate_message(&bad, None).is_err());
+    let mut bad = message.clone();
+    bad.core.genesis_hash.0[0] ^= 1;
+    assert!(bundle.codec.authenticate_message(&bad, None).is_err());
+    let mut bad = message.clone();
+    let mut bytes = bad.payload_borsh.to_vec();
+    bytes[10] ^= 1;
+    bad.payload_borsh = bytes.into();
+    assert!(bundle.codec.authenticate_message(&bad, None).is_err());
+    assert!(std::sync::Arc::ptr_eq(
+        &verified,
+        &bundle.codec.authenticate_message(&message, None).unwrap()
+    ));
 }

@@ -974,6 +974,9 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
         b"candidate-one".as_slice(),
         b"candidate-two",
         b"candidate-three",
+        b"candidate-four",
+        b"candidate-five",
+        b"candidate-six",
     ];
     let first_receipt = dial_handle
         .sender()
@@ -1031,8 +1034,9 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
         InboundEvent::Control(ControlEvent::MessageAck(_))
     ));
 
-    candidate_release.add_permits(2);
-    for expected in &blocked_batches[..2] {
+    let received_batches = 1 + MAX_TRANSACTION_GOSSIP_WINDOW;
+    candidate_release.add_permits(received_batches);
+    for expected in &blocked_batches[..received_batches] {
         let (_, event) = tokio::time::timeout(std::time::Duration::from_secs(1), accept_rx.recv())
             .await
             .expect("bounded candidate FIFO")
@@ -1046,7 +1050,7 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
         tokio::time::timeout(std::time::Duration::from_millis(25), accept_rx.recv())
             .await
             .is_err(),
-        "one processing plus one queued candidate batch is the session bound"
+        "one processing plus a full sender window is the session bound"
     );
 
     let opaque = b"not-a-canonical-signed-transfer".as_slice();
@@ -1560,6 +1564,7 @@ async fn debug_startup_ignore_is_shared_one_shot_and_emits_bounded_overload() {
     inbound_sender.try_send(body).unwrap();
     let protocol = inbound_session
         .accept_inbound(inbound_receiver.try_recv().unwrap().unwrap(), &TestCodec)
+        .unwrap()
         .unwrap();
 
     let (_, response_handshake) = handshakes(&fixture);
@@ -1750,21 +1755,99 @@ fn protocol_authentication_accepts_signature_and_rejects_bad_tag() {
     sender.try_send(body.clone()).unwrap();
     let frame = receiver.try_recv().unwrap().unwrap();
     assert!(matches!(
-        session.accept_inbound(frame, &TestCodec).unwrap(),
+        session.accept_inbound(frame, &TestCodec).unwrap().unwrap(),
         InboundEvent::Protocol(_)
     ));
 
-    let (_, mut bad_session, bad_sender, mut bad_receiver) = sessions(&fixture);
     let SessionBody::Protocol(mut bad) = body else {
         panic!("protocol body")
     };
     bad.auth_tag[0] ^= 1;
-    bad_sender.try_send(SessionBody::Protocol(bad)).unwrap();
-    assert!(
-        bad_session
-            .accept_inbound(bad_receiver.try_recv().unwrap().unwrap(), &TestCodec)
-            .is_err()
+    for sidecar_bytes in [0, 48 * 1024] {
+        let (_, mut bad_session, bad_sender, mut bad_receiver) = sessions(&fixture);
+        bad.content_attachment = vec![7; sidecar_bytes].into();
+        if sidecar_bytes > 0 {
+            bad.content_object_kind = Some(u32::from(ActionObjectKind::RegularBlock as u8));
+            bad.content_object_id = vec![0x11; 32];
+        }
+        bad_sender
+            .try_send(SessionBody::Protocol(bad.clone()))
+            .unwrap();
+        let mut rejected = false;
+        while let Some(frame) = bad_receiver.try_recv().unwrap() {
+            match bad_session.accept_inbound(frame, &TestCodec) {
+                Ok(None) => {}
+                Ok(Some(_)) => panic!("invalid signature reached ingress"),
+                Err(_) => {
+                    rejected = true;
+                    break;
+                }
+            }
+        }
+        assert!(rejected, "reassembly must preserve authentication");
+    }
+}
+
+#[test]
+fn small_protocol_overtakes_started_sidecar_with_separate_exact_completions() {
+    let fixture = fixture();
+    let (auth, mut session, sender, mut receiver) = sessions(&fixture);
+    let mut core = protocol_core(&fixture, AuthKind::Ed25519);
+    core.payload_hash = crypto::payload_hash(b"proposal").unwrap();
+    let large = canonical_send(&core, b"proposal".to_vec(), &TestCodec)
+        .unwrap()
+        .with_sidecar(ProtocolContentSidecar {
+            object_ref: ActionObjectRef {
+                object_kind: ActionObjectKind::RegularBlock,
+                object_id: Hash32([0x11; 32]),
+            },
+            canonical_bytes: Arc::from(vec![7; 48 * 1024]),
+        });
+    sender
+        .try_send(auth.protocol_body(&large).unwrap())
+        .unwrap();
+    let first = receiver.try_recv().unwrap().unwrap();
+    assert!(receiver.take_write_completion().is_none());
+    let deadline = receiver.write_deadline().expect("whole message deadline");
+    assert!(session.accept_inbound(first, &TestCodec).unwrap().is_none());
+    let small = canonical_send(
+        &protocol_core(&fixture, AuthKind::Ed25519),
+        b"payload".to_vec(),
+        &TestCodec,
+    )
+    .unwrap();
+    sender
+        .try_send(auth.protocol_body(&small).unwrap())
+        .unwrap();
+    let mut messages = Vec::new();
+    let mut completions = Vec::new();
+    while let Some(frame) = receiver.try_recv().unwrap() {
+        if let Some(current_deadline) = receiver.write_deadline() {
+            assert_eq!(current_deadline, deadline);
+        }
+        if let Some(completion) = receiver.take_write_completion() {
+            completions.push(completion);
+        }
+        if let Some(InboundEvent::Protocol(message)) =
+            session.accept_inbound(frame, &TestCodec).unwrap()
+        {
+            messages.push(message);
+        }
+    }
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].message_id, small.message_id());
+    assert_eq!(messages[1].message_id, large.message_id());
+    assert_eq!(
+        messages[1].sidecar.as_ref().unwrap().canonical_bytes,
+        large.sidecar().unwrap().canonical_bytes
     );
+    assert!(matches!(
+        completions.as_slice(),
+        [
+            crate::multiplex::WriteCompletion::Protocol,
+            crate::multiplex::WriteCompletion::ProtocolData
+        ]
+    ));
 }
 
 #[test]
@@ -1786,6 +1869,7 @@ fn sidecar_must_be_referenced_by_the_authenticated_payload() {
         sender.try_send(auth.protocol_body(&send).unwrap()).unwrap();
         let InboundEvent::Protocol(event) = session
             .accept_inbound(receiver.try_recv().unwrap().unwrap(), &TestCodec)
+            .unwrap()
             .unwrap()
         else {
             panic!("protocol ingress remains valid")
@@ -1817,6 +1901,7 @@ fn foreign_sidecar_metadata_skips_payload_ref_extraction() {
     sender.try_send(auth.protocol_body(&send).unwrap()).unwrap();
     let InboundEvent::Protocol(event) = session
         .accept_inbound(receiver.try_recv().unwrap().unwrap(), &TestCodec)
+        .unwrap()
         .unwrap()
     else {
         panic!("protocol ingress remains valid")
@@ -1947,7 +2032,8 @@ fn pairwise_keys_are_derived_once_per_direction_and_reused_for_messages() {
         assert!(matches!(
             session
                 .accept_inbound(receiver.try_recv().unwrap().unwrap(), &TestCodec)
-                .expect("cached inbound MAC"),
+                .expect("cached inbound MAC")
+                .unwrap(),
             InboundEvent::Protocol(_)
         ));
     }
@@ -1974,7 +2060,8 @@ fn pairwise_keys_are_derived_once_per_direction_and_reused_for_messages() {
     assert!(matches!(
         session
             .accept_inbound(receiver.try_recv().unwrap().unwrap(), &TestCodec)
-            .expect("mTLS-authenticated frame"),
+            .expect("mTLS-authenticated frame")
+            .unwrap(),
         InboundEvent::Protocol(_)
     ));
     assert_eq!(derivations.load(Ordering::Relaxed), 4);
@@ -2008,7 +2095,7 @@ fn full_priority_lane_skips_protocol_codec_hash_and_authentication_work() {
     let builds = AtomicUsize::new(0);
     let core = protocol_core(&fixture, AuthKind::Ed25519);
     assert!(matches!(
-        sender.try_send_protocol_with(|| {
+        sender.try_send_protocol_with(false, || {
             builds.fetch_add(1, Ordering::Relaxed);
             auth.test_protocol_body(&core, b"payload".to_vec(), &TestCodec)
         }),
@@ -2017,7 +2104,7 @@ fn full_priority_lane_skips_protocol_codec_hash_and_authentication_work() {
     assert_eq!(builds.load(Ordering::Relaxed), 0);
     assert_eq!(take_session_frame(&mut receiver).frame_seq, Some(0));
     assert!(matches!(
-        sender.try_send_protocol_with(|| {
+        sender.try_send_protocol_with(false, || {
             builds.fetch_add(1, Ordering::Relaxed);
             Err(TransportError::Domain("test protocol builder"))
         }),
@@ -2028,7 +2115,7 @@ fn full_priority_lane_skips_protocol_codec_hash_and_authentication_work() {
         .expect("failed builder releases its priority permit");
     assert_eq!(take_session_frame(&mut receiver).frame_seq, Some(1));
     sender
-        .try_send_protocol_with(|| {
+        .try_send_protocol_with(false, || {
             builds.fetch_add(1, Ordering::Relaxed);
             auth.test_protocol_body(&core, b"payload".to_vec(), &TestCodec)
         })
@@ -2132,7 +2219,7 @@ fn replay_gap_and_queue_backpressure_are_explicit_and_ordered() {
         assert_eq!(frame.frame_seq, Some(sequence));
     }
     assert!(matches!(
-        session.accept_inbound(first, &TestCodec).unwrap(),
+        session.accept_inbound(first, &TestCodec).unwrap().unwrap(),
         InboundEvent::Control(ControlEvent::Ping(_))
     ));
     assert!(matches!(
@@ -2199,7 +2286,7 @@ fn outbound_queue_reserves_three_lanes_and_sequences_selected_order() {
 }
 
 #[test]
-fn outbound_queue_charges_encoded_bytes_before_large_priority_frames() {
+fn outbound_queue_fragments_large_frames_without_starving_other_lanes() {
     let fixture = fixture();
     let (_, session, _, _) = sessions(&fixture);
     let handshake = handshakes(&fixture).0;
@@ -2225,14 +2312,127 @@ fn outbound_queue_charges_encoded_bytes_before_large_priority_frames() {
         }))
         .expect("small bulk frame");
 
-    let frames = [0, 1, 2].map(|sequence| {
-        let frame = take_session_frame(&mut receiver);
+    let mut incoming = crate::multiplex::InboundFragments::default();
+    let mut completed = Vec::new();
+    let mut sequence = 0;
+    while let Some(frame) = receiver.try_recv().unwrap() {
+        let Some(ConnectionBody::Session(frame)) = frame.body else {
+            panic!("session frame")
+        };
         assert_eq!(frame.frame_seq, Some(sequence));
-        frame.body.expect("session body")
-    });
-    assert!(matches!(frames[0], SessionBody::Sync(_)));
-    assert!(matches!(frames[1], SessionBody::Transaction(_)));
-    assert!(matches!(frames[2], SessionBody::Control(_)));
+        sequence += 1;
+        if let Some(body) = incoming
+            .accept(frame.body.unwrap(), session.frame_limits())
+            .unwrap()
+        {
+            completed.push(body);
+        }
+    }
+    assert!(sequence > 3);
+    assert!(matches!(completed[0], SessionBody::Sync(_)));
+    assert!(matches!(completed[1], SessionBody::Transaction(_)));
+    assert!(matches!(completed[2], SessionBody::Control(_)));
+}
+
+#[test]
+fn priority_frame_does_not_prepare_another_lanes_large_body() {
+    let fixture = fixture();
+    let (_, session, _, _) = sessions(&fixture);
+    let (sender, mut receiver) =
+        peer_outbound_queue(handshakes(&fixture).0, session.frame_limits(), 6).unwrap();
+    sender
+        .try_send(SessionBody::Sync(wire::SyncFrame {
+            kind: Some(6),
+            body_borsh: vec![2; 48 * 1024],
+        }))
+        .unwrap();
+    sender
+        .try_send(control_body(&ControlEvent::Ping(types::Ping { nonce: 17 })).unwrap())
+        .unwrap();
+    let frame = take_session_frame(&mut receiver);
+    assert!(matches!(frame.body, Some(SessionBody::Control(_))));
+    assert_eq!(
+        receiver.prepared_lane_count(),
+        0,
+        "unselected large bodies must remain unencoded"
+    );
+    let frame = take_session_frame(&mut receiver);
+    assert!(matches!(frame.body, Some(SessionBody::Fragment(_))));
+    assert_eq!(receiver.prepared_lane_count(), 1);
+}
+
+#[test]
+fn repeated_fragmented_protocols_revalidate_authentication_and_reset_history_on_reconnect() {
+    let fixture = fixture();
+    let (auth, mut session, sender, mut receiver) = sessions(&fixture);
+    let mut core = protocol_core(&fixture, AuthKind::Ed25519);
+    core.payload_hash = crypto::payload_hash(b"proposal").unwrap();
+    let sidecar = ProtocolContentSidecar {
+        object_ref: ActionObjectRef {
+            object_kind: ActionObjectKind::RegularBlock,
+            object_id: Hash32([0x11; 32]),
+        },
+        canonical_bytes: Arc::from(vec![7; 48 * 1024]),
+    };
+    let mut encoded_bytes = 0;
+    for round in 0..20 {
+        core.consensus_position.index = round + 1;
+        let send = canonical_send(&core, b"proposal".to_vec(), &TestCodec)
+            .unwrap()
+            .with_sidecar(sidecar.clone());
+        sender.try_send(auth.protocol_body(&send).unwrap()).unwrap();
+        sender
+            .try_send(control_body(&ControlEvent::Ping(types::Ping { nonce: round })).unwrap())
+            .unwrap();
+        let mut events = 0;
+        while let Some(frame) = receiver.try_recv().unwrap() {
+            if let Some(ConnectionBody::Session(wire::SessionFrame {
+                body: Some(SessionBody::Fragment(fragment)),
+                ..
+            })) = &frame.body
+            {
+                encoded_bytes += fragment.body_bytes.len();
+                assert_eq!(fragment.decoded_bytes != 0, round > 0);
+            }
+            match session.accept_inbound(frame, &TestCodec).unwrap() {
+                Some(InboundEvent::Protocol(protocol)) => {
+                    assert_eq!(protocol.message.core, core);
+                    assert_eq!(
+                        protocol.sidecar.unwrap().canonical_bytes,
+                        sidecar.canonical_bytes
+                    );
+                    events += 1;
+                }
+                Some(InboundEvent::Control(ControlEvent::Ping(ping))) => {
+                    assert_eq!(ping.nonce, round);
+                    events += 1;
+                }
+                None => {}
+                _ => panic!("unexpected decoded event"),
+            }
+        }
+        assert_eq!(events, 2);
+    }
+    assert!(encoded_bytes < 2 * sidecar.canonical_bytes.len());
+
+    // A replacement session must send a literal before referencing its own history.
+    let (auth, mut session, sender, mut receiver) = sessions(&fixture);
+    let send = canonical_send(&core, b"proposal".to_vec(), &TestCodec)
+        .unwrap()
+        .with_sidecar(sidecar);
+    sender.try_send(auth.protocol_body(&send).unwrap()).unwrap();
+    let mut events = false;
+    while let Some(frame) = receiver.try_recv().unwrap() {
+        if let Some(ConnectionBody::Session(wire::SessionFrame {
+            body: Some(SessionBody::Fragment(fragment)),
+            ..
+        })) = &frame.body
+        {
+            assert_eq!(fragment.decoded_bytes, 0);
+        }
+        events |= session.accept_inbound(frame, &TestCodec).unwrap().is_some();
+    }
+    assert!(events);
 }
 
 #[test]
@@ -2274,6 +2474,7 @@ fn outbound_queue_sustains_four_two_one_byte_shares_without_starvation() {
             SessionBody::Protocol(_) | SessionBody::Control(_) => counts[0] += 1,
             SessionBody::Sync(_) => counts[1] += 1,
             SessionBody::Transaction(_) => counts[2] += 1,
+            SessionBody::Fragment(_) => panic!("small fairness fixtures must not fragment"),
         }
     }
     assert!(counts[0] >= 44, "priority byte share: {counts:?}");
@@ -2365,7 +2566,8 @@ fn result_batch_uses_one_kind_2_frame() {
         .expect("one coalesced result frame");
     let event = session
         .accept_inbound(receiver.try_recv().unwrap().unwrap(), &TestCodec)
-        .expect("coalesced result decode");
+        .expect("coalesced result decode")
+        .unwrap();
     assert_eq!(event, InboundEvent::TransactionResults(results.clone()));
     assert!(receiver.try_recv().unwrap().is_none());
 }
@@ -2471,9 +2673,13 @@ fn complete_frame_codec_round_trip_preserves_session_input() {
     let frame = receiver.try_recv().unwrap().unwrap();
     let limits = session.frame_limits();
     let bytes = encode_frame(&frame, wire::ConnectionPhase::Established, limits).unwrap();
-    let decoded = decode_frame(&bytes, wire::ConnectionPhase::Established, limits).unwrap();
+    let decoded =
+        decode_frame(bytes.as_slice(), wire::ConnectionPhase::Established, limits).unwrap();
     assert!(matches!(
-        session.accept_inbound(decoded, &TestCodec).unwrap(),
+        session
+            .accept_inbound(decoded, &TestCodec)
+            .unwrap()
+            .unwrap(),
         InboundEvent::Control(ControlEvent::Ping(types::Ping { nonce: 9 }))
     ));
 }

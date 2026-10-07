@@ -14,7 +14,6 @@ use crate::{GossipCoalescer, GossipConfig, GossipDisposition, GossipError, Gossi
 use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
 use consensus_api::{ProtocolCodec, ProtocolVerifierBundle};
-use execution::VerifiedTransaction;
 use runtime_transport::{
     AuthenticatedFrameTransport, AuthenticatedProtocol, ControlEvent, FrameWriteReceipt,
     HandshakeParty, InboundEvent, MtlsFrameListener, PeerIngress, PeerIngressError,
@@ -43,7 +42,6 @@ const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(50);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const STABLE_SESSION_WINDOW: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const GOSSIP_FLUSH_INTERVAL: Duration = Duration::from_millis(1);
 const GOSSIP_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const GOSSIP_RESCAN_MAX_BACKOFF: Duration = Duration::from_secs(1);
 const GOSSIP_ACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -232,7 +230,8 @@ struct P2pRegistry {
     supervisor_alive: AtomicBool,
     supervisor_stopped: Notify,
     gossip: Mutex<GossipCoalescer>,
-    gossip_flight_slots: Mutex<BTreeMap<NodeId, Arc<Mutex<Option<GossipFlightState>>>>>,
+    gossip_flight_slots: Mutex<BTreeMap<NodeId, Arc<Mutex<GossipFlights>>>>,
+    gossip_window: usize,
     gossip_wakeup: Notify,
     gossip_rescan_max_items: usize,
     gossip_rescan_max_bytes: usize,
@@ -300,11 +299,13 @@ struct PendingProtocolAcknowledgement {
 struct ProtocolPeerWriteOrder {
     next_sequence: u64,
     write_registration: Option<u64>,
-    write_sequence: Option<u64>,
+    write_sequence: [Option<u64>; 2],
     entries: BTreeMap<u64, ProtocolWriteOrderEntry>,
     non_control_entries: usize,
     capacity_changed: Arc<Notify>,
 }
+
+type GossipFlights = BTreeMap<u64, GossipFlightState>;
 
 struct ProtocolWriteOrderEntry {
     writing_registration: Option<u64>,
@@ -313,27 +314,28 @@ struct ProtocolWriteOrderEntry {
 }
 
 impl ProtocolPeerWriteOrder {
-    fn advance_after(&mut self, sequence: u64) -> Option<Arc<Notify>> {
+    fn advance_after(&mut self, sequence: u64, control: bool) -> Option<Arc<Notify>> {
         let next = self
             .entries
             .range((
                 std::ops::Bound::Excluded(sequence),
                 std::ops::Bound::Unbounded,
             ))
-            .next()
+            .find(|(_, entry)| entry.control == control)
             .map(|(next, entry)| (*next, Arc::clone(&entry.ready)));
-        self.write_sequence = next.as_ref().map(|(next, _)| *next);
+        self.write_sequence[usize::from(control)] = next.as_ref().map(|(next, _)| *next);
         next.map(|(_, ready)| ready)
     }
 
     fn remove(&mut self, sequence: u64) -> (Option<Arc<Notify>>, Option<Arc<Notify>>) {
         let entry = self.entries.remove(&sequence);
+        let control = entry.as_ref().is_some_and(|entry| entry.control);
         if entry.as_ref().is_some_and(|entry| !entry.control) {
             self.non_control_entries -= 1;
         }
         let capacity_changed = entry.map(|_| Arc::clone(&self.capacity_changed));
-        let next = if self.write_sequence == Some(sequence) {
-            self.advance_after(sequence)
+        let next = if self.write_sequence[usize::from(control)] == Some(sequence) {
+            self.advance_after(sequence, control)
         } else {
             None
         };
@@ -406,7 +408,7 @@ struct PendingProtocolAckGuard {
     acknowledgement: Arc<ProtocolAcknowledgement>,
 }
 
-/// One exact SEND reserved in caller FIFO order before any asynchronous work
+/// One exact SEND reserved in per-class FIFO order before any asynchronous work
 /// can reorder its first poll. ACK completion remains independent of this
 /// reservation; the write turn is released as soon as the frame is queued.
 pub(crate) struct ProtocolSendReservation {
@@ -473,7 +475,7 @@ impl ProtocolSendReservation {
             let ready = self.write_ready.notified();
             tokio::pin!(ready);
             ready.as_mut().enable();
-            let (acquired, wake) = {
+            let acquired = {
                 let mut peers = self
                     .registry
                     .protocol_write_order
@@ -482,40 +484,38 @@ impl ProtocolSendReservation {
                 let order = peers
                     .get_mut(&self.peer)
                     .expect("reserved protocol peer write order");
-                let wake = if order
+                if order
                     .write_registration
                     .is_none_or(|current| registration > current)
                 {
                     order.write_registration = Some(registration);
-                    let first = order
-                        .entries
-                        .first_key_value()
-                        .map(|(sequence, entry)| (*sequence, Arc::clone(&entry.ready)));
-                    order.write_sequence = first.as_ref().map(|(sequence, _)| *sequence);
-                    first.map(|(_, ready)| ready)
-                } else {
-                    None
-                };
+                    order.write_sequence = [None; 2];
+                    for (sequence, entry) in &order.entries {
+                        let first = &mut order.write_sequence[usize::from(entry.control)];
+                        if first.is_none() {
+                            *first = Some(*sequence);
+                            entry.ready.notify_one();
+                        }
+                    }
+                }
+                let control = order.entries[&self.sequence].control;
                 if order.write_registration == Some(registration)
-                    && order.write_sequence == Some(self.sequence)
+                    && order.write_sequence[usize::from(control)] == Some(self.sequence)
                 {
                     let entry = order
                         .entries
                         .get_mut(&self.sequence)
                         .expect("reserved protocol write order entry");
                     if entry.writing_registration == Some(registration) {
-                        (false, wake)
+                        false
                     } else {
                         entry.writing_registration = Some(registration);
-                        (true, None)
+                        true
                     }
                 } else {
-                    (false, wake)
+                    false
                 }
             };
-            if let Some(wake) = wake {
-                wake.notify_one();
-            }
             if acquired {
                 return ProtocolWriteTurn {
                     registry: Arc::clone(&self.registry),
@@ -566,8 +566,9 @@ impl ProtocolWriteTurn {
                 return None;
             }
             entry.writing_registration = None;
-            (order.write_sequence == Some(self.sequence))
-                .then(|| order.advance_after(self.sequence))
+            let control = entry.control;
+            (order.write_sequence[usize::from(control)] == Some(self.sequence))
+                .then(|| order.advance_after(self.sequence, control))
                 .flatten()
         });
         self.finished = true;
@@ -661,7 +662,6 @@ enum GossipFlightState {
         deadline: Instant,
     },
     RetryAfter {
-        sequence: u64,
         retry_attempt: u32,
         split_batch: bool,
         deadline: Instant,

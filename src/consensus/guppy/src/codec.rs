@@ -2,11 +2,13 @@ use crate::{
     Authentication, Block, Params, Proposal, ProposalPart, Vote, WirePayload, authentication::bad,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
-use consensus_api::{CodecError, NativeProofDescriptor, PayloadDescriptor, ProtocolCodec};
+use consensus_api::{
+    CodecError, MessageVerificationCache, NativeProofDescriptor, PayloadDescriptor, ProtocolCodec,
+};
 use std::sync::Arc;
 use types::{
     ActionObjectKind, ActionObjectRef, AuthKind, BlockId, GenesisContext, Hash32, NodeId,
-    ProtocolMessageCore,
+    ProtocolMessage, ProtocolMessageCore, Validate,
 };
 
 pub(crate) fn encode<T: BorshSerialize>(value: &T) -> Result<Vec<u8>, CodecError> {
@@ -23,7 +25,7 @@ pub(crate) fn decode<T: BorshDeserialize + BorshSerialize>(
         });
     }
     let value = T::try_from_slice(bytes).map_err(bad)?;
-    if encode(&value)? != bytes {
+    if !types::is_canonical_encoding(&value, bytes).map_err(bad)? {
         return Err(CodecError::NonCanonical);
     }
     Ok(value)
@@ -89,6 +91,7 @@ pub struct Codec {
     #[cfg(feature = "engine")]
     pub(crate) params: Params,
     pub(crate) authentication: Arc<Authentication>,
+    authenticated_messages: MessageVerificationCache<Arc<WirePayload>>,
     domain: CodecDomain,
     payloads: Vec<PayloadDescriptor>,
     pub(crate) proposal_vote_capacity: usize,
@@ -146,6 +149,9 @@ impl Codec {
             members,
         };
         Ok(Self {
+            authenticated_messages: MessageVerificationCache::new(
+                domain.members.len().saturating_mul(2),
+            ),
             context: Arc::new(context),
             #[cfg(feature = "engine")]
             genesis_hash,
@@ -213,6 +219,33 @@ impl Codec {
             self.authentication.prevalidate_block(block)?;
         }
         Ok(payload)
+    }
+
+    pub(crate) fn authenticate_message(
+        &self,
+        message: &ProtocolMessage,
+        signature: Option<&crypto::VerifiedProtocolSignature>,
+    ) -> Result<Arc<WirePayload>, CodecError> {
+        self.authenticated_messages.get_or_verify(message, || {
+            message.validate()?;
+            let id = crypto::message_id(&message.core).map_err(bad)?;
+            if message.message_id != id {
+                return Err(bad("Guppy message ID mismatch"));
+            }
+            let members = &self.context.committee.members;
+            let index = members
+                .binary_search_by_key(&message.core.sender, |m| m.node_id)
+                .map_err(|_| bad("non-member Guppy forwarder"))?;
+            let key = &members[index].ed25519_public_key;
+            if !signature.is_some_and(|verified| verified.matches(key, id, &message.auth_tag)) {
+                let signature =
+                    types::Ed25519Signature(message.auth_tag.as_slice().try_into().map_err(bad)?);
+                crypto::verify_ed25519(key, id.as_bytes(), &signature).map_err(bad)?;
+            }
+            let payload = self.decode_payload(message.core.payload_kind, &message.payload_borsh)?;
+            self.validate_projection(&message.core, &message.payload_borsh, &payload)?;
+            Ok(Arc::new(payload))
+        })
     }
 
     pub(crate) fn verify_part(&self, part: &ProposalPart) -> Result<(), CodecError> {
@@ -310,6 +343,9 @@ impl ProtocolCodec for Codec {
     fn native_proof_descriptors(&self) -> &[NativeProofDescriptor] {
         &[]
     }
+    fn is_priority_payload(&self, kind: u16) -> bool {
+        matches!(kind, crate::VOTE | crate::READY)
+    }
     fn strict_decode_and_reencode_payload(
         &self,
         kind: u16,
@@ -338,6 +374,19 @@ impl ProtocolCodec for Codec {
     ) -> Result<Vec<ActionObjectRef>, CodecError> {
         let payload = self.decode_payload(kind, bytes)?;
         Ok(object_refs(&payload))
+    }
+    fn validate_received_message(
+        &self,
+        message: &ProtocolMessage,
+        signature: Option<&crypto::VerifiedProtocolSignature>,
+        extract: bool,
+    ) -> Result<Vec<ActionObjectRef>, CodecError> {
+        let payload = self.authenticate_message(message, signature)?;
+        Ok(if extract {
+            object_refs(&payload)
+        } else {
+            Vec::new()
+        })
     }
     fn validate_authenticated_payload(
         &self,

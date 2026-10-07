@@ -150,6 +150,8 @@ impl ProtocolFactory for Factory {
             serial: 0,
             outbox: CandidateVec::new(),
             sends: CandidateMap::new(),
+            send_retries: CandidateMap::new(),
+            prefer_send_retry: false,
             continuation_timer: None,
             proposal_assemblies: CandidateMap::new(),
             proposal_pieces: CandidateMap::new(),
@@ -172,7 +174,13 @@ struct Fetch {
     retry_at: u64,
 }
 
-/// GUPPY host adapter. Protocol sleep preserves the live object; process crash
+#[derive(Clone, Debug)]
+struct PendingSend {
+    intent: EngineActionIntent,
+    failures: u32,
+}
+
+/// Goldfish host adapter. Protocol sleep preserves the live object; process crash
 /// recovery is intentionally absent from the paper and from this factory.
 #[derive(Clone, Debug)]
 pub struct Engine {
@@ -199,8 +207,10 @@ pub struct Engine {
     deliveries: CandidateVec<Block>,
     serial: u64,
     outbox: CandidateVec<Outbound>,
-    sends: CandidateMap<(NodeId, types::MessageId), Arc<WirePayload>>,
-    continuation_timer: Option<u64>,
+    sends: CandidateMap<(NodeId, types::MessageId), PendingSend>,
+    send_retries: CandidateMap<(u64, NodeId, types::MessageId), PendingSend>,
+    prefer_send_retry: bool,
+    continuation_timer: Option<(u64, u64)>,
     proposal_assemblies: CandidateMap<(NodeId, Hash32), ProposalAssembly>,
     proposal_pieces: CandidateMap<Hash32, PooledPiece>,
     fetch_timer: Option<u64>,
@@ -371,18 +381,17 @@ impl Engine {
         } = &event.body
         {
             let mut transition = EngineTransition::empty();
-            if let Some(payload) = self.sends.remove(&(*recipient, *id))
-                && *outcome == 3
-            {
-                self.outbox.push(Outbound::Retry {
-                    recipient: *recipient,
-                    payload,
-                });
-                self.schedule_continuation(
-                    now.checked_add(1)
-                        .ok_or(EngineError::Arithmetic("Goldfish send retry time"))?,
-                    &mut transition,
-                )?;
+            if *outcome != 3 {
+                self.sends.remove_discard(&(*recipient, *id));
+            } else if let Some(mut send) = self.sends.remove(&(*recipient, *id)) {
+                let delay = (1_u64 << send.failures.min(7)).min(100);
+                send.failures = send.failures.saturating_add(1);
+                let retry_at = now
+                    .checked_add(delay)
+                    .ok_or(EngineError::Arithmetic("Goldfish send retry time"))?;
+                self.send_retries
+                    .insert_discard((retry_at, *recipient, *id), send);
+                self.schedule_continuation(retry_at, &mut transition)?;
             }
             return Ok(transition);
         }
@@ -394,7 +403,7 @@ impl Engine {
         {
             if self
                 .continuation_timer
-                .is_none_or(|serial| timer_scope_borsh.as_slice() != serial.to_le_bytes())
+                .is_none_or(|(serial, _)| timer_scope_borsh.as_slice() != serial.to_le_bytes())
             {
                 return Ok(EngineTransition::empty());
             }
@@ -453,12 +462,14 @@ impl Engine {
                     payload_borsh,
                     auth_tag: verified_auth_tag,
                 };
-                let payload = self
+                let (payload, proposal_id) = self
                     .codec
                     .authenticate_message(&message, None)
                     .map_err(input)?;
                 self.record_console(ConsoleEvent::received(message_id, sender, &payload));
-                self.receive_wire(sender, payload, timing.received_unix_ms, now)?;
+                if !proposal_id.is_some_and(|id| self.protocol.has_message(id)) {
+                    self.receive_wire(sender, payload, timing.received_unix_ms, now)?;
+                }
             }
             EngineEventBody::ProposalReady {
                 block_value,
@@ -622,37 +633,37 @@ impl Engine {
         if !self.protocol.awake() {
             return Ok(());
         }
-        // This bounds host publication, never the number of protocol messages or
-        // the retained chain. Unpublished effects remain in order for later turns.
-        let mut continuation_at = None;
+        // Bound publication and retry inspection together. The deadline index
+        // leaves future retries structurally shared with the retained engine.
         // Ingress must commit even with a full SEND lane so transport can ACK it.
         // Local work is queued separately; a continuation publishes pending sends.
-        for _ in 0..if publish { 8 } else { 0 } {
-            if self.outbox.is_empty() {
+        let mut published = 0;
+        while publish && published < 8 {
+            let fresh_ready = self.outbox_deadline(now)?.is_some_and(|at| at <= now);
+            let retry = self
+                .send_retries
+                .keys()
+                .next()
+                .copied()
+                .filter(|(at, ..)| *at <= now);
+            if let Some(key @ (_, recipient, message_id)) = retry
+                && (self.prefer_send_retry || !fresh_ready)
+            {
+                let send = self.send_retries.remove(&key).expect("due send retry");
+                transition.action_intents.push(send.intent.clone());
+                self.sends.insert_discard((recipient, message_id), send);
+                self.prefer_send_retry = false;
+                published += 1;
+                continue;
+            }
+            if !fresh_ready {
                 break;
             }
+            self.prefer_send_retry = true;
+            published += 1;
             let outbound = self.outbox.remove(0);
-            if let Some(slot) = outbound.proposal_slot() {
-                let at = self
-                    .codec
-                    .params
-                    .proposal_send_at(slot)
-                    .ok_or(EngineError::Arithmetic("Goldfish proposal publication"))?;
-                // A fast sender must not publish before a slow receiver's slot
-                // begins. Keep full proposals and all their partitions behind
-                // the same gate, including proposals built at wake boundaries.
-                if now < at {
-                    self.outbox.insert(0, outbound);
-                    continuation_at = Some(at);
-                    break;
-                }
-            }
             let payload = match outbound {
                 Outbound::Broadcast(payload) => Arc::unwrap_or_clone(payload),
-                Outbound::Retry { recipient, payload } => {
-                    self.send(&payload, Some(recipient), transition)?;
-                    continue;
-                }
                 Outbound::Proposal {
                     proposal,
                     view_hash,
@@ -673,23 +684,44 @@ impl Engine {
                 payload => self.broadcast(&payload.into(), transition)?,
             }
         }
-        if !self.outbox.is_empty() || self.protocol.ingress_pending() {
-            let at = if let Some(at) = continuation_at {
-                at
-            } else {
-                now.checked_add(1)
-                    .ok_or(EngineError::Arithmetic("Goldfish continuation deadline"))?
-            };
-            self.schedule_continuation(at, transition)?;
+        let next = self
+            .outbox_deadline(now)?
+            .into_iter()
+            .chain(self.send_retries.keys().next().map(|(at, ..)| *at))
+            .chain(self.protocol.ingress_pending().then_some(now))
+            .min();
+        if let Some(at) = next {
+            let earliest = now
+                .checked_add(1)
+                .ok_or(EngineError::Arithmetic("Goldfish continuation deadline"))?;
+            self.schedule_continuation(at.max(earliest), transition)?;
         }
         Ok(())
+    }
+
+    fn outbox_deadline(&self, now: u64) -> Result<Option<u64>, EngineError> {
+        self.outbox
+            .get(0)
+            .map(|outbound| {
+                // Full proposals and every partition retain the publication gate.
+                outbound.proposal_slot().map_or(Ok(now), |slot| {
+                    self.codec
+                        .params
+                        .proposal_send_at(slot)
+                        .ok_or(EngineError::Arithmetic("Goldfish proposal publication"))
+                })
+            })
+            .transpose()
     }
     fn schedule_continuation(
         &mut self,
         at: u64,
         transition: &mut EngineTransition,
     ) -> Result<(), EngineError> {
-        if self.continuation_timer.is_none() {
+        if self
+            .continuation_timer
+            .is_none_or(|(_, deadline)| at < deadline)
+        {
             self.serial = self
                 .serial
                 .checked_add(1)
@@ -697,7 +729,7 @@ impl Engine {
             transition
                 .action_intents
                 .push(EngineActionIntent::absolute_timer(2, self.serial, at));
-            self.continuation_timer = Some(self.serial);
+            self.continuation_timer = Some((self.serial, at));
         }
         Ok(())
     }
@@ -777,6 +809,25 @@ impl Engine {
         let bytes: Arc<[u8]> = encode(payload).map_err(input)?.into();
         let hash = crypto::payload_hash(&bytes).map_err(input)?;
         let refs = crate::codec::object_refs(payload);
+        let core = ProtocolMessageCore {
+            chain_id: self.codec.domain().chain_id,
+            genesis_hash: self.codec.genesis_hash,
+            protocol_id: crate::PROTOCOL_ID,
+            epoch: self.codec.domain().epoch,
+            membership_hash: self.codec.domain().membership_hash,
+            consensus_position: ConsensusPosition {
+                position_kind: ConsensusPositionKind::Slot,
+                instance: 0,
+                index: payload.slot(),
+            },
+            sender: self.local,
+            recipient: None,
+            payload_kind: payload.kind(),
+            auth_kind: AuthKind::Ed25519,
+            payload_hash: hash,
+        };
+        let id = crypto::message_id(&core).map_err(input)?;
+        let core_bytes: Arc<[u8]> = encode(&core).map_err(input)?.into();
         let mut broadcast_id = None;
         for recipient in self
             .codec
@@ -786,37 +837,25 @@ impl Engine {
             .copied()
             .filter(|id| *id != self.local && only.is_none_or(|peer| peer == *id))
         {
-            let core = ProtocolMessageCore {
-                chain_id: self.codec.domain().chain_id,
-                genesis_hash: self.codec.genesis_hash,
-                protocol_id: crate::PROTOCOL_ID,
-                epoch: self.codec.domain().epoch,
-                membership_hash: self.codec.domain().membership_hash,
-                consensus_position: ConsensusPosition {
-                    position_kind: ConsensusPositionKind::Slot,
-                    instance: 0,
-                    index: payload.slot(),
-                },
-                sender: self.local,
-                recipient: None,
-                payload_kind: payload.kind(),
-                auth_kind: AuthKind::Ed25519,
-                payload_hash: hash,
-            };
-            let id = crypto::message_id(&core).map_err(input)?;
             broadcast_id = Some(id);
-            self.sends
-                .insert_discard((recipient, id), Arc::new(payload.clone()));
-            transition.action_intents.push(EngineActionIntent::Direct {
+            let intent = EngineActionIntent::Direct {
                 declared_object_refs: refs.clone(),
                 body: CanonicalActionBody::SendPeer {
                     recipient,
                     message_id: Hash32(id.0),
-                    message_core_borsh: encode(&core).map_err(input)?.into(),
+                    message_core_borsh: Arc::clone(&core_bytes),
                     payload_borsh: bytes.clone(),
                     auth_kind: AuthKind::Ed25519 as u8,
                 },
-            });
+            };
+            self.sends.insert_discard(
+                (recipient, id),
+                PendingSend {
+                    intent: intent.clone(),
+                    failures: 0,
+                },
+            );
+            transition.action_intents.push(intent);
         }
         if let Some(id) = broadcast_id {
             self.record_console(ConsoleEvent::broadcast(id, payload));
@@ -1164,6 +1203,125 @@ impl Engine {
             .push(EngineActionIntent::DeliveryLogical { delivery });
         Ok(())
     }
+}
+
+#[cfg(test)]
+fn test_engine(bundle: &VerifierBundle, key: crypto::ThresholdSecretShare) -> Engine {
+    let codec = bundle.codec.clone();
+    let root = codec.genesis_block;
+    let protocol = Protocol::new(
+        codec.params.clone(),
+        codec.authentication.clone(),
+        key,
+        NodeId(1),
+        codec.fault_bound_f(),
+        Hash32(root.0),
+        BlockValue {
+            block_id: root,
+            parent_block_id: root,
+            height: 0,
+        },
+    )
+    .unwrap();
+    Engine {
+        codec,
+        protocol,
+        local: NodeId(1),
+        generation: 1,
+        runtime: EngineRuntimeContext::new(types::BootId([77; 32]), None),
+        next: None,
+        scheduled: None,
+        build: None,
+        waiting_build: None,
+        validations: CandidateMap::new(),
+        queued_validations: CandidateVec::new(),
+        deferred_validations: CandidateMap::new(),
+        prefer_validation_retry: false,
+        fetches: CandidateMap::new(),
+        headers: CandidateMap::new(),
+        finalized: FinalizedExecutionAnchor {
+            genesis_hash: bundle.codec.genesis_hash,
+            block_id: root,
+            height: 0,
+            state_root: bundle.codec.context.genesis.initial_state_root,
+        },
+        delivery: None,
+        deliveries: CandidateVec::new(),
+        serial: 0,
+        outbox: CandidateVec::new(),
+        sends: CandidateMap::new(),
+        send_retries: CandidateMap::new(),
+        prefer_send_retry: false,
+        continuation_timer: None,
+        proposal_assemblies: CandidateMap::new(),
+        proposal_pieces: CandidateMap::new(),
+        fetch_timer: None,
+        now: 0,
+        console_dedup: consensus_api::ConsoleDedup::default(),
+        console_events: Vec::new(),
+        confirmation_observer: None,
+    }
+}
+
+#[test]
+fn deferred_send_backlog_stays_shared_and_due_retries_share_the_publication_budget() {
+    let (_, bundle, keys) = crate::tests::setup(4096);
+    let mut engine = test_engine(&bundle, keys[0].clone());
+    engine.protocol.apply(900, Event::Wake).unwrap();
+    for index in 0..8192_u64 {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&index.to_le_bytes());
+        engine.send_retries.insert_discard(
+            (1200, NodeId(2), types::MessageId(id)),
+            PendingSend {
+                intent: EngineActionIntent::Direct {
+                    declared_object_refs: vec![regular_block_ref(bundle.codec.genesis_block); 512],
+                    body: CanonicalActionBody::SendPeer {
+                        recipient: NodeId(2),
+                        message_id: Hash32(id),
+                        message_core_borsh: Arc::from([]),
+                        payload_borsh: Arc::from([]),
+                        auth_kind: AuthKind::Ed25519 as u8,
+                    },
+                },
+                failures: 7,
+            },
+        );
+    }
+    let retained = engine.clone();
+    let started = std::time::Instant::now();
+    for _ in 0..32 {
+        let mut transition = EngineTransition::empty();
+        engine.drain_outbox(1100, true, &mut transition).unwrap();
+        assert!(engine.sends.is_empty());
+        assert!(engine.send_retries.ptr_eq(&retained.send_retries));
+        assert_eq!(engine.continuation_timer.unwrap().1, 1200);
+    }
+    eprintln!(
+        "CPU_PROBE deferred_retries=8192 turns=32 copied_reference_bytes=0 elapsed_us={}",
+        started.elapsed().as_micros()
+    );
+    let vote = bundle
+        .codec
+        .authentication
+        .sign_vote(&keys[0], NodeId(1), 2, Hash32(bundle.codec.genesis_block.0))
+        .unwrap();
+    let outbound = Outbound::Broadcast(Arc::new(Payload::Vote(vote)));
+    engine.outbox.push_back(outbound.clone());
+    let mut fresh = EngineTransition::empty();
+    engine.drain_outbox(1101, true, &mut fresh).unwrap();
+    assert_eq!(fresh.action_intents.len(), 3);
+    assert!(engine.send_retries.ptr_eq(&retained.send_retries));
+    for _ in 0..16 {
+        engine.outbox.push_back(outbound.clone());
+    }
+    engine.continuation_timer = None;
+    let mut due = EngineTransition::empty();
+    engine.drain_outbox(1200, true, &mut due).unwrap();
+    assert_eq!(engine.send_retries.len(), 8192 - 4);
+    assert_eq!(engine.outbox.len(), 16 - 4);
+    assert_eq!(engine.continuation_timer.unwrap().1, 1201);
+    assert_eq!(retained.send_retries.len(), 8192);
 }
 
 impl ConsensusEngine for Engine {

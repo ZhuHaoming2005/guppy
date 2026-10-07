@@ -187,8 +187,8 @@ impl HostHandle {
                 () = changed => {},
                 () = self.priority_mailbox.closed() => {},
                 // ponytail: raw action receivers and engine-private pressure
-                // cannot signal capacity; retain the bounded retry fallback.
-                () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {},
+                // cannot signal capacity; retain a 100 ms fallback, not a hot poll.
+                () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
             }
         }
     }

@@ -142,21 +142,22 @@ impl CoordinatorHandle {
                         Err(_) => Ok(None),
                     };
                 }
-                let Ok(block) =
-                    types::strict_decode::<types::FullBlock>(&bytes, cpu.peer_max_object_bytes)
+                let Ok(prepared) = cpu
+                    .consensus_verifier
+                    .prepare_canonical_block(execution_value.block_id, bytes)
                 else {
                     return Ok(None);
                 };
+                let block = prepared.block();
                 if block.header.parent_block_id != execution_value.parent_block_id
                     || block.header.height != execution_value.height
                 {
                     return Ok(None);
                 }
-                match cpu.consensus_verifier.execute_and_validate_block(
-                    &execution_parent,
-                    execution_value.block_id,
-                    block,
-                ) {
+                match cpu
+                    .consensus_verifier
+                    .execute_prepared_block(&execution_parent, &prepared)
+                {
                     Ok(executed) => Ok(Some(executed)),
                     Err(error @ execution::ExecutionError::State(_)) => Err(error.into()),
                     Err(_) => Ok(None),

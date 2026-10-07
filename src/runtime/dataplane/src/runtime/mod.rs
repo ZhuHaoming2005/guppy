@@ -9,7 +9,6 @@ use std::{
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-        mpsc::{self, SyncSender},
     },
     thread,
     time::Duration,
@@ -160,7 +159,7 @@ pub enum AdmissionResult {
 pub struct AdmissionReply {
     pub results: Vec<AdmissionResult>,
     pub trigger: Option<TxId>,
-    gossip_items: Vec<Arc<VerifiedTransaction>>,
+    gossip_items: Vec<crate::gossip::GossipItem>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -202,7 +201,7 @@ impl AdmissionFailure {
 
 #[derive(Clone, Debug)]
 pub(crate) struct GossipRescanPage {
-    pub items: Vec<Arc<VerifiedTransaction>>,
+    pub items: Vec<crate::gossip::GossipItem>,
     pub next: Option<TxId>,
 }
 
@@ -435,6 +434,7 @@ async fn transaction_wakeup_loop(
             lifecycle_generation,
             EngineEventBody::TransactionAvailable { tx_id },
         );
+        let capacity_changed = host.capacity_changed();
         match host.submit_local_shared(Arc::new(event)).await {
             Ok(EventDisposition::Applied) => {}
             Ok(EventDisposition::StaleGeneration) => {
@@ -450,7 +450,7 @@ async fn transaction_wakeup_loop(
                 // arriving during the host turn from being cleared by its
                 // predecessor. Merge this failed claim back for retry.
                 wakeup.request(tx_id);
-                tokio::time::sleep(HOST_BACKPRESSURE_RETRY_DELAY).await;
+                capacity_changed.await;
             }
             Err(error) => return Err(error.into()),
         }
@@ -834,12 +834,13 @@ impl ValidatorRuntime {
 
     pub(crate) async fn gossip_rescan(
         &self,
+        peer: NodeId,
         first_transaction_id: TxId,
         max_items: usize,
         max_bytes: usize,
     ) -> Result<Option<GossipRescanPage>> {
         self.coordinator
-            .gossip_rescan(first_transaction_id, max_items, max_bytes)
+            .gossip_rescan(peer, first_transaction_id, max_items, max_bytes)
             .await
     }
 
@@ -1474,8 +1475,15 @@ async fn start_consensus(
         .context("consensus lane capacity overflow")?;
     let fanout_burst = factory.host_action_burst_hint().unwrap_or(burst).max(burst);
     let committee_len = genesis.committee.members.len();
-    let control_send_reserve = if factory.uses_control_send_position() && committee_len > 1 {
+    let codec = verifier.codec();
+    let priority_sends = factory.uses_control_send_position()
+        || codec
+            .payload_descriptors()
+            .iter()
+            .any(|payload| codec.is_priority_payload(payload.kind));
+    let control_send_reserve = if priority_sends && committee_len > 1 {
         committee_len
+            .min((resources.max_pending_protocol_sends_per_peer as usize).saturating_sub(1))
     } else {
         0
     };

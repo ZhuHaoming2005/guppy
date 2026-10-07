@@ -1,14 +1,86 @@
-//! Per-peer batch coalescing with one ordered in-flight batch and bounded rescan state.
+//! Per-peer batch coalescing with a bounded in-flight window and rescan state.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use execution::VerifiedTransaction;
 use thiserror::Error;
 use types::{NodeId, TxId};
+
+/// Delivery knowledge belongs to a resident admission entry, not a wire batch.
+/// Clones share it across local notifications, rescans, retries and reconnects.
+/// The pool and bounded in-flight queues are its only owners.
+#[derive(Clone, Debug)]
+pub struct GossipItem {
+    transaction: Arc<VerifiedTransaction>,
+    progress: Arc<Mutex<GossipProgress>>,
+}
+
+#[derive(Debug, Default)]
+struct GossipProgress {
+    requested: bool,
+    delivered: BTreeSet<NodeId>,
+}
+
+impl From<Arc<VerifiedTransaction>> for GossipItem {
+    fn from(transaction: Arc<VerifiedTransaction>) -> Self {
+        Self {
+            transaction,
+            progress: Arc::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for GossipItem {
+    type Target = Arc<VerifiedTransaction>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.transaction
+    }
+}
+
+impl PartialEq for GossipItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.transaction == other.transaction
+    }
+}
+impl Eq for GossipItem {}
+
+impl GossipItem {
+    pub(crate) fn delivered_to(&self, peer: NodeId) -> bool {
+        self.progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .delivered
+            .contains(&peer)
+    }
+
+    pub(crate) fn request(&self) {
+        self.progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requested = true;
+    }
+
+    pub(crate) fn needs_delivery(&self, peer: NodeId) -> bool {
+        let progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.requested && !progress.delivered.contains(&peer)
+    }
+
+    fn mark_delivered(&self, peer: NodeId) {
+        self.progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .delivered
+            .insert(peer);
+    }
+}
 
 /// Fixed per-peer queue and wire-batch limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +90,7 @@ pub struct GossipConfig {
     pub max_pending_bytes_per_peer: usize,
     pub max_batch_items: usize,
     pub max_batch_bytes: usize,
+    pub max_in_flight_batches: usize,
     pub flush_interval: Duration,
 }
 
@@ -32,6 +105,7 @@ impl GossipConfig {
             || self.max_pending_bytes_per_peer == 0
             || self.max_batch_items == 0
             || self.max_batch_bytes == 0
+            || self.max_in_flight_batches == 0
             || self.max_batch_items > self.max_pending_items_per_peer
             || self.max_batch_bytes > self.max_pending_bytes_per_peer
         {
@@ -41,18 +115,18 @@ impl GossipConfig {
     }
 }
 
-/// One bounded batch. A peer never receives a later sequence while this batch is in flight.
+/// One bounded batch with an independently acknowledged sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GossipBatch {
     pub peer: NodeId,
     pub sequence: u64,
-    items: Vec<Arc<VerifiedTransaction>>,
+    items: Vec<GossipItem>,
     bytes: usize,
 }
 
 impl GossipBatch {
     #[must_use]
-    pub fn items(&self) -> &[Arc<VerifiedTransaction>] {
+    pub fn items(&self) -> &[GossipItem] {
         &self.items
     }
 
@@ -109,10 +183,10 @@ pub enum GossipError {
 
 #[derive(Debug, Default)]
 struct PeerQueue {
-    pending: VecDeque<Arc<VerifiedTransaction>>,
+    pending: VecDeque<GossipItem>,
     pending_bytes: usize,
     held_ids: BTreeSet<TxId>,
-    in_flight: Option<Arc<GossipBatch>>,
+    in_flight: BTreeMap<u64, Arc<GossipBatch>>,
     next_sequence: u64,
     deadline: Option<Instant>,
     retry_cursor: Option<GossipRetryCursor>,
@@ -121,11 +195,21 @@ struct PeerQueue {
 
 impl PeerQueue {
     fn held_items(&self) -> usize {
-        self.pending.len() + self.in_flight.as_ref().map_or(0, |batch| batch.items.len())
+        self.pending.len()
+            + self
+                .in_flight
+                .values()
+                .map(|batch| batch.items.len())
+                .sum::<usize>()
     }
 
     fn held_bytes(&self) -> usize {
-        self.pending_bytes + self.in_flight.as_ref().map_or(0, |batch| batch.bytes)
+        self.pending_bytes
+            + self
+                .in_flight
+                .values()
+                .map(|batch| batch.bytes)
+                .sum::<usize>()
     }
 }
 
@@ -219,7 +303,7 @@ impl GossipCoalescer {
     pub fn try_enqueue(
         &mut self,
         peer: NodeId,
-        items: impl IntoIterator<Item = Arc<VerifiedTransaction>>,
+        items: impl IntoIterator<Item = impl Into<GossipItem>>,
         now: Instant,
     ) -> Result<(), GossipError> {
         let collection_bound = self
@@ -227,7 +311,11 @@ impl GossipCoalescer {
             .max_pending_items_per_peer
             .checked_add(1)
             .ok_or(GossipError::InvalidLimits)?;
-        let incoming = items.into_iter().take(collection_bound).collect::<Vec<_>>();
+        let incoming = items
+            .into_iter()
+            .take(collection_bound)
+            .map(Into::into)
+            .collect::<Vec<_>>();
         if incoming.is_empty() {
             return Ok(());
         }
@@ -248,7 +336,7 @@ impl GossipCoalescer {
         let mut addition_bytes = 0_usize;
         for item in incoming {
             let tx_id = item.tx_id();
-            if queue.held_ids.contains(&tx_id) || !seen.insert(tx_id) {
+            if item.delivered_to(peer) || queue.held_ids.contains(&tx_id) || !seen.insert(tx_id) {
                 continue;
             }
             addition_bytes = addition_bytes
@@ -297,16 +385,19 @@ impl GossipCoalescer {
     /// Whether queue, acknowledgement or rescan work needs retry observation.
     pub(crate) fn has_pending_work(&self) -> bool {
         self.peers.values().any(|queue| {
-            !queue.pending.is_empty() || queue.in_flight.is_some() || queue.retry_cursor.is_some()
+            !queue.pending.is_empty() || !queue.in_flight.is_empty() || queue.retry_cursor.is_some()
         })
     }
 
-    /// Earliest pending flush that is not blocked behind an in-flight batch.
+    /// Earliest pending flush with room in the in-flight window.
     #[must_use]
     pub(crate) fn next_flush_deadline(&self) -> Option<Instant> {
         self.peers
             .values()
-            .filter(|queue| !queue.pending.is_empty() && queue.in_flight.is_none())
+            .filter(|queue| {
+                !queue.pending.is_empty()
+                    && queue.in_flight.len() < self.config.max_in_flight_batches
+            })
             .filter_map(|queue| queue.deadline)
             .min()
     }
@@ -336,13 +427,20 @@ impl GossipCoalescer {
         self.take_batch(peer, now, true)
     }
 
-    /// Returns the same bounded in-flight batch for retry without advancing sequence.
+    /// Returns the oldest bounded in-flight batch without advancing sequence.
+    #[cfg(test)]
     #[must_use]
     pub fn retry_batch(&self, peer: NodeId) -> Option<Arc<GossipBatch>> {
         self.peers
             .get(&peer)
-            .and_then(|queue| queue.in_flight.as_ref())
+            .and_then(|queue| queue.in_flight.first_key_value().map(|(_, batch)| batch))
             .cloned()
+    }
+
+    pub(crate) fn batches(&self, peer: NodeId) -> Vec<Arc<GossipBatch>> {
+        self.peers.get(&peer).map_or_else(Vec::new, |queue| {
+            queue.in_flight.values().cloned().collect()
+        })
     }
 
     /// Completes exactly the current peer sequence.
@@ -364,8 +462,7 @@ impl GossipCoalescer {
             .ok_or(GossipError::StaleCompletion)?;
         let in_flight = queue
             .in_flight
-            .as_ref()
-            .filter(|batch| batch.sequence == sequence)
+            .get(&sequence)
             .ok_or(GossipError::StaleCompletion)?;
         if disposition == GossipDisposition::Retry {
             return Ok(());
@@ -381,7 +478,10 @@ impl GossipCoalescer {
                     .learned_batch_items
                     .map_or(reduced_items, |current| current.min(reduced_items)),
             );
-            let batch = queue.in_flight.take().ok_or(GossipError::StaleCompletion)?;
+            let batch = queue
+                .in_flight
+                .remove(&sequence)
+                .ok_or(GossipError::StaleCompletion)?;
             queue.pending_bytes = queue
                 .pending_bytes
                 .checked_add(batch.bytes)
@@ -402,9 +502,10 @@ impl GossipCoalescer {
         }
 
         for item in &in_flight.items {
+            item.mark_delivered(peer);
             queue.held_ids.remove(&item.tx_id());
         }
-        queue.in_flight = None;
+        queue.in_flight.remove(&sequence);
         Ok(())
     }
 
@@ -470,7 +571,7 @@ impl GossipCoalescer {
         let Some(queue) = self.peers.get_mut(&peer) else {
             return Ok(None);
         };
-        if queue.in_flight.is_some() || queue.pending.is_empty() {
+        if queue.in_flight.len() >= self.config.max_in_flight_batches || queue.pending.is_empty() {
             return Ok(None);
         }
         let batch_item_limit = queue
@@ -520,7 +621,7 @@ impl GossipCoalescer {
             items,
             bytes,
         });
-        queue.in_flight = Some(Arc::clone(&batch));
+        queue.in_flight.insert(sequence, Arc::clone(&batch));
         Ok(Some(batch))
     }
 }

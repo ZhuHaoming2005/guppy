@@ -136,6 +136,7 @@ pub struct CanonicalProtocolSend {
     payload: Arc<[u8]>,
     sidecar: Option<ProtocolContentSidecar>,
     preferred_sidecar: Option<ActionObjectRef>,
+    priority: bool,
     ed25519_tag: Arc<std::sync::OnceLock<Vec<u8>>>,
 }
 
@@ -155,6 +156,10 @@ impl CanonicalProtocolSend {
         validate_protocol_payload(&core, &payload, false, codec)?;
         let message_id = message_id_from_canonical_core_bytes(&core_bytes)?;
         let preferred_sidecar = codec.preferred_sidecar(core.payload_kind, &payload)?;
+        let priority = matches!(
+            core.consensus_position.position_kind,
+            ConsensusPositionKind::Control
+        ) || codec.is_priority_payload(core.payload_kind);
         Ok(Self {
             core,
             message_id,
@@ -162,6 +167,7 @@ impl CanonicalProtocolSend {
             payload,
             sidecar: None,
             preferred_sidecar,
+            priority,
             ed25519_tag: Arc::new(std::sync::OnceLock::new()),
         })
     }
@@ -184,6 +190,14 @@ impl CanonicalProtocolSend {
         self.sidecar.as_ref()
     }
 
+    pub(crate) fn is_large(&self) -> bool {
+        self.payload.len().saturating_add(
+            self.sidecar
+                .as_ref()
+                .map_or(0, |sidecar| sidecar.canonical_bytes.len()),
+        ) > crate::multiplex::MESSAGE_QUANTUM
+    }
+
     #[must_use]
     pub fn preferred_sidecar(&self) -> Option<&ActionObjectRef> {
         self.preferred_sidecar.as_ref()
@@ -199,13 +213,10 @@ impl CanonicalProtocolSend {
         self.message_id
     }
 
-    /// Classifies the protocol-independent scheduling coordinate.
+    /// Scheduling priority is independent of the signed consensus coordinate.
     #[must_use]
-    pub const fn uses_control_position(&self) -> bool {
-        matches!(
-            self.core.consensus_position.position_kind,
-            ConsensusPositionKind::Control
-        )
+    pub const fn is_priority(&self) -> bool {
+        self.priority
     }
 
     /// Pointer identity is sufficient because the checked bytes are immutable.
@@ -273,6 +284,7 @@ pub enum InboundEvent {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum AcceptedInbound {
+    Pending,
     Event(InboundEvent),
     TransactionCandidates(DeferredTransactionCandidates),
 }
@@ -890,6 +902,7 @@ pub struct EstablishedSession {
     batch_limits: TransactionBatchLimits,
     frame_limits: FrameLimits,
     next_inbound_sequence: u64,
+    fragments: crate::multiplex::InboundFragments,
 }
 
 impl core::fmt::Debug for EstablishedSession {

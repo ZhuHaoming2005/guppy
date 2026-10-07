@@ -1182,6 +1182,12 @@ async fn capacity_notification_before_wait_does_not_require_a_retry_tick() {
         before,
         "a committed turn wakes pending-action retries"
     );
+    running.handle.capacity_changed().await;
+    assert_eq!(
+        tokio::time::Instant::now() - before,
+        std::time::Duration::from_millis(100),
+        "unchanged capacity must not generate millisecond engine retries"
+    );
     running.handle.shutdown().await.unwrap();
     running.task.await.unwrap().unwrap();
 }

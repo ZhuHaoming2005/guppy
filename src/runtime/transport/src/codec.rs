@@ -74,11 +74,11 @@ pub(crate) fn validated_frame_len(
 /// Returns an error before protobuf decoding when the supplied message exceeds
 /// the frame limit, or when protobuf/structural validation fails.
 pub fn decode_frame(
-    bytes: &[u8],
+    bytes: impl prost::bytes::Buf,
     phase: ConnectionPhase,
     limits: FrameLimits,
 ) -> Result<ConnectionFrame, TransportError> {
-    if bytes.len() > limits.max_frame_bytes {
+    if bytes.remaining() > limits.max_frame_bytes {
         return Err(TransportError::Limit("connection frame bytes"));
     }
     let frame = ConnectionFrame::decode(bytes).map_err(|_| TransportError::Domain("protobuf"))?;

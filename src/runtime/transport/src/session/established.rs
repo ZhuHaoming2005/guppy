@@ -60,6 +60,7 @@ impl EstablishedSession {
             batch_limits,
             frame_limits,
             next_inbound_sequence: 0,
+            fragments: crate::multiplex::InboundFragments::default(),
         })
     }
 
@@ -81,14 +82,16 @@ impl EstablishedSession {
     /// decoding, identity, direction, signature/MAC, or codec failure. SYNC
     /// chunk content-hash mismatch is reported later by bounded reassembly.
     /// Treat every error here as terminal for this session.
+    /// Returns `None` while a bounded fragmented body is incomplete.
     pub fn accept_inbound(
         &mut self,
         frame: ConnectionFrame,
         codec: &dyn ProtocolCodec,
-    ) -> Result<InboundEvent, TransportError> {
+    ) -> Result<Option<InboundEvent>, TransportError> {
         match self.accept_inbound_deferred_candidates(frame, codec)? {
-            AcceptedInbound::Event(event) => Ok(event),
-            AcceptedInbound::TransactionCandidates(candidates) => candidates.decode(),
+            AcceptedInbound::Pending => Ok(None),
+            AcceptedInbound::Event(event) => Ok(Some(event)),
+            AcceptedInbound::TransactionCandidates(candidates) => candidates.decode().map(Some),
         }
     }
 
@@ -123,10 +126,17 @@ impl EstablishedSession {
             .next_inbound_sequence
             .checked_add(1)
             .ok_or(TransportError::SequenceExhausted)?;
-        match session
-            .body
-            .ok_or(TransportError::Domain("missing session body"))?
-        {
+        let Some(body) = self.fragments.accept(
+            session
+                .body
+                .ok_or(TransportError::Domain("missing session body"))?,
+            self.frame_limits,
+        )?
+        else {
+            return Ok(AcceptedInbound::Pending);
+        };
+        match body {
+            SessionBody::Fragment(_) => unreachable!("nested fragments rejected by reassembly"),
             SessionBody::Protocol(frame) => Ok(AcceptedInbound::Event(InboundEvent::Protocol(
                 self.authenticator.verify_protocol(
                     frame,

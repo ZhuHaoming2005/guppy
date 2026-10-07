@@ -230,13 +230,13 @@ impl CoordinatorHandle {
             let mut parent = plan.parent;
             let mut last = None;
             for block in plan.blocks {
-                let decoded =
-                    types::strict_decode(&block.canonical_bytes, cpu.peer_max_object_bytes)?;
-                let executed = cpu.consensus_verifier.execute_and_validate_block(
-                    &parent,
+                let prepared = cpu.consensus_verifier.prepare_canonical_block(
                     block.value.block_id,
-                    decoded,
+                    Arc::clone(&block.canonical_bytes),
                 )?;
+                let executed = cpu
+                    .consensus_verifier
+                    .execute_prepared_block(&parent, &prepared)?;
                 ensure!(
                     block_value(&executed) == block.value
                         && executed.post_state().root() == block.state_root,

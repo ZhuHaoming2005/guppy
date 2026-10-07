@@ -705,14 +705,21 @@ impl PeerIngress for NodePeerIngress {
                     })?;
             }
             InboundEvent::TransactionCandidates(candidates) => {
+                let sender = self
+                    .peers
+                    .sender(remote_node_id)
+                    .map_err(|_| PeerIngressError::Rejected("transaction session closed"))?;
+                if sender.session_id() != session_id {
+                    return Ok(());
+                }
                 let results = self
                     .runtime
                     .admit_remote(candidates)
                     .await
                     .map_err(|_| PeerIngressError::Rejected("transaction admission stopped"))?;
                 if !results.is_empty() {
-                    self.peers
-                        .send_transaction_results_backpressured(remote_node_id, &results)
+                    sender
+                        .send_transaction_results(&results)
                         .await
                         .map_err(|_| {
                             PeerIngressError::Rejected("transaction result queue rejected")
@@ -802,7 +809,8 @@ impl PeerIngress for NodePeerIngress {
                 return Err(PeerIngressError::Rejected("remote closed the session"));
             }
             InboundEvent::TransactionResults(results) => {
-                self.peers.accept_gossip_results(remote_node_id, &results);
+                self.peers
+                    .accept_gossip_results(remote_node_id, session_id, &results);
             }
             InboundEvent::Control(ControlEvent::MessageAck(acknowledgement)) => {
                 self.peers.accept_protocol_ack(

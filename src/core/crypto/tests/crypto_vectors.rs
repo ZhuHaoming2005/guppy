@@ -1,6 +1,51 @@
 use crypto::*;
 use types::*;
 
+#[test]
+fn borrowed_execution_result_digest_preserves_canonical_bytes_and_validation() {
+    let accounts = [
+        ChangedAccount {
+            address: Address32([1; 32]),
+            balance: Balance(u128::MAX),
+            next_nonce: Nonce(u64::MAX),
+        },
+        ChangedAccount {
+            address: Address32([2; 32]),
+            balance: Balance(0),
+            next_nonce: Nonce(0),
+        },
+    ];
+    for count in 0..=2 {
+        let result = ExecutionResultCore {
+            tx_id: TxId([3; 32]),
+            result_code: EXECUTION_SUCCESS,
+            changed_accounts: accounts[..count].to_vec(),
+        };
+        assert_eq!(
+            execution_result_digest_parts(result.tx_id, result.result_code, &accounts[..count])
+                .unwrap(),
+            domain_hash("execution/result", &borsh::to_vec(&result).unwrap()).unwrap()
+        );
+    }
+    assert!(execution_result_digest_parts(TxId([3; 32]), 1, &accounts).is_err());
+    assert!(
+        execution_result_digest_parts(
+            TxId([3; 32]),
+            0,
+            &[accounts[0].clone(), accounts[0].clone()]
+        )
+        .is_err()
+    );
+    assert!(
+        execution_result_digest_parts(
+            TxId([3; 32]),
+            0,
+            &[accounts[1].clone(), accounts[0].clone()]
+        )
+        .is_err()
+    );
+}
+
 fn decode<const N: usize>(value: &str) -> [u8; N] {
     hex::decode(value)
         .expect("valid hex")

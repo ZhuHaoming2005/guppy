@@ -172,6 +172,7 @@ pub struct AdmissionPool {
     limits: AdmissionLimits,
     config: ExecutionConfig,
     entries: BTreeMap<TxId, Arc<VerifiedTransaction>>,
+    gossip: BTreeMap<TxId, crate::gossip::GossipItem>,
     spend_key_counts: BTreeMap<(Address32, Nonce), usize>,
     sender_index: execution::ProposalIndex,
     expiry_index: BTreeMap<u64, BTreeSet<TxId>>,
@@ -198,6 +199,7 @@ impl AdmissionPool {
             limits,
             config: config.validate()?,
             entries: BTreeMap::new(),
+            gossip: BTreeMap::new(),
             spend_key_counts: BTreeMap::new(),
             sender_index: execution::ProposalIndex::new(),
             expiry_index: BTreeMap::new(),
@@ -248,13 +250,17 @@ impl AdmissionPool {
 
     /// Iterates retained capabilities from an inclusive transaction-ID cursor
     /// without walking or copying the preceding portion of the bounded pool.
-    pub fn iter_prepared_from(
+    pub fn iter_gossip_from(
         &self,
         first_transaction_id: TxId,
-    ) -> impl Iterator<Item = &Arc<VerifiedTransaction>> {
-        self.entries
+    ) -> impl Iterator<Item = &crate::gossip::GossipItem> {
+        self.gossip
             .range(first_transaction_id..)
             .map(|(_, transaction)| transaction)
+    }
+
+    pub(crate) fn gossip_item(&self, id: &TxId) -> Option<&crate::gossip::GossipItem> {
+        self.gossip.get(id)
     }
 
     /// Atomically admits verified candidates within item, byte and spend-key limits.
@@ -338,6 +344,7 @@ impl AdmissionPool {
             *self.spend_key_counts.entry(key).or_default() += additions;
         }
         for (tx_id, transaction) in &additions {
+            self.gossip.insert(*tx_id, transaction.clone().into());
             let (sender, nonce) = spend_key_index(transaction);
             self.expiry_index
                 .entry(transaction.transaction().unsigned.valid_until_height)
@@ -490,6 +497,7 @@ impl AdmissionPool {
 
     fn remove_entry(&mut self, transaction_id: &TxId) -> Option<Arc<VerifiedTransaction>> {
         let transaction = self.entries.remove(transaction_id)?;
+        self.gossip.remove(transaction_id);
         self.resident_bytes -= transaction.canonical_len();
         let key = spend_key_index(&transaction);
         let remove_key = {

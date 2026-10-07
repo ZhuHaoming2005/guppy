@@ -7,10 +7,10 @@ use std::{
 };
 
 use borsh::to_vec;
-use crypto::{block_id, execution_result_digest, tx_root};
+use crypto::{block_id, execution_result_digest_parts, tx_root};
 use types::{
     Address32, Balance, BlockBody, BlockHeader, BlockId, ChangedAccount, EXECUTION_SUCCESS,
-    ExecutionResultCore, FullBlock, Nonce, SignedTransfer, TxId, Validate,
+    FullBlock, Nonce, SignedTransfer, TxId, Validate,
 };
 
 use crate::{
@@ -170,6 +170,33 @@ pub fn prepare_block_content(
     block: FullBlock,
     verifier: &BatchVerifier,
 ) -> Result<PreparedBlock, ExecutionError> {
+    prepare_content(config, claimed_block_id, block, None, verifier)
+}
+
+/// Verifies shared canonical content, retaining its encoding for later delivery.
+/// Parent linkage and post-state remain execution-time checks.
+///
+/// # Errors
+/// Returns a decoding, domain, size, signature, root or identity error.
+pub fn prepare_canonical_block(
+    config: ExecutionConfig,
+    claimed_block_id: BlockId,
+    canonical: Arc<[u8]>,
+    verifier: &BatchVerifier,
+) -> Result<PreparedBlock, ExecutionError> {
+    let config = config.validate()?;
+    let block = types::strict_decode(&canonical, config.max_block_bytes as usize)
+        .map_err(|_| ExecutionError::Encoding)?;
+    prepare_content(config, claimed_block_id, block, Some(canonical), verifier)
+}
+
+fn prepare_content(
+    config: ExecutionConfig,
+    claimed_block_id: BlockId,
+    block: FullBlock,
+    canonical: Option<Arc<[u8]>>,
+    verifier: &BatchVerifier,
+) -> Result<PreparedBlock, ExecutionError> {
     let config = config.validate()?;
     validate_block_shape(&block)?;
     if block.header.chain_id != config.chain_id
@@ -186,7 +213,15 @@ pub fn prepare_block_content(
     if computed != claimed_block_id {
         return Err(ExecutionError::BlockIdMismatch);
     }
-    let prepared_transactions = BatchVerifier::prepare_typed_batch(config, &block.body.0)?;
+    let body_offset = usize::try_from(types::CANONICAL_BLOCK_HEADER_BYTES)
+        .map_err(|_| ExecutionError::BlockLimit)?
+        + size_of::<u32>();
+    let canonical_transactions = canonical
+        .as_ref()
+        .map(|bytes| bytes.get(body_offset..).ok_or(ExecutionError::Encoding))
+        .transpose()?;
+    let prepared_transactions =
+        BatchVerifier::prepare_typed_batch(config, &block.body.0, canonical_transactions)?;
     validate_prepared_block_size(
         config,
         &block.header,
@@ -202,7 +237,10 @@ pub fn prepare_block_content(
         return Err(ExecutionError::TransactionRootMismatch);
     }
     let verified_transactions = verifier.verify_prepared_typed_batch(prepared_transactions)?;
-    let canonical_block_bytes = canonical_full_block_bytes(&block, &verified_transactions)?;
+    let canonical_block_bytes = match canonical {
+        Some(bytes) => bytes,
+        None => canonical_full_block_bytes(&block, &verified_transactions)?,
+    };
     Ok(PreparedBlock {
         config,
         block_id: computed,
@@ -275,34 +313,24 @@ fn execute_prepared_block_with_pool(
     let block = prepared.block();
     validate_header_domain(config, parent, &block.header)?;
 
-    let mut changes = Arc::new(BTreeMap::<Address32, AccountState>::new());
     let waves = dependency_waves(prepared.transactions());
-    let mut addresses = prepared
+    let addresses = prepared
         .transactions()
         .iter()
         .flat_map(|transaction| transaction.access_set().iter())
         .collect::<Vec<_>>();
-    addresses.sort_unstable();
-    addresses.dedup();
-    let accounts = parent.state.try_accounts(&addresses)?;
-    let parent_accounts = Arc::new(addresses.into_iter().zip(accounts).collect());
+    let mut accounts = ExecutionAccounts::new(&parent.state, addresses)?;
     let mut completed = vec![None; prepared.transactions().len()];
     for wave in waves {
-        let view = OwnedExecutionView {
-            base: parent.state.clone(),
-            base_accounts: Some(Arc::clone(&parent_accounts)),
-            changes: Arc::clone(&changes),
-        };
+        let view = accounts.view.clone();
         let results = execute_wave(pool, view, prepared.transactions(), &wave)?;
-        let changes = Arc::make_mut(&mut changes);
         for (index, transaction, updates) in results {
-            for (address, account) in updates {
-                changes.insert(address, account);
-            }
+            accounts.apply(updates);
             completed[index] = Some(transaction);
         }
     }
 
+    let changes = accounts.updates();
     let post_state = apply_state_updates_with_pool(&parent.state, &changes, pool)?;
     if post_state.root() != block.header.state_root {
         return Err(ExecutionError::StateRootMismatch);
@@ -588,9 +616,9 @@ where
     let mut ready = BTreeSet::new();
     let mut ready_by_sender = HashMap::with_capacity(candidate_senders.len());
     let mut ineligible = BTreeSet::new();
-    let initial_view = OwnedExecutionView {
+    let initial_view = ProposalExecutionView {
         base: parent.state.clone(),
-        base_accounts: Some(Arc::clone(&parent_accounts)),
+        base_accounts: Arc::clone(&parent_accounts),
         changes: Arc::clone(&changes),
     };
     for sender in &candidate_senders {
@@ -621,9 +649,9 @@ where
             .collect::<Result<Vec<_>, _>>()?;
         let mut affected_senders = BTreeSet::new();
         for wave in dependency_waves(&cohort) {
-            let view = OwnedExecutionView {
+            let view = ProposalExecutionView {
                 base: parent.state.clone(),
-                base_accounts: Some(Arc::clone(&parent_accounts)),
+                base_accounts: Arc::clone(&parent_accounts),
                 changes: Arc::clone(&changes),
             };
             let mut selected_indexes = Vec::new();
@@ -674,9 +702,9 @@ where
         if body.len() == count_limit {
             break;
         }
-        let updated_view = OwnedExecutionView {
+        let updated_view = ProposalExecutionView {
             base: parent.state.clone(),
-            base_accounts: Some(Arc::clone(&parent_accounts)),
+            base_accounts: Arc::clone(&parent_accounts),
             changes: Arc::clone(&changes),
         };
         for sender in affected_senders {
@@ -801,25 +829,88 @@ impl StateView for StateOverlay<'_> {
     }
 }
 
+// Proposals inspect a pending window but execute only its ready frontier, so
+// capture senders once and read other recipients only when they are needed.
 #[derive(Clone, Debug)]
-struct OwnedExecutionView {
+struct ProposalExecutionView {
     base: StateSnapshot,
-    // Captured only for this proposal's immutable parent, bounded by its senders.
-    base_accounts: Option<Arc<HashMap<Address32, AccountState>>>,
+    base_accounts: Arc<HashMap<Address32, AccountState>>,
     changes: Arc<BTreeMap<Address32, AccountState>>,
 }
 
-impl StateView for OwnedExecutionView {
+impl StateView for ProposalExecutionView {
     fn account(&self, address: Address32) -> AccountState {
         self.try_account(address)
             .expect("local execution state storage failed")
     }
+
     fn try_account(&self, address: Address32) -> Result<AccountState, state_tree::StateError> {
         self.changes
             .get(&address)
-            .or_else(|| self.base_accounts.as_ref()?.get(&address))
+            .or_else(|| self.base_accounts.get(&address))
             .copied()
             .map_or_else(|| self.base.try_account(address), Ok)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IndexedExecutionView {
+    indexes: Arc<HashMap<Address32, usize>>,
+    accounts: Arc<Vec<AccountState>>,
+}
+
+// Every accessed account has one slot for the whole execution. Workers only
+// borrow immutable waves; their views are released before applying the deltas.
+struct ExecutionAccounts {
+    view: IndexedExecutionView,
+    addresses: Vec<Address32>,
+    changed: Vec<bool>,
+}
+
+impl ExecutionAccounts {
+    fn new(parent: &StateSnapshot, mut addresses: Vec<Address32>) -> Result<Self, ExecutionError> {
+        addresses.sort_unstable();
+        addresses.dedup();
+        let accounts = Arc::new(parent.try_accounts(&addresses)?);
+        let indexes = Arc::new(
+            addresses
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, address)| (address, index))
+                .collect(),
+        );
+        Ok(Self {
+            changed: vec![false; addresses.len()],
+            addresses,
+            view: IndexedExecutionView { indexes, accounts },
+        })
+    }
+
+    fn apply(&mut self, updates: AccountDelta) {
+        let accounts = Arc::get_mut(&mut self.view.accounts)
+            .expect("execution wave released its account view");
+        for (address, account) in updates {
+            let index = self.view.indexes[&address];
+            accounts[index] = account;
+            self.changed[index] = true;
+        }
+    }
+
+    fn updates(&self) -> BTreeMap<Address32, AccountState> {
+        self.addresses
+            .iter()
+            .enumerate()
+            .filter_map(|(index, address)| {
+                self.changed[index].then_some((*address, self.view.accounts[index]))
+            })
+            .collect()
+    }
+}
+
+impl StateView for IndexedExecutionView {
+    fn account(&self, address: Address32) -> AccountState {
+        self.accounts[self.indexes[&address]]
     }
 }
 
@@ -846,7 +937,7 @@ fn dependency_waves(transactions: &[Arc<VerifiedTransaction>]) -> Vec<Vec<usize>
 
 fn execute_wave(
     pool: &ExecutionPool,
-    state: OwnedExecutionView,
+    state: impl StateView + Send + Sync + 'static,
     transactions: &[Arc<VerifiedTransaction>],
     indexes: &[usize],
 ) -> Result<Vec<IndexedExecution>, ExecutionError> {
@@ -878,13 +969,25 @@ fn execute_wave(
         .collect()
 }
 
-type AccountDelta = Vec<(Address32, AccountState)>;
+struct AccountDelta {
+    accounts: [(Address32, AccountState); 2],
+    len: usize,
+}
+
+impl IntoIterator for AccountDelta {
+    type Item = (Address32, AccountState);
+    type IntoIter = std::iter::Take<std::array::IntoIter<Self::Item, 2>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.accounts.into_iter().take(self.len)
+    }
+}
 type IndexedExecution = (usize, ExecutedTransaction, AccountDelta);
 
 fn execute_one(
     state: &impl StateView,
     prepared: &VerifiedTransaction,
-) -> Result<(ExecutedTransaction, Vec<(Address32, AccountState)>), ExecutionError> {
+) -> Result<(ExecutedTransaction, AccountDelta), ExecutionError> {
     let unsigned = &prepared.transaction().unsigned;
     let sender_before = state.try_account(prepared.sender())?;
     if sender_before.next_nonce != unsigned.nonce {
@@ -900,18 +1003,21 @@ fn execute_one(
             .checked_add(1)
             .ok_or(ExecutionError::ArithmeticOverflow)?,
     );
-    let mut changed = Vec::with_capacity(2);
+    let mut changed = AccountDelta {
+        accounts: [(prepared.sender(), sender_before); 2],
+        len: 1,
+    };
     if prepared.sender() == unsigned.recipient {
-        changed.push((
+        changed.accounts[0] = (
             prepared.sender(),
             AccountState {
                 balance: sender_before.balance,
                 next_nonce,
             },
-        ));
+        );
     } else {
         let recipient_before = state.try_account(unsigned.recipient)?;
-        changed.push((
+        changed.accounts[0] = (
             prepared.sender(),
             AccountState {
                 balance: Balance(
@@ -923,8 +1029,8 @@ fn execute_one(
                 ),
                 next_nonce,
             },
-        ));
-        changed.push((
+        );
+        changed.accounts[1] = (
             unsigned.recipient,
             AccountState {
                 balance: Balance(
@@ -936,26 +1042,24 @@ fn execute_one(
                 ),
                 next_nonce: recipient_before.next_nonce,
             },
-        ));
+        );
+        changed.len = 2;
     }
-    changed.sort_unstable_by_key(|(address, _)| *address);
-    let result = ExecutionResultCore {
-        tx_id: prepared.tx_id(),
-        result_code: EXECUTION_SUCCESS,
-        changed_accounts: changed
-            .iter()
-            .map(|(address, state)| ChangedAccount {
-                address: *address,
-                balance: state.balance,
-                next_nonce: state.next_nonce,
-            })
-            .collect(),
-    };
-    let result_digest = execution_result_digest(&result)?;
+    changed.accounts[..changed.len].sort_unstable_by_key(|(address, _)| *address);
+    let result_accounts = changed.accounts.map(|(address, state)| ChangedAccount {
+        address,
+        balance: state.balance,
+        next_nonce: state.next_nonce,
+    });
+    let result_digest = execution_result_digest_parts(
+        prepared.tx_id(),
+        EXECUTION_SUCCESS,
+        &result_accounts[..changed.len],
+    )?;
     Ok((
         ExecutedTransaction {
             tx_id: prepared.tx_id(),
-            result_code: result.result_code,
+            result_code: EXECUTION_SUCCESS,
             result_digest,
         },
         changed,

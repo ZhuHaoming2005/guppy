@@ -16,8 +16,7 @@ use super::{
     SPECULATIVE_CACHE_FULL, SharedContentAttachment, SnapshotExportPlan, SnapshotExportResult,
     SnapshotInstallPlan, SyncObjectSelector, SyncResolvePlan, TxId, VecDeque, WorkSubject,
     admission_input_charge, anyhow, bail, checkpoint_snapshot_object, ensure,
-    materialize_block_sync_objects, mpsc, peer_input_charge, prepare_finalization,
-    prepare_peer_blocks,
+    materialize_block_sync_objects, peer_input_charge, prepare_finalization, prepare_peer_blocks,
 };
 #[cfg(feature = "performance")]
 use super::{CommittedBlockMeasurement, Instant};

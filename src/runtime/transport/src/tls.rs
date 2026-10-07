@@ -416,7 +416,7 @@ impl AuthenticatedFrameTransport {
         }
         recv_frame_bytes(&mut self.stream, limits.max_frame_bytes)
             .await?
-            .map(|bytes| decode_frame(&bytes, phase, limits))
+            .map(|bytes| decode_frame(prost::bytes::Bytes::from(bytes), phase, limits))
             .transpose()
     }
 }
@@ -456,7 +456,7 @@ impl AuthenticatedFrameReader {
         }
         recv_frame_bytes(&mut self.reader, limits.max_frame_bytes)
             .await?
-            .map(|bytes| decode_frame(&bytes, phase, limits))
+            .map(|bytes| decode_frame(prost::bytes::Bytes::from(bytes), phase, limits))
             .transpose()
     }
 }

@@ -413,38 +413,21 @@ impl Engine {
                 payload_borsh,
                 verified_auth_tag,
             } => {
-                let payload = self
-                    .codec
-                    .decode_payload(core.payload_kind, &payload_borsh)
-                    .map_err(input)?;
-                self.codec
-                    .validate_projection(&core, &payload_borsh, &payload)
-                    .map_err(input)?;
-                if sender != core.sender
-                    || core.recipient.is_some()
-                    || crypto::message_id(&core).map_err(input)? != message_id
-                {
+                if sender != core.sender {
                     return Err(input("Guppy peer envelope mismatch"));
                 }
-                let member = self
+                let message = types::ProtocolMessage {
+                    message_id,
+                    core,
+                    payload_borsh,
+                    auth_tag: verified_auth_tag,
+                };
+                let payload = self
                     .codec
-                    .context
-                    .committee
-                    .members
-                    .iter()
-                    .find(|m| m.node_id == sender)
-                    .ok_or_else(|| input("Guppy peer is not a member"))?;
-                let signature = types::Ed25519Signature(
-                    verified_auth_tag.as_slice().try_into().map_err(input)?,
-                );
-                crypto::verify_ed25519(
-                    &member.ed25519_public_key,
-                    message_id.as_bytes(),
-                    &signature,
-                )
-                .map_err(input)?;
+                    .authenticate_message(&message, None)
+                    .map_err(input)?;
                 self.record_console(ConsoleEvent::received(message_id, sender, &payload));
-                self.receive_wire(payload, timing.received_unix_ms, now)?;
+                self.receive_wire(Arc::unwrap_or_clone(payload), timing.received_unix_ms, now)?;
             }
             EngineEventBody::ProposalReady {
                 block_value,
@@ -741,6 +724,25 @@ impl Engine {
         let bytes: Arc<[u8]> = encode(payload).map_err(input)?.into();
         let hash = crypto::payload_hash(&bytes).map_err(input)?;
         let refs = crate::codec::object_refs(payload);
+        let core = ProtocolMessageCore {
+            chain_id: self.codec.domain().chain_id,
+            genesis_hash: self.codec.genesis_hash,
+            protocol_id: crate::PROTOCOL_ID,
+            epoch: self.codec.domain().epoch,
+            membership_hash: self.codec.domain().membership_hash,
+            consensus_position: ConsensusPosition {
+                position_kind: ConsensusPositionKind::Slot,
+                instance: 0,
+                index: payload.slot(),
+            },
+            sender: self.local,
+            recipient: None,
+            payload_kind: payload.kind(),
+            auth_kind: AuthKind::Ed25519,
+            payload_hash: hash,
+        };
+        let id = crypto::message_id(&core).map_err(input)?;
+        let core_bytes: Arc<[u8]> = encode(&core).map_err(input)?.into();
         let mut broadcast_id = None;
         for recipient in self
             .codec
@@ -750,31 +752,13 @@ impl Engine {
             .copied()
             .filter(|id| *id != self.local)
         {
-            let core = ProtocolMessageCore {
-                chain_id: self.codec.domain().chain_id,
-                genesis_hash: self.codec.genesis_hash,
-                protocol_id: crate::PROTOCOL_ID,
-                epoch: self.codec.domain().epoch,
-                membership_hash: self.codec.domain().membership_hash,
-                consensus_position: ConsensusPosition {
-                    position_kind: ConsensusPositionKind::Slot,
-                    instance: 0,
-                    index: payload.slot(),
-                },
-                sender: self.local,
-                recipient: None,
-                payload_kind: payload.kind(),
-                auth_kind: AuthKind::Ed25519,
-                payload_hash: hash,
-            };
-            let id = crypto::message_id(&core).map_err(input)?;
             broadcast_id = Some(id);
             transition.action_intents.push(EngineActionIntent::Direct {
                 declared_object_refs: refs.clone(),
                 body: CanonicalActionBody::SendPeer {
                     recipient,
                     message_id: Hash32(id.0),
-                    message_core_borsh: encode(&core).map_err(input)?.into(),
+                    message_core_borsh: Arc::clone(&core_bytes),
                     payload_borsh: bytes.clone(),
                     auth_kind: AuthKind::Ed25519 as u8,
                 },

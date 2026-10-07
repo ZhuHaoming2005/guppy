@@ -66,6 +66,28 @@ fn prost_round_trip_preserves_required_optional_presence() {
 }
 
 #[test]
+fn owned_fragment_encoding_preserves_wire_tag_and_shares_payload() {
+    let content = FrameContent {
+        body: Some(SessionBody::Fragment(FrameFragment {
+            lane: 1,
+            total_bytes: 4,
+            offset: 0,
+            body_bytes: prost::bytes::Bytes::from_static(b"body"),
+            decoded_bytes: 0,
+        })),
+    };
+    let encoded = prost::bytes::Bytes::from(content.encode_to_vec());
+    assert_eq!(encoded[0], 14 << 3 | 2);
+    let decoded = FrameContent::decode(encoded.clone()).unwrap();
+    assert_eq!(decoded, content);
+    let SessionBody::Fragment(fragment) = decoded.body.unwrap() else {
+        panic!("fragment tag");
+    };
+    let start = encoded.as_ptr().addr();
+    assert!((start..start + encoded.len()).contains(&fragment.body_bytes.as_ptr().addr()));
+}
+
+#[test]
 fn coalesced_transaction_results_use_their_explicit_allocation_bound() {
     let limits = limits();
     let accepted = TransactionFrame {

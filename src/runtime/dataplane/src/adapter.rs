@@ -156,6 +156,17 @@ impl TransactionVerifier {
         execution::prepare_block_content(self.config, claimed_block_id, block, &self.verifier)
     }
 
+    /// Verifies bounded canonical content and reuses its encoding through delivery.
+    /// # Errors
+    /// Returns a block-content validation error.
+    pub fn prepare_canonical_block(
+        &self,
+        claimed_block_id: BlockId,
+        canonical: Arc<[u8]>,
+    ) -> Result<execution::PreparedBlock, ExecutionError> {
+        execution::prepare_canonical_block(self.config, claimed_block_id, canonical, &self.verifier)
+    }
+
     /// Executes cached content while rechecking its domain, parent and state root.
     /// # Errors
     /// Returns a configuration, parent, execution or state-root error.

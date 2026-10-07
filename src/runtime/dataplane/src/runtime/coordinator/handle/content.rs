@@ -304,15 +304,10 @@ impl CoordinatorHandle {
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
             let _preparing = preparing;
-            let Ok(block) =
-                types::strict_decode(&sidecar.canonical_bytes, this.peer_max_object_bytes)
-            else {
-                return false;
-            };
-            let Ok(prepared) = this
-                .consensus_verifier
-                .prepare_block_content(BlockId(sidecar.object_ref.object_id.0), block)
-            else {
+            let Ok(prepared) = this.consensus_verifier.prepare_canonical_block(
+                BlockId(sidecar.object_ref.object_id.0),
+                sidecar.canonical_bytes,
+            ) else {
                 return false;
             };
             let accepted = this
