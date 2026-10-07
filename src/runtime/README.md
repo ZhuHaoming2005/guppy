@@ -63,19 +63,27 @@ bodies of the same session direction and lane. Each dictionary retains at most
 `min(2 * max_frame_bytes, 16 MiB)`; reconnect clears it. Delta output is bounded by
 the frame limit, reconstructed exactly, and subjected to ordinary canonical,
 membership, hash and signature checks. Bounded sampling skips the full delta scan
-when cold bodies have no sampled match. Only the selected lane prepares its large
+when cold bodies have no sampled match. Index fingerprints include body bytes
+so repeated kind/slot prefixes do not collapse distinct historical records. Only the selected lane prepares its large
 body. This removes repeated attachments/history without a cache-miss round trip
 or changes to protocol forwarding.
 
 Broadcast recipients share canonical core/payload allocations and one asynchronous
 sidecar lookup. Codec metadata reserves SEND capacity and independent FIFO write
 turns for Guppy VOTE/READY and Goldfish VOTE; consensus coordinates are unchanged.
-Goldfish pushes the current application block only from its proposer; forwarding
-keeps all protocol evidence but omits the body. A bounded FIFO hint suppresses
-repeated pushes of the same block to the same peer and lifecycle generation,
-including proposal parts. These hints record attempts, not possession: SYNC still
-serves missing bodies after loss, eviction or reconnect. Content leases and full
-block validation remain mandatory.
+Guppy and Goldfish publish protocol evidence without eagerly attaching application
+blocks. Validation first reuses locally built candidates and cached public data.
+Missing application blocks use verified SYNC; concurrent validations of the same
+block share one generation-bound fetch lock and reuse prepared content. Cancellation
+releases that lock, and bounded caches may evict only optional data. Content leases,
+parent checks and full block execution remain mandatory.
+
+Global SEND pressure retains the exact action until capacity becomes available;
+worker completion continues while admission waits. An isolated full peer queue
+returns retry feedback so it cannot block other peers on the shared lane. Control headroom uses at most
+one quarter of each peer's resident/active slots. Guppy and Goldfish retain sends
+rejected remotely and retry with bounded exponential backoff, preserving message
+identity and the live engine through sleep.
 
 Established-session authentication and codec work run on blocking workers behind
 a node-wide semaphore, limited by `resources.runtime_workers` (or available CPUs).

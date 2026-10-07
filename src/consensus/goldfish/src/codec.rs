@@ -371,33 +371,11 @@ impl ProtocolCodec for Codec {
     }
     fn sidecar_policy(
         &self,
-        core: &types::ProtocolMessageCore,
-        bytes: &[u8],
+        _core: &types::ProtocolMessageCore,
+        _bytes: &[u8],
     ) -> Result<consensus_api::SidecarPolicy, CodecError> {
-        let kind = core.payload_kind;
-        // The caller has validated the complete payload. Block-bearing kinds
-        // all start with their proposed block; avoid copying the historical view.
-        let Some((&tag, mut fields)) = bytes.split_first() else {
-            return Err(bad("empty Goldfish payload"));
-        };
-        if u16::from(tag) != kind {
-            return Err(bad("Goldfish payload kind mismatch"));
-        }
-        if kind == crate::VOTE {
-            return Ok(consensus_api::SidecarPolicy::Omit);
-        }
-        if !matches!(kind, crate::PROPOSE | crate::PROPOSAL_PART | crate::BLOCK) {
-            return Err(CodecError::UnknownPayload { kind });
-        }
-        let block = Block::deserialize(&mut fields).map_err(bad)?;
-        // Forward protocol evidence unchanged; only its proposer pushes the body.
-        if block.proposer != core.sender {
-            return Ok(consensus_api::SidecarPolicy::Omit);
-        }
-        Ok(consensus_api::SidecarPolicy::Block(ActionObjectRef {
-            object_kind: ActionObjectKind::RegularBlock,
-            object_id: Hash32(block.value.block_id.0),
-        }))
+        // Reuse a local candidate before fetching a missing application block.
+        Ok(consensus_api::SidecarPolicy::Omit)
     }
     fn strict_decode_and_reencode_payload(
         &self,

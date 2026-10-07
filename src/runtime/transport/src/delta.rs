@@ -229,7 +229,13 @@ impl Encoder {
 
 fn fingerprint(bytes: &[u8]) -> (usize, u16) {
     let key = u64::from_le_bytes(bytes[..8].try_into().expect("minimum match length"));
-    let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ key.rotate_right(29);
+    // Signed historical records often share their kind/slot prefix. Include
+    // their body so those records do not all overwrite the same index entry.
+    let middle = u64::from_le_bytes(bytes[24..32].try_into().expect("minimum match length"));
+    let tail = u64::from_le_bytes(bytes[56..64].try_into().expect("minimum match length"));
+    let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ middle.rotate_left(21).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ tail.rotate_left(43);
     let slot = usize::try_from(mixed & 0xffff).expect("bounded index");
     let tag = u16::try_from(mixed >> 48).expect("16-bit fingerprint") | 1;
     (slot, tag)
@@ -290,6 +296,38 @@ mod tests {
                 "historical insertion must not resend the whole view"
             );
         }
+    }
+
+    #[test]
+    fn shared_record_prefixes_keep_distinct_history_matches() {
+        let mut encoder = Encoder::default();
+        let mut decoder = Dictionary::default();
+        let mut records = Vec::new();
+        for record in 0..1024 {
+            let mut bytes = content(record + 1, 256);
+            bytes[..8].copy_from_slice(&[1; 8]);
+            records.extend_from_slice(&bytes);
+        }
+        let mut wire_bytes = 0;
+        for round in 0..24 {
+            let mut bytes = records.clone();
+            bytes.splice(4096..4096, content(round + 2000, 317));
+            let raw = Bytes::from(bytes);
+            let (packed, length) = encoder.encode(raw.clone(), 512 * 1024).unwrap();
+            wire_bytes += packed.len();
+            let restored = if length == 0 {
+                packed
+            } else {
+                decoder.decode(&packed, length as usize).unwrap()
+            };
+            assert_eq!(restored, raw);
+            decoder.remember(restored, 512 * 1024).unwrap();
+        }
+        assert!(wire_bytes < records.len() * 2);
+        println!(
+            "historical_views=24 encoded_bytes={wire_bytes} literal_bytes={}",
+            24 * (records.len() + 317)
+        );
     }
 
     #[test]

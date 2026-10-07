@@ -199,6 +199,8 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 client = Mock()
                 client.submit.side_effect = [False, False, False, False, True]
                 payload = b"prepared batch"
+                client.retry_payload = payload
+                client.retry_items = 1000
                 reads = 0
 
                 def read_record(_):
@@ -363,7 +365,10 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             response.status = status
             self.assertFalse(connection.submit(b"{}"))
         response.status = 200
-        self.assertFalse(connection.submit(b"{}"))
+        payload = benchmark.encode_batch([b"one", b"two"])
+        self.assertFalse(connection.submit(payload, 2))
+        self.assertEqual(json.loads(connection.retry_payload), {"transactions": [{"transaction_borsh": b"two".hex()}]})
+        self.assertEqual(connection.retry_items, 1)
 
         response.read.return_value = json.dumps(
             {"results": [{"http_status": 202}, {"http_status": 200}]}
@@ -375,6 +380,31 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         ).encode()
         with self.assertRaisesRegex(benchmark.BenchmarkError, "non-retryable"):
             connection.submit(b"{}")
+
+    def test_load_waits_for_capacity_without_resending_batch(self) -> None:
+        worker = benchmark.LoadWorker(Path("unused"), "http://localhost:1", 5000, 1, 360000, 10000)
+        with patch.object(benchmark, "json_get", side_effect=[
+            {"pending_transactions": "360000"},
+            {"pending_transactions": "355000"},
+            {"pending_transactions": "350000"},
+        ]), patch.object(worker.stop_event, "wait", return_value=False) as waits:
+            self.assertTrue(worker.wait_capacity())
+        self.assertEqual(worker.capacity_waits, 2)
+        self.assertEqual(waits.call_count, 2)
+
+    def test_capacity_poll_retries_network_failure_but_rejects_invalid_data(self) -> None:
+        worker = benchmark.LoadWorker(Path("unused"), "http://localhost:1", 5000, 1, 360000)
+        error = benchmark.BenchmarkError("temporary connection failure")
+        error.__cause__ = OSError("connection reset")
+        with patch.object(benchmark, "json_get", side_effect=[error, {"pending_transactions": 0}]), \
+                patch.object(worker.stop_event, "wait", return_value=False):
+            self.assertTrue(worker.wait_capacity())
+        self.assertEqual(worker.capacity_waits, 1)
+        invalid = benchmark.BenchmarkError("invalid response")
+        invalid.__cause__ = ValueError("invalid JSON")
+        with patch.object(benchmark, "json_get", side_effect=invalid):
+            with self.assertRaises(benchmark.BenchmarkError):
+                worker.wait_capacity()
 
 
     def test_default_cli_uses_fixed_parallel_prepared_supply(self) -> None:
@@ -551,7 +581,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             sample["pending_transactions_at_proposal"] = "100"
             sample["latency_ns"] = "400000000"
         window = benchmark.Window(starts, ends, 100, 2100, 2.0, 2)
-        load = Mock(generated_transactions=10_000, retry_rounds=0)
+        load = Mock(generated_transactions=10_000, retry_rounds=0, capacity_waits=0)
         row, blocks = benchmark.summarize(
             "guppy", 1, 0, 100, 1, 400, 1, window, samples, load
         )
@@ -577,7 +607,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             sample["pending_transactions_at_proposal"] = "100"
             sample["latency_ns"] = "400000000"
         window = benchmark.Window(starts, ends, 100, 3100, 3.0, 3)
-        load = Mock(generated_transactions=10_000, retry_rounds=0)
+        load = Mock(generated_transactions=10_000, retry_rounds=0, capacity_waits=0)
 
         row, _ = benchmark.summarize(
             "guppy", 1, 0, 100, 1, 400, 1, window, samples, load
@@ -603,7 +633,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 latency_ns=str(int(sample["committed_at_ns"]) - slot),
             )
         window = benchmark.Window(starts, ends, 0, 200, 3.0, 2)
-        load = Mock(generated_transactions=1000, retry_rounds=0)
+        load = Mock(generated_transactions=1000, retry_rounds=0, capacity_waits=0)
         row, blocks = benchmark.summarize(
             "guppy", 1, 1, 100, 1, 800, 1, window, samples, load,
         )
@@ -661,7 +691,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 int(sample["committed_at_ns"]) - int(sample["proposed_at_ns"])
             )
         window = benchmark.Window(starts, ends, 100, 2100, 1.0, 2)
-        load = Mock(generated_transactions=10_000, retry_rounds=0)
+        load = Mock(generated_transactions=10_000, retry_rounds=0, capacity_waits=0)
 
         row, blocks = benchmark.summarize(
             "guppy", 1, 0, 100, 1, 400, 1, window, samples, load
@@ -688,7 +718,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         row, _ = benchmark.summarize(
             "goldfish", 1, 0, 100, 1, 800, 1,
             benchmark.Window(starts, ends, 0, 200, 3.0, 3),
-            samples, Mock(generated_transactions=1000, retry_rounds=0),
+            samples, Mock(generated_transactions=1000, retry_rounds=0, capacity_waits=0),
         )
         self.assertEqual(row["saturated_proposal_ratio"], 1.0)
         self.assertAlmostEqual(row["full_block_ratio"], 2 / 3)
@@ -707,7 +737,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         ]
         samples = [[dict(sample) for sample in committed] for _ in range(2)] + [[], []]
         window = benchmark.Window(starts, ends, 100, 3100, 3.0, 3)
-        load = Mock(generated_transactions=10_000, retry_rounds=0)
+        load = Mock(generated_transactions=10_000, retry_rounds=0, capacity_waits=0)
 
         row, _ = benchmark.summarize(
             "guppy", 1, 0, 100, 1, 400, 1, window, samples, load

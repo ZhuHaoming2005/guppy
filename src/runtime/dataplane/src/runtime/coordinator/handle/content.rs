@@ -12,6 +12,7 @@ pub(in crate::runtime::coordinator) struct PreparedBlockCache {
     pub(in crate::runtime::coordinator) blocks:
         std::collections::VecDeque<Arc<CachedPreparedBlock>>,
     pending: std::collections::BTreeMap<(u64, BlockId), Vec<PendingSidecar>>,
+    fetches: std::collections::BTreeMap<(u64, BlockId), std::sync::Weak<tokio::sync::Mutex<()>>>,
 }
 
 struct PendingSidecar {
@@ -60,6 +61,30 @@ pub(in crate::runtime::coordinator) struct CachedPreparedBlock {
 }
 
 impl CoordinatorHandle {
+    pub(in crate::runtime) fn validation_fetch_lock(
+        &self,
+        generation: u64,
+        block_id: BlockId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut cache = self
+            .prepared_block
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.fetches.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = cache
+            .fetches
+            .get(&(generation, block_id))
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        cache
+            .fetches
+            .insert((generation, block_id), Arc::downgrade(&lock));
+        lock
+    }
+
     pub(in crate::runtime::coordinator) fn cached_prepared_block(
         &self,
         lifecycle_generation: u64,

@@ -149,6 +149,9 @@ impl ProtocolFactory for Factory {
             deliveries: CandidateVec::new(),
             serial: 0,
             outbox: CandidateVec::new(),
+            sends: CandidateMap::new(),
+            send_retries: CandidateMap::new(),
+            prefer_send_retry: false,
             proposal_assemblies: CandidateMap::new(),
             fetch_timer: None,
             now: 0,
@@ -193,6 +196,9 @@ pub struct Engine {
     deliveries: CandidateVec<Block>,
     serial: u64,
     outbox: CandidateVec<Outbound>,
+    sends: CandidateMap<(NodeId, Hash32), (EngineActionIntent, u8)>,
+    send_retries: CandidateMap<(u64, NodeId, Hash32), (EngineActionIntent, u8)>,
+    prefer_send_retry: bool,
     proposal_assemblies: CandidateMap<Hash32, ProposalAssembly>,
     fetch_timer: Option<u64>,
     now: u64,
@@ -362,6 +368,36 @@ impl Engine {
             return Err(input("Guppy host event clock moved backwards"));
         }
         self.now = now;
+        // Completing SEND must not publish unrelated actions into a full SEND lane.
+        if let EngineEventBody::TransportFeedback {
+            recipient,
+            message_id: Some(id),
+            outcome,
+            ..
+        } = &event.body
+        {
+            let mut transition = EngineTransition::empty();
+            if let Some((intent, failures)) = self.sends.remove(&(*recipient, Hash32(id.0)))
+                && *outcome == 3
+            {
+                let delay = (1_u64 << failures.min(7)).min(100);
+                let at = now
+                    .checked_add(delay)
+                    .ok_or(EngineError::Arithmetic("Guppy send retry"))?;
+                self.send_retries.insert_discard(
+                    (at, *recipient, Hash32(id.0)),
+                    (intent, failures.saturating_add(1)),
+                );
+                self.serial = self
+                    .serial
+                    .checked_add(1)
+                    .ok_or(EngineError::Arithmetic("Guppy send retry timer"))?;
+                transition
+                    .action_intents
+                    .push(EngineActionIntent::absolute_timer(2, self.serial, at));
+            }
+            return Ok(transition);
+        }
         self.proposal_assemblies
             .retain(|_, assembly| assembly.deadline >= now);
         // The current input is not processed yet, even if a synthetic caller
@@ -593,6 +629,23 @@ impl Engine {
         // the retained chain. Unpublished effects remain in order for later turns.
         let mut continuation_at = None;
         for _ in 0..8 {
+            let retry = self
+                .send_retries
+                .keys()
+                .next()
+                .copied()
+                .filter(|(at, ..)| *at <= now);
+            if let Some(key @ (_, recipient, id)) = retry
+                && (self.prefer_send_retry || self.outbox.is_empty())
+            {
+                let (intent, failures) = self.send_retries.remove(&key).expect("due SEND retry");
+                transition.action_intents.push(intent.clone());
+                self.sends
+                    .insert_discard((recipient, id), (intent, failures));
+                self.prefer_send_retry = false;
+                continue;
+            }
+            self.prefer_send_retry = true;
             if self.outbox.is_empty() {
                 break;
             }
@@ -639,12 +692,17 @@ impl Engine {
                 Effect::Finalize { block, .. } => self.deliveries.push_back(block),
             }
         }
-        if !self.outbox.is_empty() || self.protocol.ingress_pending() {
+        let retry_at = self.send_retries.keys().next().map(|(at, ..)| *at);
+        if !self.outbox.is_empty() || self.protocol.ingress_pending() || retry_at.is_some() {
             let at = if let Some(at) = continuation_at {
                 at
             } else {
-                now.checked_add(1)
-                    .ok_or(EngineError::Arithmetic("Guppy continuation deadline"))?
+                retry_at
+                    .filter(|_| self.outbox.is_empty() && !self.protocol.ingress_pending())
+                    .unwrap_or(
+                        now.checked_add(1)
+                            .ok_or(EngineError::Arithmetic("Guppy continuation deadline"))?,
+                    )
             };
             self.serial = self
                 .serial
@@ -753,7 +811,7 @@ impl Engine {
             .filter(|id| *id != self.local)
         {
             broadcast_id = Some(id);
-            transition.action_intents.push(EngineActionIntent::Direct {
+            let intent = EngineActionIntent::Direct {
                 declared_object_refs: refs.clone(),
                 body: CanonicalActionBody::SendPeer {
                     recipient,
@@ -762,7 +820,10 @@ impl Engine {
                     payload_borsh: bytes.clone(),
                     auth_kind: AuthKind::Ed25519 as u8,
                 },
-            });
+            };
+            self.sends
+                .insert_discard((recipient, Hash32(id.0)), (intent.clone(), 0));
+            transition.action_intents.push(intent);
         }
         if let Some(id) = broadcast_id {
             self.record_console(ConsoleEvent::broadcast(id, payload));

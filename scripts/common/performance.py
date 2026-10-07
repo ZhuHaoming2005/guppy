@@ -608,6 +608,8 @@ class BatchConnection:
         self.connection = self._new()
 
     def submit(self, payload: bytes, expected_items: int | None = None) -> bool:
+        self.retry_payload = payload
+        self.retry_items = expected_items
         try:
             self.connection.request(
                 "POST",
@@ -642,23 +644,56 @@ class BatchConnection:
                 f"transaction batch returned non-retryable statuses {unexpected}",
                 retryable=False,
             )
-        return all(status in (200, 202) for status in statuses)
+        rejected = [index for index, status in enumerate(statuses) if status in (429, 503)]
+        if rejected:
+            transactions = json.loads(payload)["transactions"]
+            if len(transactions) != len(statuses):
+                raise BenchmarkError("transaction response differs from submitted batch")
+            self.retry_payload = json.dumps(
+                {"transactions": [transactions[index] for index in rejected]},
+                separators=(",", ":"),
+            ).encode()
+            self.retry_items = len(rejected)
+        return not rejected
 
     def close(self) -> None:
         self.connection.close()
 
 
 class LoadWorker:
-    def __init__(self, path: Path, endpoint: str, batch_size: int, timeout: float) -> None:
+    def __init__(self, path: Path, endpoint: str, batch_size: int, timeout: float,
+                 pending_capacity: int | None = None, supply_batch: int | None = None) -> None:
         self.path = path
         self.endpoint = endpoint
         self.batch_size = batch_size
         self.timeout = timeout
+        self.pending_capacity = pending_capacity
+        self.supply_batch = supply_batch or batch_size
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
         self.error: BaseException | None = None
         self.completed_transactions = 0
         self.retry_rounds = 0
+        self.capacity_waits = 0
+
+    def wait_capacity(self) -> bool:
+        while self.pending_capacity is not None and not self.stop_event.is_set():
+            try:
+                state = json_get(
+                    self.endpoint + "/performance/samples?after_sequence=0&limit=0", self.timeout,
+                )
+                if int(state["pending_transactions"]) + self.supply_batch <= self.pending_capacity:
+                    return True
+            except BenchmarkError as error:
+                cause = error.__cause__
+                if not isinstance(cause, OSError) or (
+                    isinstance(cause, urllib.error.HTTPError) and cause.code not in (429, 503)
+                ):
+                    raise
+            self.capacity_waits += 1
+            if self.stop_event.wait(LOAD_RETRY_MAX_SECONDS):
+                return False
+        return not self.stop_event.is_set()
 
     def start(self) -> None:
         def run() -> None:
@@ -670,10 +705,11 @@ class LoadWorker:
                         if payload is None:
                             raise BenchmarkError("prepared request supply exhausted; raise --reserve-blocks")
                         delay = LOAD_RETRY_INITIAL_SECONDS
-                        while not self.stop_event.is_set() and not client.submit(
-                            payload, self.batch_size
-                        ):
+                        remaining_items = self.batch_size
+                        while self.wait_capacity() and not client.submit(payload, remaining_items):
                             self.retry_rounds += 1
+                            payload = client.retry_payload
+                            remaining_items = client.retry_items
                             if self.stop_event.wait(delay):
                                 break
                             delay = min(delay * 2, LOAD_RETRY_MAX_SECONDS)
@@ -715,6 +751,7 @@ class PreparedLoad:
         transaction_bytes: int,
         transaction_count: int,
         timeout: float,
+        pending_capacity: int | None = None,
     ) -> None:
         self.generated_transactions = 0
         self.workers = []
@@ -728,7 +765,10 @@ class PreparedLoad:
             )
             stream = TransactionStream(shard, transaction_bytes)
             write_spool(path, stream, worker_transactions, worker_batch)
-            self.workers.append(LoadWorker(path, endpoint, worker_batch, timeout))
+            self.workers.append(LoadWorker(
+                path, endpoint, worker_batch, timeout, pending_capacity,
+                per_connection_batch * workers,
+            ))
             self.generated_transactions += worker_transactions
 
     @property
@@ -738,6 +778,10 @@ class PreparedLoad:
     @property
     def retry_rounds(self) -> int:
         return sum(worker.retry_rounds for worker in self.workers)
+
+    @property
+    def capacity_waits(self) -> int:
+        return sum(worker.capacity_waits for worker in self.workers)
 
     def start(self) -> None:
         for worker in self.workers:
@@ -1086,6 +1130,7 @@ def summarize(
         "latency_p99_ms": percentile(latencies, 0.99),
         "prepared_transactions": load.generated_transactions,
         "load_retry_rounds": load.retry_rounds,
+        "load_capacity_waits": load.capacity_waits,
         "pending_capacity": pending_capacity,
     }
     return row, blocks
@@ -1481,6 +1526,7 @@ def run_case(
         args.transaction_bytes,
         reserve,
         args.request_timeout,
+        pending_capacity=layout.pending_capacity,
     ) as load, Cluster(layout, binary) as cluster:
         cluster.start(args.startup_timeout)
         load.start()

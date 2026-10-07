@@ -17,6 +17,66 @@ mod validation_capacity;
 mod wake;
 
 #[test]
+fn rejected_send_retries_exact_message_and_ack_retires_it() {
+    let (mut engine, bundle, keys) = setup(4096);
+    wake(engine.as_mut());
+    tick(engine.as_mut(), 1000);
+    let sent = apply(
+        engine.as_mut(),
+        peer_vote(&bundle, &keys, 2, 1, Hash32(bundle.codec.genesis_block.0)),
+        1050,
+    );
+    let original = sent
+        .action_intents
+        .iter()
+        .find(|intent| {
+            matches!(
+                intent,
+                EngineActionIntent::Direct {
+                    body: CanonicalActionBody::SendPeer { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .clone();
+    let EngineActionIntent::Direct {
+        body:
+            CanonicalActionBody::SendPeer {
+                recipient,
+                message_id,
+                ..
+            },
+        ..
+    } = &original
+    else {
+        unreachable!()
+    };
+    let feedback = |outcome| EngineEventBody::TransportFeedback {
+        source_action_id: ActionId([1; 32]),
+        recipient: *recipient,
+        message_id: Some(types::MessageId(message_id.0)),
+        outcome,
+    };
+    let rejected = apply(engine.as_mut(), feedback(3), 1051);
+    assert!(!rejected.action_intents.iter().any(|intent| matches!(
+        intent,
+        EngineActionIntent::Direct {
+            body: CanonicalActionBody::SendPeer { .. },
+            ..
+        }
+    )));
+    let retry = tick(engine.as_mut(), 1052);
+    assert!(retry.action_intents.contains(&original));
+    apply(engine.as_mut(), feedback(1), 1053);
+    assert!(
+        !tick(engine.as_mut(), 1054)
+            .action_intents
+            .contains(&original)
+    );
+}
+
+#[test]
 fn broadcast_reuses_core_and_payload_across_all_recipients() {
     let (mut engine, bundle, keys) = setup(4096);
     wake(engine.as_mut());

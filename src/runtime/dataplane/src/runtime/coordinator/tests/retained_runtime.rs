@@ -676,6 +676,23 @@ fn sidecar_preparation_is_nonblocking_deduplicated_and_survives_waiter_cancellat
 }
 
 #[tokio::test]
+async fn application_fetches_share_a_lock_only_within_the_same_generation_and_block() {
+    let genesis = retained_genesis();
+    let (_directory, coordinator) = coordinator_for(&genesis);
+    let first = coordinator.validation_fetch_lock(STARTUP_GENERATION, types::BlockId([1; 32]));
+    let duplicate = coordinator.validation_fetch_lock(STARTUP_GENERATION, types::BlockId([1; 32]));
+    assert!(Arc::ptr_eq(&first, &duplicate));
+    assert!(!Arc::ptr_eq(
+        &first,
+        &coordinator.validation_fetch_lock(STARTUP_GENERATION + 1, types::BlockId([1; 32]))
+    ));
+    assert!(!Arc::ptr_eq(
+        &first,
+        &coordinator.validation_fetch_lock(STARTUP_GENERATION, types::BlockId([2; 32]))
+    ));
+}
+
+#[tokio::test]
 async fn failed_sidecar_preparation_releases_key_and_cache_eviction_preserves_leases() {
     let genesis = retained_genesis();
     let (_directory, coordinator) = coordinator_for(&genesis);

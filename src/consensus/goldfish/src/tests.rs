@@ -104,10 +104,7 @@ fn proposal_sidecar_selects_the_current_block_before_sorted_historical_refs() {
     );
     assert_eq!(
         codec.sidecar_policy(&core, &bytes).unwrap(),
-        consensus_api::SidecarPolicy::Block(types::ActionObjectRef {
-            object_kind: types::ActionObjectKind::RegularBlock,
-            object_id: Hash32([9; 32]),
-        })
+        consensus_api::SidecarPolicy::Omit
     );
     core.sender = NodeId(2);
     assert_eq!(

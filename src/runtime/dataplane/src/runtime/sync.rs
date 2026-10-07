@@ -72,11 +72,30 @@ pub(super) async fn fetch_validation_block(
     attempt: u32,
     context: &SyncWorkerContext,
 ) -> Result<Option<Arc<[u8]>>> {
-    let LocalWorkBody::ValidateBlock { .. } = &task.work else {
+    let LocalWorkBody::ValidateBlock { block_id, .. } = &task.work else {
         return Err(anyhow!("block refetch requires a ValidateBlock task"));
     };
     if !context.host.validation_is_live(task.context.ticket).await? {
         return Ok(None);
+    }
+    // Different protocol candidates can name the same application block.
+    let generation = task.context.ticket.lifecycle_generation;
+    let lock = context
+        .coordinator
+        .validation_fetch_lock(generation, *block_id);
+    let _fetch = tokio::select! {
+        retired = wait_for_validation_retirement(&context.host, task.context.ticket) => {
+            retired?;
+            return Ok(None);
+        }
+        guard = lock.lock() => guard,
+    };
+    if let Some(bytes) = context
+        .coordinator
+        .cached_block_content(generation, *block_id)
+        .await?
+    {
+        return Ok(Some(bytes));
     }
     let peers = context
         .genesis
@@ -106,6 +125,21 @@ pub(super) async fn fetch_validation_block(
         )
         .await?
         {
+            context.coordinator.start_sidecar(
+                generation,
+                runtime_transport::ProtocolContentSidecar {
+                    object_ref: types::ActionObjectRef {
+                        object_kind: types::ActionObjectKind::RegularBlock,
+                        object_id: Hash32(block_id.0),
+                    },
+                    canonical_bytes: Arc::clone(&bytes),
+                },
+                None,
+            );
+            context
+                .coordinator
+                .wait_for_sidecar(generation, *block_id)
+                .await;
             return Ok(Some(bytes));
         }
         if !context.host.validation_is_live(task.context.ticket).await? {

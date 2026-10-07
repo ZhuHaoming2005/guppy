@@ -346,6 +346,14 @@ impl ProtocolCodec for Codec {
     fn is_priority_payload(&self, kind: u16) -> bool {
         matches!(kind, crate::VOTE | crate::READY)
     }
+    fn sidecar_policy(
+        &self,
+        _core: &types::ProtocolMessageCore,
+        _bytes: &[u8],
+    ) -> Result<consensus_api::SidecarPolicy, CodecError> {
+        // Peers reuse local candidates; missing application data follows SYNC.
+        Ok(consensus_api::SidecarPolicy::Omit)
+    }
     fn strict_decode_and_reencode_payload(
         &self,
         kind: u16,

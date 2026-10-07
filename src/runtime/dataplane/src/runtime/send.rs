@@ -55,8 +55,27 @@ pub(super) async fn send_loop(
     let (worker_shutdown, _) = tokio::sync::watch::channel(false);
     let mut reservation_blocked = BTreeSet::new();
     let mut source_open = true;
+    let mut pending: Option<(SendPeerTask, bool)> = None;
     let result = async {
         loop {
+            if let Some((task, control)) = pending.take() {
+                if queue.can_accept(task.recipient, control) {
+                    let codec = factory.verifier_bundle();
+                    if prepared.as_ref().is_none_or(|send| !send.canonical.shares_bytes(&task.message_core_borsh, &task.payload_borsh)) {
+                        prepared = Some(PreparedSend {
+                            canonical: context.local_auth.prepare(
+                                Arc::clone(&task.message_core_borsh),
+                                Arc::clone(&task.payload_borsh),
+                                codec.codec(),
+                            )?,
+                            with_sidecar: Arc::new(tokio::sync::OnceCell::new()),
+                        });
+                    }
+                    queue.push(task.recipient, (task, prepared.as_ref().expect("prepared send").clone()), control);
+                } else {
+                    pending = Some((task, control));
+                }
+            }
             while let Some((peer, (task, send), control)) =
                 queue.pop_ready(context.local_node_id, &reservation_blocked)
             {
@@ -109,7 +128,7 @@ pub(super) async fn send_loop(
                     )
                 });
             }
-            if !source_open && queue.is_empty() {
+            if !source_open && queue.is_empty() && pending.is_none() {
                 return Ok(());
             }
             tokio::select! {
@@ -124,7 +143,7 @@ pub(super) async fn send_loop(
                     result?;
                     reservation_blocked.remove(&(peer, control));
                 }
-                task = receiver.recv(), if source_open => {
+                task = receiver.recv(), if source_open && pending.is_none() => {
                     let Some(task) = task else { source_open = false; continue; };
                     let codec = factory.verifier_bundle();
                     let core: types::ProtocolMessageCore = types::strict_decode(
@@ -134,26 +153,18 @@ pub(super) async fn send_loop(
                         || core.consensus_position.position_kind == types::ConsensusPositionKind::Control
                         || codec.codec().is_priority_payload(core.payload_kind);
                     if !queue.can_accept(task.recipient, control) {
-                        context.host.complete_with_backpressure(ActionCompletion::SendPeer {
-                            ticket: task.context.ticket,
-                            outcome: TransportOutcome::new(TRANSPORT_RETRYABLE_FAILURE)
-                                .map_err(|_| anyhow!("invalid transport outcome"))?,
-                        }).await?;
-                        continue;
+                        // A slow peer must not park the shared lane ahead of
+                        // other peers' votes. Its engine retains this message.
+                        if queue.has_capacity() {
+                            context.host.complete_with_backpressure(ActionCompletion::SendPeer {
+                                ticket: task.context.ticket,
+                                outcome: TransportOutcome::new(TRANSPORT_RETRYABLE_FAILURE)
+                                    .map_err(|_| anyhow!("invalid transport outcome"))?,
+                            }).await?;
+                            continue;
+                        }
                     }
-                    if prepared.as_ref().is_none_or(|send| !send.canonical.shares_bytes(&task.message_core_borsh, &task.payload_borsh)) {
-                        prepared = Some(PreparedSend {
-                            canonical: context.local_auth.prepare(
-                                Arc::clone(&task.message_core_borsh),
-                                Arc::clone(&task.payload_borsh),
-                                codec.codec(),
-                            )?,
-                            with_sidecar: Arc::new(tokio::sync::OnceCell::new()),
-                        });
-                    }
-                    let prepared_send = prepared.as_ref().expect("prepared send");
-                    let send = prepared_send.clone();
-                    queue.push(task.recipient, (task, send), control);
+                    pending = Some((task, control));
                 }
             }
         }
@@ -470,7 +481,7 @@ impl<T> PeerSendQueue<T> {
         let capacity = capacity.max(1);
         let peer_resident_capacity = (capacity / peer_count.max(1)).max(1);
         let peer_active_capacity = transport_active_capacity.min(peer_resident_capacity);
-        let resident_reserve = progress_reserve.min(peer_resident_capacity.saturating_sub(1));
+        let resident_reserve = progress_reserve.min(peer_resident_capacity / 4);
         Self {
             waiting: BTreeMap::new(),
             active: BTreeMap::new(),
@@ -480,7 +491,7 @@ impl<T> PeerSendQueue<T> {
             peer_non_control_resident_capacity: peer_resident_capacity - resident_reserve,
             peer_active_capacity,
             peer_non_control_active_capacity: peer_active_capacity
-                - progress_reserve.min(peer_active_capacity.saturating_sub(1)),
+                - progress_reserve.min(peer_active_capacity / 4),
         }
     }
 
@@ -690,15 +701,15 @@ mod tests {
         let no_local_peer = NodeId(u32::MAX);
         let blocked = BTreeSet::new();
         assert_eq!(queue.peer_resident_capacity, 10);
-        assert_eq!(queue.peer_non_control_resident_capacity, 6);
+        assert_eq!(queue.peer_non_control_resident_capacity, 8);
         assert_eq!(queue.peer_active_capacity, 8);
-        for sequence in 0..6 {
+        for sequence in 0..8 {
             queue.push(NodeId(1), sequence, false);
         }
         assert!(!queue.can_accept(NodeId(1), false));
         assert!(queue.can_accept(NodeId(1), true));
         queue.push(NodeId(1), 99, true);
-        for expected in 0..4 {
+        for expected in 0..6 {
             assert_eq!(
                 queue.pop_ready(no_local_peer, &blocked),
                 Some((NodeId(1), expected, false))
@@ -709,7 +720,7 @@ mod tests {
             Some((NodeId(1), 99, true))
         );
         assert_eq!(queue.pop_ready(no_local_peer, &blocked), None);
-        for expected in 4..6 {
+        for expected in 6..8 {
             queue.complete(NodeId(1), false);
             assert_eq!(
                 queue.pop_ready(no_local_peer, &blocked),
@@ -803,6 +814,27 @@ mod tests {
             }
         }
         retryable
+    }
+
+    #[test]
+    fn committee_reserve_leaves_bulk_capacity_at_twenty_one_nodes() {
+        let mut queue = PeerSendQueue::new(send_resident_capacity(21 * 8).unwrap(), 21, 128, 21);
+        let peer = NodeId(2);
+        assert_eq!(queue.peer_non_control_resident_capacity, 12);
+        for item in 0..12 {
+            assert!(queue.can_accept(peer, false));
+            queue.push(peer, item, false);
+        }
+        assert!(!queue.can_accept(peer, false));
+        assert!(queue.has_capacity());
+        assert!(queue.can_accept(NodeId(3), false));
+        assert!(queue.can_accept(peer, true));
+        queue.push(peer, 99, true);
+        for _ in 0..13 {
+            let (_, _, control) = queue.pop_ready(NodeId(1), &BTreeSet::new()).unwrap();
+            queue.complete(peer, control);
+        }
+        assert!(queue.can_accept(peer, false));
     }
 
     #[test]

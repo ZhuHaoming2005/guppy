@@ -154,6 +154,10 @@ fn fused_transport_validation_matches_fallback_for_valid_and_invalid_frames() {
         else {
             unreachable!()
         };
+        assert_eq!(
+            bundle.codec.sidecar_policy(&core, &payload_borsh).unwrap(),
+            consensus_api::SidecarPolicy::Omit
+        );
         let mut foreign = core.clone();
         foreign.genesis_hash = Hash32([77; 32]);
         let mut wrong_sender = core.clone();
