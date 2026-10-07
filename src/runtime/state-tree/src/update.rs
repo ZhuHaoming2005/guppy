@@ -2,10 +2,7 @@
 
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
-use super::{
-    AccountState, Address32, CryptoError, PatriciaNode, StateError, StateSnapshot,
-    empty_state_hashes,
-};
+use super::{AccountState, Address32, CryptoError, PatriciaNode, StateError, StateSnapshot};
 
 const MIN_PARTITION_UPDATES: usize = 256;
 
@@ -231,7 +228,6 @@ impl StateUpdatePlan {
                     *depth,
                     left.tree.ok_or(CryptoError::ProjectionMismatch)?,
                     right.tree.ok_or(CryptoError::ProjectionMismatch)?,
-                    empty_state_hashes()?,
                 )?;
                 Ok(UpdatedSubtree {
                     tree: Some(tree),
@@ -251,7 +247,6 @@ impl StateUpdateJob {
             let tree = PatriciaNode::update(
                 self.existing.as_ref(),
                 &self.context.updates[self.range.clone()],
-                empty_state_hashes()?,
                 self.context.parent.inner.storage.as_ref(),
                 &mut added_accounts,
             )?;

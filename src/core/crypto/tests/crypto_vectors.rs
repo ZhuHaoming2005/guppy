@@ -212,14 +212,46 @@ fn pairwise_self_mac_uses_the_same_direction_bound_hkdf_domain() {
 }
 
 #[test]
-fn sparse_state_root_is_order_independent_and_rejects_duplicates() {
+fn state_root_is_order_independent_and_rejects_duplicates() {
     let alice = (Address32([1; 32]), Balance(10), Nonce(1));
     let bob = (Address32([0x80; 32]), Balance(20), Nonce(2));
-    let first = sparse_state_root(&[alice, bob]).unwrap();
-    let second = sparse_state_root(&[bob, alice]).unwrap();
+    let first = state_root(&[alice, bob]).unwrap();
+    let second = state_root(&[bob, alice]).unwrap();
     assert_eq!(first, second);
     assert_ne!(first, empty_state_root().unwrap());
-    assert!(sparse_state_root(&[alice, alice]).is_err());
+    assert!(state_root(&[alice, alice]).is_err());
+}
+
+#[test]
+fn patricia_state_roots_have_frozen_golden_vectors() {
+    assert_eq!(
+        empty_state_root().unwrap().0,
+        decode("a96f56fd1a630cc4407659ee06fdb2a2933f77f6f2745a039873b8db6bf2c5ba")
+    );
+    let zero = Address32([0; 32]);
+    assert_eq!(
+        state_root(&[(zero, Balance(0), Nonce(0))]).unwrap().0,
+        decode("d5b2c7e7c6414263e9af8d54e3e4130de3a89c6eb608ea2841fe52e2384d61aa")
+    );
+    let mut adjacent = zero;
+    adjacent.0[31] = 1;
+    let accounts = [
+        (zero, Balance(10), Nonce(1)),
+        (adjacent, Balance(20), Nonce(2)),
+        (Address32([0x80; 32]), Balance(30), Nonce(3)),
+    ];
+    assert_eq!(
+        state_root(&accounts[..2]).unwrap().0,
+        decode("dd9ed6b46ee38f5b1b0bd6ee5082daedad11b2d345e7bbb49ebcea25d9077918")
+    );
+    assert_eq!(
+        state_root(&accounts).unwrap().0,
+        decode("22771fb6981a58aa7e31b29933c3fcd60f16e34726b133e8d4800334977a9a9c")
+    );
+    assert_eq!(
+        state_root(&accounts).unwrap(),
+        state_root(&[accounts[2], accounts[0], accounts[1]]).unwrap()
+    );
 }
 
 #[test]

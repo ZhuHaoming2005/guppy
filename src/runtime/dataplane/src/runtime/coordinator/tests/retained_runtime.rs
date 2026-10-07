@@ -294,7 +294,7 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
         next_nonce: types::Nonce::new(0),
     }];
     genesis.genesis.initial_state_root =
-        crypto::sparse_state_root(&genesis.genesis.initial_accounts).unwrap();
+        crypto::state_root(&genesis.genesis.initial_accounts).unwrap();
     let genesis_hash = crypto::genesis_hash(&genesis.genesis).unwrap();
     for mode in [NodeRunMode::Default, test_mode()] {
         let (_directory, coordinator) = coordinator_in_mode(&genesis, mode);

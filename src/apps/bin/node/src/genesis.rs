@@ -3,9 +3,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail, ensure};
-use crypto::{
-    membership_hash, protocol_manifest_hash, sparse_state_root, validate_genesis_context,
-};
+use crypto::{membership_hash, protocol_manifest_hash, state_root, validate_genesis_context};
 use serde::{Deserialize, Serialize};
 use types::{
     Address32, Balance, ChainId, Committee, ConsensusCriticalLimits, ConsensusManifest,
@@ -211,8 +209,7 @@ fn project_human_genesis(input: HumanGenesis) -> Result<HumanGenesisProjection> 
     let membership_hash = membership_hash(&committee).context("derive membership hash")?;
     let protocol_manifest_hash =
         protocol_manifest_hash(&manifest).context("derive protocol manifest hash")?;
-    let initial_state_root =
-        sparse_state_root(&initial_accounts).context("derive initial state root")?;
+    let initial_state_root = state_root(&initial_accounts).context("derive initial state root")?;
     let context = GenesisContext {
         genesis: GenesisCore {
             chain_id,
@@ -314,4 +311,38 @@ fn validate_canonical_decimal(value: &str, label: &str) -> Result<()> {
         bail!("{label} must be a canonical unsigned decimal string");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn genesis_validation_rejects_the_previous_state_commitment() {
+        let mut context = parse_human_genesis(
+            include_bytes!("../../../../../tests/fixtures/genesis/guppy-single-validator.json"),
+            HumanGenesisFormat::Json,
+        )
+        .unwrap()
+        .context;
+        context.genesis.initial_accounts = vec![InitialAccount {
+            address: Address32([0; 32]),
+            balance: Balance(0),
+            next_nonce: Nonce(0),
+        }];
+        context.genesis.initial_state_root = state_root(&context.genesis.initial_accounts).unwrap();
+        validate_genesis_context(&context).unwrap();
+        // Frozen output of the removed 256-level sparse commitment for this account.
+        context.genesis.initial_state_root = Hash32(
+            parse_hex_32(
+                "fbea1000a1c96e545fa803a7d0dddf29ce9b454e8301a81ef8113bb642b0fba4",
+                "root",
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            validate_genesis_context(&context),
+            Err(crypto::CryptoError::ProjectionMismatch)
+        ));
+    }
 }

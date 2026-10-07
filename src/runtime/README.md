@@ -43,7 +43,7 @@ broadcast slot before publishing, while worker completion needs another host
 turn. Host reference guards, live work and content ownership bound reclamation
 and speculative execution.
 
-Default uses a compressed sparse tree with content-addressed SQLite nodes and
+Default uses a binary Merkle Patricia tree with content-addressed SQLite nodes and
 a decoded-node LRU; Debug/Performance keep the tree in memory. Roots and account
 iterators pin reachable nodes against collection. The index is disposable public
 data, separate from engine restart projections; failed writes leave earlier
@@ -52,6 +52,25 @@ version outside the coordinator.
 Admission queries finalized transaction IDs after capturing this version, then
 rechecks the cursor before installation. State-index misses pin their nodes and
 release the database/cache lock before hashing and decoding them.
+
+State commitments use SHA-256 through `crypto::domain_hash`: the empty state is
+`H("state/empty", [])`; an explicit account leaf is
+`H("state/account-leaf", Borsh(address, balance, next_nonce))`; a branch is
+`H("state/branch", Borsh(depth: u16, prefix: Address32, left: Hash32, right: Hash32))`.
+Addresses are ordered by their most significant bit first. Branch depth is the
+first differing bit (0..255); prefix retains exactly the preceding bits, with
+the rest zeroed. Both children are nonempty, deeper than the branch, and lie on
+the zero and one sides respectively. Leaves commit the full address. Explicit
+zero accounts differ from absence. The root is the node hash without unary
+empty-path expansion. A full rebuild of N > 0 accounts hashes N leaves and N-1
+branches; incremental batches only rebuild affected nodes and reuse other roots.
+`crypto::state_root` independently rebuilds the root used to check runtime updates.
+
+This commitment changes genesis hashes, block IDs and snapshot roots. Build a
+fresh genesis and use a fresh data directory for experiments; existing ledgers
+must be preserved. Old canonical genesis and snapshots fail current root checks.
+There is no fallback commitment, data conversion or database replacement. Human
+genesis account input and the 32-byte API/wire root fields retain their shape.
 
 Proposal construction and block validation split large in-memory state updates
 into disjoint Patricia subtrees on the existing consensus execution pool. Jobs
@@ -71,6 +90,12 @@ filtering nonce buckets. This lookup is bounded by captured senders and lives
 only for that build; executed account changes always take precedence. Recipients
 outside the lookup still use the parent state, and peer-block validation replays
 against its own captured parent.
+
+Run `cargo run --release -p execution --example state_commitment_bench --locked --offline`
+for state-update and verified-candidate block-build timings (one/two CPU workers,
+11 samples after warmup). This component benchmark excludes admission signature
+verification, networking, consensus and durable commit; it is not an AWS latency
+measurement. Block cases use 250-byte self-transfers and a four-block candidate pool.
 
 ## Snapshots and installation
 

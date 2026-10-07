@@ -3,7 +3,7 @@ use super::*;
 use ::crypto::{
     Ed25519KeyPair, ancestry_path_digest, block_id, decision_identity, delivery_id,
     membership_hash, native_proof_catalog_hash, payload_catalog_hash, protocol_manifest_hash,
-    receipt_signature_digest, sparse_state_root, tx_root,
+    receipt_signature_digest, state_root, tx_root,
 };
 use consensus_api::{
     CodecError, FinalityVerifier, NativeProofDescriptor, PayloadDescriptor, ProofVerificationError,
@@ -125,7 +125,7 @@ fn fixture() -> (TrustedGenesis, Vec<Ed25519KeyPair>) {
         chain_id,
         membership_hash: membership_hash(&committee).unwrap(),
         protocol_manifest_hash: protocol_manifest_hash(&manifest).unwrap(),
-        initial_state_root: sparse_state_root(&initial_accounts).unwrap(),
+        initial_state_root: state_root(&initial_accounts).unwrap(),
         initial_accounts,
         consensus_critical_limits: ConsensusCriticalLimits {
             max_tx_bytes: 4_096,
@@ -288,7 +288,7 @@ fn optional_verifier_fixture(
             .collect(),
     };
     let membership_hash = membership_hash(&committee).unwrap();
-    let initial_state_root = sparse_state_root::<InitialAccount>(&[]).unwrap();
+    let initial_state_root = state_root::<InitialAccount>(&[]).unwrap();
     let max_protocol_payload_bytes = 1_048_576;
     let max_sync_object_bytes = 16_777_216;
     let semantics = test_semantics(protocol_id);

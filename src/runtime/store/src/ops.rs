@@ -377,7 +377,7 @@ impl Store {
     /// Atomically installs a verified public checkpoint snapshot.
     ///
     /// The caller is responsible for validating the snapshot's content ID,
-    /// sparse-state root, chain domain, and certified anchor. This narrow store
+    /// state root, chain domain, and certified anchor. This narrow store
     /// transaction checks cursor monotonicity, replaces the full account
     /// projection, and advances the public head without inventing historical
     /// block or transaction rows.

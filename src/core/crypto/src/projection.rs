@@ -2,7 +2,7 @@ use crate::{
     CryptoError, PairwiseMacKey, ancestry_path_digest, block_id, decision_evidence_id,
     decision_identity, delivery_id, execution_result_digest, handshake_step_digest,
     membership_hash, native_proof_digest, p2p_session_id, protocol_manifest_hash,
-    receipt_match_digest, receipt_signature_digest, sparse_state_root, transaction_id, tx_root,
+    receipt_match_digest, receipt_signature_digest, state_root, transaction_id, tx_root,
     validate_x25519_public_key, verify_ed25519, verify_transaction_signature,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,8 +22,7 @@ pub fn validate_genesis_context(context: &GenesisContext) -> Result<Hash32, Cryp
     }
     if membership_hash(&context.committee)? != context.genesis.membership_hash
         || protocol_manifest_hash(&context.manifest)? != context.genesis.protocol_manifest_hash
-        || sparse_state_root(&context.genesis.initial_accounts)?
-            != context.genesis.initial_state_root
+        || state_root(&context.genesis.initial_accounts)? != context.genesis.initial_state_root
     {
         return Err(CryptoError::ProjectionMismatch);
     }

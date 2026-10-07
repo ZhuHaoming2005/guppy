@@ -17,7 +17,7 @@ use consensus_guppy::Params;
 use crypto::{
     Ed25519KeyPair, ancestry_path_digest, block_id, decision_evidence_id, decision_identity,
     delivery_id, membership_hash, protocol_manifest_hash, receipt_match_digest,
-    receipt_signature_digest, sparse_state_root,
+    receipt_signature_digest, state_root,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -245,7 +245,7 @@ impl NetworkFixture {
                 chain_id,
                 membership_hash: membership_hash(&committee).expect("membership hash"),
                 protocol_manifest_hash: Hash32::ZERO,
-                initial_state_root: sparse_state_root(&initial_accounts).expect("state root"),
+                initial_state_root: state_root(&initial_accounts).expect("state root"),
                 initial_accounts,
                 consensus_critical_limits: ConsensusCriticalLimits {
                     max_tx_bytes: 4_096,

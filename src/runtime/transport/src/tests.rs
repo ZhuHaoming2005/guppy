@@ -8,8 +8,7 @@ use std::{
 
 use consensus_api::{CodecError, ProtocolCodec};
 use crypto::{
-    Ed25519KeyPair, X25519Secret, membership_hash, payload_hash, protocol_manifest_hash,
-    sparse_state_root,
+    Ed25519KeyPair, X25519Secret, membership_hash, payload_hash, protocol_manifest_hash, state_root,
 };
 use types::{
     ActionObjectKind, ActionObjectRef, AuthKind, BootId, Catalog, ChainId, Committee,
@@ -428,7 +427,7 @@ fn fixture() -> Fixture {
         initial_state_root: Hash32::ZERO,
         consensus_critical_limits: limits,
     };
-    genesis.initial_state_root = sparse_state_root(&genesis.initial_accounts).expect("state root");
+    genesis.initial_state_root = state_root(&genesis.initial_accounts).expect("state root");
     Fixture {
         genesis: Arc::new(GenesisContext {
             genesis,

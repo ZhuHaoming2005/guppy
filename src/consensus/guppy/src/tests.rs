@@ -32,7 +32,7 @@ fn fixture() -> (GenesisContext, Vec<crypto::ThresholdSecretShare>) {
             membership_hash: crypto::membership_hash(&committee).unwrap(),
             protocol_manifest_hash: Hash32::ZERO,
             initial_accounts: Vec::new(),
-            initial_state_root: crypto::sparse_state_root::<types::InitialAccount>(&[]).unwrap(),
+            initial_state_root: crypto::state_root::<types::InitialAccount>(&[]).unwrap(),
             consensus_critical_limits: ConsensusCriticalLimits {
                 max_tx_bytes: 4096,
                 max_memo_bytes: 256,

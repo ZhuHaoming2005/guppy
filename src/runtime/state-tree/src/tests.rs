@@ -1,5 +1,5 @@
 use super::*;
-use crypto::sparse_state_root;
+use crypto::state_root;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use types::StateSnapshotAccount;
@@ -24,7 +24,7 @@ fn oracle(accounts: &BTreeMap<Address32, AccountState>) -> Hash32 {
             next_nonce: state.next_nonce,
         })
         .collect::<Vec<_>>();
-    sparse_state_root(&accounts).unwrap()
+    state_root(&accounts).unwrap()
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn empty_and_explicit_zero_account_are_distinct_and_match_the_oracle() {
     let empty = StateSnapshot::empty();
     assert_eq!(
         empty.root(),
-        sparse_state_root::<StateSnapshotAccount>(&[]).unwrap()
+        state_root::<StateSnapshotAccount>(&[]).unwrap()
     );
     assert_eq!(empty.account(address(1)), AccountState::default());
     assert!(!empty.contains_account(address(1)));
@@ -433,7 +433,6 @@ fn mixed_batch_updates_preserve_old_versions_and_explicit_accounts() {
         let inserted = PatriciaNode::update(
             parent.inner.tree.as_ref(),
             &[(address(255), state(1, 0))],
-            empty_state_hashes().unwrap(),
             parent.inner.storage.as_ref(),
             &mut count,
         )
@@ -478,7 +477,6 @@ fn mixed_batch_updates_preserve_old_versions_and_explicit_accounts() {
             let root = PatriciaNode::update(
                 next.inner.tree.as_ref(),
                 updates,
-                empty_state_hashes().unwrap(),
                 next.inner.storage.as_ref(),
                 &mut count,
             )
@@ -496,7 +494,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
     #[test]
-    fn incremental_root_matches_full_sparse_root(
+    fn incremental_root_matches_full_patricia_root(
         initial in prop::collection::btree_map(any::<[u8; 32]>(), (any::<u128>(), any::<u64>()), 0..24),
         updates in prop::collection::btree_map(any::<[u8; 32]>(), (any::<u128>(), any::<u64>()), 0..16),
         reverse in any::<bool>(),

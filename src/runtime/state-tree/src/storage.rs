@@ -1,6 +1,6 @@
 //! Bounded, disposable backing for immutable execution-state versions.
 
-use super::{AccountState, Address32, Hash32, PatriciaNode, StateError, empty_state_hashes};
+use super::{AccountState, Address32, Hash32, PatriciaNode, StateError};
 use borsh::{BorshDeserialize, BorshSerialize};
 use rusqlite::{Connection, params};
 use std::{
@@ -241,7 +241,6 @@ impl StateStorage {
                 depth,
                 Arc::new(PatriciaNode::Stored(left)),
                 Arc::new(PatriciaNode::Stored(right)),
-                empty_state_hashes()?,
             )?,
         };
         check_descriptor(&node, descriptor)?;
@@ -403,6 +402,57 @@ fn storage_error(error: impl std::fmt::Display) -> StateError {
 mod tests {
     use super::*;
     use crate::StateSnapshot;
+
+    #[test]
+    fn stored_branches_reject_noncanonical_shape_before_caching() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateStorage::temporary(directory.path(), 2, 1_048_576).unwrap();
+        let (left, _left_lease) = persist_leaf(&storage, 0);
+        let (right, _right_lease) = persist_leaf(&storage, 128);
+        let (foreign_prefix, _foreign_lease) = persist_leaf(&storage, 192);
+        let invalid = [
+            (256, left, right),
+            (1, left, right),
+            // Correct split-side bits but different prefixes above that split.
+            (1, left, foreign_prefix),
+            (0, right, left),
+            (0, left, left),
+            (0, NodeDescriptor { depth: 0, ..left }, right),
+            (
+                0,
+                left,
+                NodeDescriptor {
+                    depth: 257,
+                    ..right
+                },
+            ),
+        ];
+        for (depth, left, right) in invalid {
+            let bytes = borsh::to_vec(&NodeRecord::Branch { depth, left, right }).unwrap();
+            let key = crypto::domain_hash("runtime/state-node", &bytes).unwrap();
+            storage
+                .inner
+                .lock()
+                .unwrap()
+                .connection
+                .execute(
+                    "INSERT INTO nodes(key,body) VALUES(?1,?2)",
+                    params![key.as_bytes().as_slice(), bytes],
+                )
+                .unwrap();
+            let descriptor = NodeDescriptor {
+                key,
+                depth,
+                representative: left.representative,
+                hash: Hash32::ZERO,
+            };
+            assert!(matches!(
+                storage.load(descriptor),
+                Err(StateError::Crypto(crypto::CryptoError::ProjectionMismatch))
+            ));
+            assert!(!storage.inner.lock().unwrap().cache.contains_key(&key));
+        }
+    }
 
     #[test]
     fn decoding_releases_the_cache_lock_and_pins_the_node_through_collection() {

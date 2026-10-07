@@ -12,8 +12,7 @@ use types::ProtocolMessageCore;
 use crate::TransactionVerifier;
 use consensus_api::{AvailableObject, CodecError, ProtocolCodec};
 use crypto::{
-    Ed25519KeyPair, X25519Secret, membership_hash, payload_hash, protocol_manifest_hash,
-    sparse_state_root,
+    Ed25519KeyPair, X25519Secret, membership_hash, payload_hash, protocol_manifest_hash, state_root,
 };
 use execution::ExecutionConfig;
 use runtime_transport::MtlsIdentityPem;
@@ -189,7 +188,7 @@ pub(crate) fn fixture() -> Fixture {
         initial_state_root: Hash32::ZERO,
         consensus_critical_limits: limits,
     };
-    genesis.initial_state_root = sparse_state_root(&genesis.initial_accounts).expect("root");
+    genesis.initial_state_root = state_root(&genesis.initial_accounts).expect("root");
     Fixture {
         genesis: Arc::new(GenesisContext {
             genesis,

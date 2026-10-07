@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
-#![doc = "Structurally shared incremental account state and sparse Merkle versions."]
+#![doc = "Structurally shared incremental account state and Merkle Patricia versions."]
 
 use crypto::{
-    CryptoError, StateAccount, empty_state_hashes, state_account_leaf_hash, state_branch_hash,
+    CryptoError, StateAccount, empty_state_root, state_account_leaf_hash, state_branch_hash,
+    state_branch_prefix,
 };
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
@@ -58,13 +59,8 @@ pub trait StateView {
     }
 }
 
-/// One resident node in the compressed sparse tree.
-///
-/// Unary paths are represented by the distance between `depth` values rather
-/// than by 256 materialized map entries. `hash` is the frozen sparse-tree
-/// commitment at this node's own depth; [`PatriciaNode::expanded_hash`] folds
-/// the skipped empty siblings back in when an ancestor needs its child
-/// commitment.
+/// One resident node of the canonical compressed binary Patricia tree.
+/// Branch commitments include their absolute shared prefix and child hashes.
 #[derive(Debug, PartialEq, Eq)]
 enum PatriciaNode {
     Stored(NodeDescriptor),
@@ -78,8 +74,6 @@ enum PatriciaNode {
         representative: Address32,
         left: Arc<Self>,
         right: Arc<Self>,
-        left_hash: Hash32,
-        right_hash: Hash32,
         hash: Hash32,
     },
 }
@@ -123,103 +117,35 @@ impl PatriciaNode {
         }
     }
 
-    fn expanded_hash(&self, target_depth: u16, empty: &[Hash32]) -> Result<Hash32, CryptoError> {
-        let node_depth = self.depth();
-        if target_depth > node_depth || usize::from(node_depth) >= empty.len() {
-            return Err(CryptoError::ProjectionMismatch);
-        }
-        let representative = self.representative();
-        let mut hash = self.hash();
-        for depth in (target_depth..node_depth).rev() {
-            let empty_child = empty
-                .get(usize::from(depth) + 1)
-                .copied()
-                .ok_or(CryptoError::ProjectionMismatch)?;
-            hash = if address_bit(representative, depth) == 0 {
-                state_branch_hash(depth, hash, empty_child)?
-            } else {
-                state_branch_hash(depth, empty_child, hash)?
-            };
-        }
-        Ok(hash)
-    }
-
-    fn branch(
-        depth: u16,
-        left: Arc<Self>,
-        right: Arc<Self>,
-        empty: &[Hash32],
-    ) -> Result<Arc<Self>, CryptoError> {
+    fn branch(depth: u16, left: Arc<Self>, right: Arc<Self>) -> Result<Arc<Self>, CryptoError> {
         if depth >= TREE_DEPTH
             || left.depth() <= depth
+            || left.depth() > TREE_DEPTH
             || right.depth() <= depth
+            || right.depth() > TREE_DEPTH
+            || common_prefix_depth(left.representative(), right.representative()) != depth
             || address_bit(left.representative(), depth) != 0
             || address_bit(right.representative(), depth) != 1
         {
             return Err(CryptoError::ProjectionMismatch);
         }
-        let child_depth = depth + 1;
-        let left_hash = left.expanded_hash(child_depth, empty)?;
-        let right_hash = right.expanded_hash(child_depth, empty)?;
-        let hash = state_branch_hash(depth, left_hash, right_hash)?;
-        Ok(Arc::new(Self::Branch {
-            depth,
-            representative: left.representative(),
-            left,
-            right,
-            left_hash,
-            right_hash,
-            hash,
-        }))
-    }
-
-    fn replace_left(
-        depth: u16,
-        left: Arc<Self>,
-        right: &Arc<Self>,
-        right_hash: Hash32,
-        empty: &[Hash32],
-    ) -> Result<Arc<Self>, CryptoError> {
-        let left_hash = left.expanded_hash(depth + 1, empty)?;
-        let hash = state_branch_hash(depth, left_hash, right_hash)?;
-        Ok(Arc::new(Self::Branch {
-            depth,
-            representative: left.representative(),
-            left,
-            right: Arc::clone(right),
-            left_hash,
-            right_hash,
-            hash,
-        }))
-    }
-
-    fn replace_right(
-        depth: u16,
-        representative: Address32,
-        left: &Arc<Self>,
-        left_hash: Hash32,
-        right: Arc<Self>,
-        empty: &[Hash32],
-    ) -> Result<Arc<Self>, CryptoError> {
-        let right_hash = right.expanded_hash(depth + 1, empty)?;
-        let hash = state_branch_hash(depth, left_hash, right_hash)?;
+        let representative = left.representative();
+        let prefix = state_branch_prefix(representative, depth)?;
+        let hash = state_branch_hash(depth, prefix, left.hash(), right.hash())?;
         Ok(Arc::new(Self::Branch {
             depth,
             representative,
-            left: Arc::clone(left),
+            left,
             right,
-            left_hash,
-            right_hash,
             hash,
         }))
     }
 
     // Sorted updates split at their shared prefix, so each affected ancestor
-    // is rebuilt once. Unchanged children retain their cached expanded hashes.
+    // is rebuilt once. Unchanged children retain their cached commitments.
     fn update(
         existing: Option<&Arc<Self>>,
         updates: &[(Address32, AccountState)],
-        empty: &[Hash32],
         storage: Option<&Arc<StateStorage>>,
         account_count: &mut usize,
     ) -> Result<Option<Arc<Self>>, StateError> {
@@ -249,29 +175,16 @@ impl PatriciaNode {
                 state_account_leaf_hash(first, state.balance, state.next_nonce)?,
             )));
         };
-        let left = Self::update(
-            split.left,
-            &updates[..split.index],
-            empty,
-            storage,
-            account_count,
-        )?
-        .expect("a prefix split has a left child");
-        let right = Self::update(
-            split.right,
-            &updates[split.index..],
-            empty,
-            storage,
-            account_count,
-        )?
-        .expect("a prefix split has a right child");
+        let left = Self::update(split.left, &updates[..split.index], storage, account_count)?
+            .expect("a prefix split has a left child");
+        let right = Self::update(split.right, &updates[split.index..], storage, account_count)?
+            .expect("a prefix split has a right child");
         Ok(Some(Self::merge_update(
             original,
             existing,
             split.depth,
             left,
             right,
-            empty,
         )?))
     }
 
@@ -316,39 +229,20 @@ impl PatriciaNode {
         depth: u16,
         left: Arc<Self>,
         right: Arc<Self>,
-        empty: &[Hash32],
     ) -> Result<Arc<Self>, CryptoError> {
         if let Some(Self::Branch {
             depth: current,
-            representative,
             left: previous_left,
             right: previous_right,
-            left_hash,
-            right_hash,
             ..
         }) = existing.map(AsRef::as_ref)
             && *current == depth
+            && Arc::ptr_eq(previous_left, &left)
+            && Arc::ptr_eq(previous_right, &right)
         {
-            let same_left = Arc::ptr_eq(previous_left, &left);
-            let same_right = Arc::ptr_eq(previous_right, &right);
-            if same_left && same_right {
-                return original.cloned().ok_or(CryptoError::ProjectionMismatch);
-            }
-            if same_right {
-                return Self::replace_left(depth, left, &right, *right_hash, empty);
-            }
-            if same_left {
-                return Self::replace_right(
-                    depth,
-                    *representative,
-                    &left,
-                    *left_hash,
-                    right,
-                    empty,
-                );
-            }
+            return original.cloned().ok_or(CryptoError::ProjectionMismatch);
         }
-        Self::branch(depth, left, right, empty)
+        Self::branch(depth, left, right)
     }
 
     #[cfg(test)]
@@ -393,10 +287,10 @@ struct SnapshotInner {
     root: Hash32,
 }
 
-/// An immutable account snapshot backed by a compressed sparse tree.
+/// An immutable account snapshot backed by a compressed binary Patricia tree.
 ///
 /// Cloning is constant time. Applying a batch path-copies only affected
-/// sparse-Merkle paths; the source snapshot remains unchanged.
+/// Patricia paths; the source snapshot remains unchanged.
 #[derive(Clone, Debug)]
 pub struct StateSnapshot {
     inner: Arc<SnapshotInner>,
@@ -417,7 +311,7 @@ impl StateSnapshot {
                 storage: None,
                 _lease: None,
                 tree: None,
-                root: empty_state_hashes().expect("fixed state hash domains are valid")[0],
+                root: empty_state_root().expect("fixed state hash domains are valid"),
             }),
         }
     }
@@ -600,7 +494,7 @@ impl StateSnapshot {
         shared
     }
 
-    /// Returns the exact frozen sparse-Merkle state root.
+    /// Returns the exact canonical Patricia state root.
     #[must_use]
     pub fn root(&self) -> Hash32 {
         self.inner.root
@@ -611,7 +505,7 @@ impl StateSnapshot {
     /// # Errors
     ///
     /// Returns [`StateError::DuplicateUpdate`] for repeated addresses or a
-    /// cryptographic error if an affected sparse-tree path cannot be hashed.
+    /// cryptographic error if an affected Patricia path cannot be hashed.
     pub fn apply_batch<I, U>(&self, updates: I) -> Result<Self, StateError>
     where
         I: IntoIterator<Item = U>,
@@ -630,7 +524,7 @@ impl StateSnapshot {
     /// Applies an already address-unique ordered map without rebuilding its index.
     ///
     /// # Errors
-    /// Returns a cryptographic error if an affected sparse-tree path cannot be hashed.
+    /// Returns a cryptographic error if an affected Patricia path cannot be hashed.
     pub fn apply_ordered(
         &self,
         updates: &BTreeMap<Address32, AccountState>,
@@ -639,7 +533,6 @@ impl StateSnapshot {
             return Ok(self.clone());
         }
 
-        let empty = empty_state_hashes()?;
         let mut account_count = self.inner.account_count;
         let updates = updates
             .iter()
@@ -648,7 +541,6 @@ impl StateSnapshot {
         let tree = PatriciaNode::update(
             self.inner.tree.as_ref(),
             &updates,
-            empty,
             self.inner.storage.as_ref(),
             &mut account_count,
         )?;
@@ -661,12 +553,10 @@ impl StateSnapshot {
         tree: Option<Arc<PatriciaNode>>,
         account_count: usize,
     ) -> Result<Self, StateError> {
-        let empty = empty_state_hashes()?;
-        let root = tree
-            .as_deref()
-            .map(|node| node.expanded_hash(0, empty))
-            .transpose()?
-            .unwrap_or(empty[0]);
+        let root = match tree.as_deref() {
+            Some(node) => node.hash(),
+            None => empty_state_root()?,
+        };
         let (tree, lease) = match (tree, self.inner.storage.as_ref()) {
             (Some(tree), Some(storage)) => {
                 let (tree, lease) = storage.persist(&tree)?;
