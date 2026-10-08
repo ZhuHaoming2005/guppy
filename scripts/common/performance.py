@@ -64,7 +64,6 @@ MIN_TRANSACTION_BYTES = 196
 MAX_MEMO_BYTES = 256
 MAX_BLOCK_SPREAD = 2
 MIN_FULL_BLOCK_RATIO = 0.98
-MIN_SATURATED_PROPOSAL_RATIO = 0.98
 MIN_LATENCY_COVERAGE = 0.99
 MAX_RECOVERY_MANIFEST_ENTRIES = 1024
 MAX_PENDING_BLOCKS = 8
@@ -1070,7 +1069,6 @@ def summarize(
                 local.setdefault(sample["block_id"], []).append((node_id, sample))
     latencies = []
     latency_eligible = len(reference_samples)
-    executable = []
     blocks = []
     for committed in reference_samples:
         candidates = local.get(committed["block_id"], [])
@@ -1089,8 +1087,6 @@ def summarize(
         else:
             latency_eligible -= 1
         pending_value = sample.get("pending_transactions_at_proposal")
-        # Resident pending includes transactions already consumed by ancestors.
-        executable.append(int(sample["transaction_count"]))
         blocks.append(
             {
                 "protocol": protocol,
@@ -1116,9 +1112,6 @@ def summarize(
         else 0.0
     )
     latency_coverage = len(latencies) / latency_eligible if latency_eligible else 0.0
-    saturation = (
-        sum(value >= block_size for value in executable) / len(executable) if executable else 0.0
-    )
     agreeing_nodes = [
         item["node_id"]
         for item in measurements
@@ -1142,8 +1135,6 @@ def summarize(
         invalid.append(f"full-block ratio is {fill_ratio:.2%}")
     if latency_coverage < MIN_LATENCY_COVERAGE:
         invalid.append(f"same-node latency coverage is {latency_coverage:.2%}")
-    if saturation < MIN_SATURATED_PROPOSAL_RATIO:
-        invalid.append(f"proposal saturation ratio is {saturation:.2%}")
     if any(
         int(end["sample_overwrite_count"]) > int(start["sample_overwrite_count"])
         or int(end["proposal_overwrite_count"]) > int(start["proposal_overwrite_count"])
@@ -1172,7 +1163,6 @@ def summarize(
         "node_tps": json.dumps({item["node_id"]: item["tps"] for item in measurements}),
         "supply_tps": (window.supply_end - window.supply_start) / window.elapsed,
         "full_block_ratio": fill_ratio,
-        "saturated_proposal_ratio": saturation,
         "latency_samples": len(latencies),
         "latency_boundary": latency_boundary,
         "latency_end_boundary": latency_end_boundary,

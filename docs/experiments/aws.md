@@ -130,9 +130,11 @@ duration and counts reported separately. Latency is same-node SLOT_START to
 local fast confirmation for Goldfish or ledger commit return for Guppy,
 not client receipt latency.
 
-Validity requires 98% full blocks and proposal saturation, 99% latency coverage,
+Validity requires 98% full blocks, 99% latency coverage,
 no overwritten samples, and a contiguous common committed prefix with overlapping
 measured heights. Missing data or conflicting block IDs invalidate a case.
+Resident pending transaction counts are diagnostic and do not establish
+executable supply relative to a proposal's parent.
 Report individual repeats plus mean/standard deviation; blocks in one run are
 not independent repeats, and p99 from 100 blocks is coarse.
 

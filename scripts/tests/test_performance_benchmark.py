@@ -883,7 +883,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             benchmark.Window(starts, ends, 0, 200, 3.0, 3),
             samples, Mock(generated_transactions=1000, retry_rounds=0, capacity_waits=0),
         )
-        self.assertAlmostEqual(row["saturated_proposal_ratio"], 2 / 3)
+        self.assertNotIn("saturated_proposal_ratio", row)
         self.assertAlmostEqual(row["full_block_ratio"], 2 / 3)
         self.assertFalse(row["valid"])
         self.assertIn("full-block ratio", row["invalid_reasons"])
