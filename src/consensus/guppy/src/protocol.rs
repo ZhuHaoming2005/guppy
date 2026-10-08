@@ -117,6 +117,8 @@ pub struct Protocol {
     genesis: Hash32,
     genesis_value: BlockValue,
     now: u64,
+    #[cfg(test)]
+    ancestor_steps: std::cell::Cell<usize>,
     slot: u64,
     awake: bool,
     pending_turn: Option<PendingTurn>,
@@ -172,6 +174,8 @@ impl Protocol {
             genesis,
             genesis_value,
             now: 0,
+            #[cfg(test)]
+            ancestor_steps: std::cell::Cell::new(0),
             slot: 0,
             awake: false,
             pending_turn: None,
@@ -903,6 +907,8 @@ impl Protocol {
             if block.value.height <= height {
                 break;
             }
+            #[cfg(test)]
+            self.ancestor_steps.set(self.ancestor_steps.get() + 1);
             descendant = block.parent;
         }
         descendant == ancestor
@@ -920,12 +926,23 @@ impl Protocol {
                 by_sender.entry(*sender).or_default().insert(*target);
             }
         }
-        let mut weight = BTreeMap::<Hash32, usize>::new();
+        let mut pending = BTreeMap::<(u64, Hash32), usize>::new();
         for targets in by_sender.values().filter(|targets| targets.len() == 1) {
             if let Some(&target) = targets.first() {
-                for id in self.chain(target) {
-                    *weight.entry(id).or_default() += 1;
-                }
+                let height = self.value(target).map_or(0, |value| value.height);
+                *pending.entry((height, target)).or_default() += 1;
+            }
+        }
+        let mut weight = BTreeMap::new();
+        // Each eligible sender has one target. Sum descendants before their
+        // parent so shared ancestry is walked once, after excluding equivocators.
+        while let Some(((_, id), count)) = pending.pop_last() {
+            weight.insert(id, count);
+            if let Some(block) = self.buffer.get(&id) {
+                #[cfg(test)]
+                self.ancestor_steps.set(self.ancestor_steps.get() + 1);
+                let height = self.value(block.parent).map_or(0, |value| value.height);
+                *pending.entry((height, block.parent)).or_default() += count;
             }
         }
         // Only ancestors of this slot's non-equivocating votes have positive
@@ -989,7 +1006,15 @@ impl Protocol {
                 self.slot, self.finalized_head,
             )));
         }
-        for id in self.chain(head) {
+        let mut suffix = Vec::new();
+        let mut next = head;
+        while next != self.finalized_head {
+            suffix.push(next);
+            #[cfg(test)]
+            self.ancestor_steps.set(self.ancestor_steps.get() + 1);
+            next = self.buffer[&next].parent;
+        }
+        for id in suffix.into_iter().rev() {
             if self.finalized.insert(id).is_none() {
                 let block = self.buffer[&id].clone();
                 if self.debug_diagnostics {
@@ -1095,3 +1120,6 @@ impl Protocol {
         self.broadcast(Payload::Vote(vote), out)
     }
 }
+
+#[cfg(test)]
+mod tests;

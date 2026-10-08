@@ -22,6 +22,8 @@ Incoming blocks require application validation relative to their parent.
 Future pieces, missing dependencies and incomplete proposals wait without
 changing T. Validation availability uses the host's existing correlated work
 tickets, bounded concurrent validations and fresh retry authorizations. A
+persistent deadline index selects only the oldest due fetch batch; retiring a
+request removes its deadline in the same candidate transition. A
 temporarily unavailable block is not an invalid block. Timed handlers close
 their ingress prefix and drain enabled validations; later arrivals wait until
 that handler finishes. Expired phases are skipped and the engine rejoins through
@@ -36,8 +38,11 @@ The last scheduled phase is retained across sleep, so waking before its boundary
 reuses the host timer and late callbacks cannot schedule that phase again.
 
 Full proposal views are self-contained, canonically ordered and signed. Proposal
-views share one immutable allocation across candidate snapshots and forwarding;
-the Borsh view encoding remains the canonical sequence. Proposal fork choice
+views share one immutable allocation across candidate snapshots, signing and forwarding;
+the Borsh view encoding remains the canonical sequence. An incremental index
+orders admitted Buffer pieces by their exact encoding, avoiding repeated
+historical encoding and sorting when constructing a view. This index grows
+with retained history; it does not shorten the signed view. Proposal fork choice
 reads the eligible buffered tree and votes directly without rebuilding a temporary
 protocol state or rehashing its historical blocks. Large
 views use bounded `PROPOSAL_PART` frames. The proposer signs the block,
@@ -125,16 +130,14 @@ from a local fast or depth confirmation. The native proof catalog is empty.
 
 Probabilities and epsilon are integers in parts per million. Eligibility uses
 an exact 256-bit integer comparison, and the fast threshold uses integer ceiling
-arithmetic. Genesis validation checks the voter-count inequality when voters
-are sampled. Sampled proposers instead require the depth-sized honest-leader
-gap bound `L * r_b^depth <= 2^-depth`, with
-`r_b = f/min_awake + (1-f/min_awake)*(1-p_b)^min_awake`. This counts empty
-slots as failures under independent uniform lotteries and the fixed-fault model;
-it does not require a proposer majority in every slot. Each sampling bound has
-its own failure budget. `min_awake` and `analysis_horizon_slots`
+arithmetic. Genesis validation requires either full proposer and voter
+participation, or the pseudocode's joint sampling budget
+`epsilon^2 * min_awake * min(p_b, p_v) >= 3 * ln(6 * L / 2^-depth)`.
+Sampling either lottery must satisfy that bound; full voting does not exempt
+sampled proposers. `min_awake` and `analysis_horizon_slots`
 declare the assumed participation and analysis horizon; they do not measure
 participation or limit runtime history. The sampling check evaluates its
-logarithmic bounds with f64; protocol votes and thresholds do not use floating
+logarithmic bound with f64; protocol votes and thresholds do not use floating
 point. The fixed Byzantine-set model has no adaptive-corruption/key-evolution
 claim.
 

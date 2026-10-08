@@ -15,10 +15,13 @@ back the entire candidate, including its clock and forwarding markers.
 Historical collections use the shared candidate containers; the adapter creates
 one candidate per admitted event. Slot indexes avoid rescanning old votes and
 blocks. GHOST computes weights and the best positive-weight child of each parent
-once, preserving equivocation exclusion and ID tie order without a full-tree
-scan at every depth. Protocol history remains retained without a chain cap.
+once, propagating non-equivocating support along each shared ancestor edge once
+and preserving ID tie order. Confirmation walks only the new suffix after
+checking compatibility with the finalized head. Protocol history remains
+retained without a chain cap.
 SYNC publication and retries use bounded batches, with oldest-due retries
-first; missing dependencies remain pending across batches without a chain cap.
+first through a persistent deadline index; missing dependencies remain pending
+across batches without a chain cap.
 Each attempt keeps its authorization for a full request/response budget of
 `2 * delta_ms`, both endpoint clock errors and the clock guard. Rotation occurs
 after that final millisecond closes (`2 * delta_ms + 4` ms under the current

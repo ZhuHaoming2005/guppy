@@ -3,10 +3,10 @@ use crate::{
     codec::{decode, encode},
 };
 use consensus_api::{
-    CandidateMap, CandidateVec, ConsensusEngine, EngineActionIntent, EngineBootstrap, EngineError,
-    EngineEvent, EngineEventBody, EngineEventTiming, EngineRuntimeContext, EngineStatus,
-    EngineTransition, FactoryError, ProtocolCodec, ProtocolFactory, ProtocolVerifierBundle,
-    WorkAuthorization, regular_block_ref,
+    CandidateMap, CandidateSet, CandidateVec, ConsensusEngine, EngineActionIntent, EngineBootstrap,
+    EngineError, EngineEvent, EngineEventBody, EngineEventTiming, EngineRuntimeContext,
+    EngineStatus, EngineTransition, FactoryError, ProtocolCodec, ProtocolFactory,
+    ProtocolVerifierBundle, WorkAuthorization, regular_block_ref,
 };
 use std::{collections::BTreeSet, sync::Arc};
 use types::{
@@ -143,6 +143,7 @@ impl ProtocolFactory for Factory {
             deferred_validations: CandidateMap::new(),
             prefer_validation_retry: false,
             fetches: CandidateMap::new(),
+            fetch_deadlines: CandidateSet::new(),
             headers: CandidateMap::new(),
             finalized: anchor,
             delivery: None,
@@ -190,6 +191,7 @@ pub struct Engine {
     deferred_validations: CandidateMap<(u64, Hash32), Block>,
     prefer_validation_retry: bool,
     fetches: CandidateMap<Hash32, Fetch>,
+    fetch_deadlines: CandidateSet<(u64, Hash32)>,
     headers: CandidateMap<BlockId, BlockHeader>,
     finalized: FinalizedExecutionAnchor,
     delivery: Option<DeliveryIntent>,
@@ -945,8 +947,20 @@ impl Engine {
             retry_at,
         };
         transition.action_intents.push(self.fetch_action(&fetch));
-        self.fetches.insert_discard(id, fetch);
+        self.track_fetch(id, fetch);
         Ok(())
+    }
+    fn track_fetch(&mut self, id: Hash32, fetch: Fetch) {
+        if let Some(previous) = self.fetches.get(&id) {
+            self.fetch_deadlines.remove(&(previous.retry_at, id));
+        }
+        self.fetch_deadlines.insert((fetch.retry_at, id));
+        self.fetches.insert_discard(id, fetch);
+    }
+    fn remove_fetch(&mut self, id: Hash32) -> Option<Fetch> {
+        let fetch = self.fetches.remove(&id)?;
+        self.fetch_deadlines.remove(&(fetch.retry_at, id));
+        Some(fetch)
     }
     fn fetch_action(&self, fetch: &Fetch) -> EngineActionIntent {
         EngineActionIntent::Direct {
@@ -968,23 +982,19 @@ impl Engine {
         if !self.protocol.awake() {
             return Ok(());
         }
-        let mut due = self
-            .fetches
+        let due = self
+            .fetch_deadlines
             .iter()
-            .filter_map(|(id, f)| (f.retry_at <= now).then_some((f.retry_at, *id)))
+            .take_while(|(at, _)| *at <= now)
+            .take(4)
+            .copied()
             .collect::<Vec<_>>();
         // Only four retries can be published; all other requests remain retained.
-        // ponytail: scan retained fetches; index deadlines if this remains hot.
-        if due.len() > 4 {
-            due.select_nth_unstable(4);
-            due.truncate(4);
-        }
-        due.sort_unstable();
         for (_, id) in due {
             if !transition.sync_has_capacity() {
                 break;
             }
-            let mut fetch = self.fetches.remove(&id).expect("due fetch");
+            let mut fetch = self.remove_fetch(id).expect("due fetch");
             fetch.peer = (fetch.peer + 1) % self.codec.domain().members.len();
             fetch.authorization = self.authorization(fetch.authorization.subject.clone())?;
             fetch.retry_at = self
@@ -993,7 +1003,7 @@ impl Engine {
                 .fetch_retry_at(now)
                 .ok_or(EngineError::Arithmetic("Guppy fetch retry"))?;
             transition.action_intents.push(self.fetch_action(&fetch));
-            self.fetches.insert_discard(id, fetch);
+            self.track_fetch(id, fetch);
         }
         let validation_retry = (self.validations.len() < MAX_ACTIVE_VALIDATIONS)
             .then(|| {
@@ -1004,9 +1014,11 @@ impl Engine {
             })
             .flatten();
         let next = self
-            .fetches
-            .values()
-            .map(|f| f.retry_at)
+            .fetch_deadlines
+            .iter()
+            .next()
+            .map(|(at, _)| *at)
+            .into_iter()
             .chain(validation_retry)
             .min();
         if next != self.fetch_timer {
@@ -1079,7 +1091,7 @@ impl Engine {
                     return Ok(());
                 }
                 let block: Block = decode(&object.canonical_bytes, limit).map_err(input)?;
-                self.fetches.remove_discard(&id);
+                self.remove_fetch(id);
                 self.apply_protocol(
                     now,
                     Event::Receive {
@@ -1105,7 +1117,7 @@ impl Engine {
                     return Err(input("Guppy fetched header identity mismatch"));
                 }
                 self.headers.insert_discard(*block_id, block.header);
-                self.fetches.remove_discard(&id);
+                self.remove_fetch(id);
             }
             _ => {}
         }

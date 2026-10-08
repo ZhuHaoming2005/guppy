@@ -301,8 +301,18 @@ impl Authentication {
         block: Block,
         view: Vec<Piece>,
     ) -> Result<Proposal, CodecError> {
+        self.sign_canonical_proposal(key, block, Self::canonical_view(view)?.into())
+    }
+
+    // Reuses the engine's immutable canonical view. Whole-view verification
+    // below still rejects noncanonical order and incomplete ancestry.
+    pub(crate) fn sign_canonical_proposal(
+        &self,
+        key: &crypto::ThresholdSecretShare,
+        block: Block,
+        view: Arc<[Piece]>,
+    ) -> Result<Proposal, CodecError> {
         self.check_secret(block.proposer, key)?;
-        let view = Self::canonical_view(view)?;
         let digest = self.proposal_digest(
             &block,
             u32::try_from(view.len()).map_err(bad)?,
@@ -311,7 +321,7 @@ impl Authentication {
         let signature = key.sign(digest.as_bytes());
         let proposal = Proposal {
             block,
-            view: view.into(),
+            view,
             signature,
         };
         self.verify_proposal_digest(&proposal, digest)?;

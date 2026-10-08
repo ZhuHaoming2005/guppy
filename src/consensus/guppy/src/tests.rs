@@ -11,7 +11,7 @@ use types::{
 
 mod limits;
 
-fn fixture() -> (GenesisContext, Vec<crypto::ThresholdSecretShare>) {
+pub(super) fn fixture() -> (GenesisContext, Vec<crypto::ThresholdSecretShare>) {
     let (public, keys) = crypto::generate_threshold_keys(4, 3).unwrap();
     let committee = Committee {
         chain_id: ChainId([21; 32]),
