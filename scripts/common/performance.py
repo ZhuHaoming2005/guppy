@@ -59,7 +59,7 @@ MAX_TRANSACTION_LIFETIME = 10_000_000
 MAX_SAMPLE_PAGE = 65_536
 DEFAULT_PHASE_BLOCKS = 50
 DEFAULT_TRANSACTION_BYTES = 250
-DEFAULT_PENDING_BLOCKS = 4
+DEFAULT_PENDING_BLOCKS = 8
 MIN_TRANSACTION_BYTES = 196
 MAX_MEMO_BYTES = 256
 MAX_BLOCK_SPREAD = 2
@@ -67,11 +67,7 @@ MIN_FULL_BLOCK_RATIO = 0.98
 MIN_SATURATED_PROPOSAL_RATIO = 0.98
 MIN_LATENCY_COVERAGE = 0.99
 MAX_RECOVERY_MANIFEST_ENTRIES = 1024
-# Proposals retain transactions from unfinalized ancestors in the pool.
-# Capture the entire bounded pool for every supported pending window so TxId
-# order cannot hide a sender's next executable nonce. This is independent of
-# the default pending window; larger windows provide extra refill headroom.
-PROPOSAL_CANDIDATE_FACTOR = 8
+MAX_PENDING_BLOCKS = 8
 P2P_PROTOCOL_QUEUE = 128
 P2P_FRAME_QUEUE = 128
 LOAD_RETRY_INITIAL_SECONDS = 0.05
@@ -281,15 +277,29 @@ class Layout:
     funded_accounts: list[Account]
 
 
-def resource_lines(pending_capacity: int, pending_blocks: int, node_count: int) -> list[str]:
-    execution_workers, runtime_workers = setup.local_worker_budget(node_count)
+def pending_pool_blocks(
+    protocol: str, faults: int, sleeps: int, block_size: int,
+    pending_blocks: int, batch_size: int,
+) -> int:
+    depth = int(protocol_parameters(protocol, faults=faults, sleeps=sleeps)["confirmation_depth"])
+    blocks = depth + max(pending_blocks, (2 * batch_size + block_size - 1) // block_size)
+    if blocks * block_size > 0xFFFF_FFFF:
+        raise BenchmarkError("pending transaction capacity exceeds u32")
+    return blocks
+
+
+def resource_lines(
+    pending_capacity: int, pending_blocks: int, node_count: int,
+    worker_budget: tuple[int, int] | None = None, *, candidate_blocks: int,
+) -> list[str]:
+    execution_workers, runtime_workers = worker_budget or setup.local_worker_budget(node_count)
     return [
         "",
         "[resources]",
         f"execution_workers = {execution_workers}",
         f"runtime_workers = {runtime_workers}",
         f"max_pending_transactions = {pending_capacity}",
-        f"max_candidates_per_spend_key = {PROPOSAL_CANDIDATE_FACTOR}",
+        f"max_candidates_per_spend_key = {candidate_blocks}",
         f"max_delivery_items_per_batch = {max(8, pending_blocks * 2)}",
         f"max_pending_protocol_sends_per_peer = {P2P_PROTOCOL_QUEUE}",
         f"p2p_outbound_queue_bound = {P2P_FRAME_QUEUE}",
@@ -345,12 +355,30 @@ def prepare_case(
     p2p_port: int,
     binary: Path,
     committee_size: int | None = None,
+    *,
+    node_addresses: list[str] | None = None,
+    worker_budget: tuple[int, int] | None = None,
+    timing_reports: dict[int, dict[str, Any]] | None = None,
 ) -> Layout:
     definition = PROTOCOLS[protocol]
     node_count = committee_size or definition.committee(faults, sleeps)
     if node_count < definition.committee(faults, sleeps):
         raise BenchmarkError("committee-size is below the protocol minimum")
-    pending_capacity = max(maximum_transactions * pending_blocks, batch_size * 2)
+    if node_addresses is not None:
+        if len(node_addresses) != node_count or len(set(node_addresses)) != node_count:
+            raise BenchmarkError("remote addresses must uniquely cover the committee")
+        if timing_reports is None or set(timing_reports) != set(range(1, node_count + 1)):
+            raise BenchmarkError("remote experiments require each node's timing report")
+    if worker_budget is not None and min(worker_budget) <= 0:
+        raise BenchmarkError("worker counts must be positive")
+    endpoint = lambda node, port: (
+        f"{node_addresses[node - 1]}:{port}" if node_addresses is not None
+        else f"127.0.0.1:{port + node}"
+    )
+    pool_blocks = pending_pool_blocks(
+        protocol, faults, sleeps, maximum_transactions, pending_blocks, batch_size,
+    )
+    pending_capacity = maximum_transactions * pool_blocks
     case_root.mkdir(parents=True, exist_ok=False)
     # One sender per block position keeps every queued nonce chain contiguous.
     funded = accounts(derived_seed(seed, "accounts"), maximum_transactions)
@@ -425,27 +453,27 @@ def prepare_case(
         ]
     )
     timing = setup.protocol_timing_report(definition)
-    if timing is not None:
+    if timing is not None and timing_reports is None:
         write_json(case_root / "timing.json", timing)
 
     fingerprints = {node_id: tls[node_id][2] for node_id in range(1, node_count + 1)}
     endpoints = []
     for node_id in range(1, node_count + 1):
-        endpoints.append(f"http://127.0.0.1:{public_port + node_id}")
+        endpoints.append(f"http://{endpoint(node_id, public_port)}")
         lines = [
             'mode = "validator"',
             f"node_id = {node_id}",
             'genesis = "../trusted-genesis.borsh"',
             'data_dir = "data"',
             'identity_key = "identity.json"',
-            f'public_listen = "127.0.0.1:{public_port + node_id}"',
-            f'p2p_listen = "127.0.0.1:{p2p_port + node_id}"',
+            f'public_listen = "{endpoint(node_id, public_port)}"',
+            f'p2p_listen = "{endpoint(node_id, p2p_port)}"',
         ]
         if timing is not None:
             lines += [
                 "",
                 "[absolute_timing]",
-                'report = "../timing.json"',
+                'report = "timing.json"' if timing_reports is not None else 'report = "../timing.json"',
                 "monitor_interval_ms = 1000",
             ]
         lines += [
@@ -461,15 +489,22 @@ def prepare_case(
                     "",
                     "[[peers]]",
                     f"node_id = {peer_id}",
-                    f'endpoint = "https://127.0.0.1:{p2p_port + peer_id}"',
+                    f'endpoint = "https://{endpoint(peer_id, p2p_port)}"',
                     'tls_server_name = "localhost"',
                     f'tls_leaf_sha256 = "{fingerprints[peer_id]}"',
                 ]
-        lines += resource_lines(pending_capacity, pending_blocks, node_count)
+        lines += resource_lines(
+            pending_capacity, pending_blocks, node_count, worker_budget,
+            candidate_blocks=pool_blocks,
+        )
         node_root = case_root / f"node-{node_id}"
+        if timing_reports is not None:
+            write_json(node_root / "timing.json", timing_reports[node_id])
         config = node_root / "node.toml"
         write_text(config, "\n".join(lines))
-        run_checked([str(binary), "--config", str(config), "--check-config"], node_root)
+        # 远端配置在上传后由目标节点检查；本地实验在此检查，避免远端重复执行。
+        if node_addresses is None:
+            run_checked([str(binary), "--config", str(config), "--check-config"], node_root)
     return Layout(case_root, endpoints, pending_capacity, funded)
 
 
@@ -795,6 +830,8 @@ class PreparedLoad:
     def stop(self) -> None:
         errors = []
         for worker in self.workers:
+            worker.stop_event.set()
+        for worker in self.workers:
             try:
                 worker.stop()
             except BenchmarkError as error:
@@ -810,8 +847,13 @@ class PreparedLoad:
     def __enter__(self) -> "PreparedLoad":
         return self
 
-    def __exit__(self, *_ignored: object) -> None:
-        self.stop()
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        try:
+            self.stop()
+        except Exception as error:
+            if exc is None:
+                raise
+            exc.add_note(f"load cleanup failed: {error}")
 
 
 def wait_until_primed(
@@ -874,7 +916,8 @@ def wait_for_blocks(
             return snapshots
         if time.monotonic() >= deadline:
             raise BenchmarkError(f"block phase timed out: quorum committed {progress}/{blocks} blocks")
-        time.sleep(0.05)
+        # Exact commit timestamps trim polling overshoot in block_window_ends.
+        time.sleep(0.2)
 
 
 def block_window_ends(
@@ -929,7 +972,7 @@ def fetch_samples(endpoint: str, after: int, through: int, timeout: float) -> li
     while cursor < through:
         page = json_get(
             endpoint
-            + f"/performance/samples?after_sequence={cursor}&limit={MAX_SAMPLE_PAGE}",
+            + f"/performance/samples?after_sequence={cursor}&limit={min(MAX_SAMPLE_PAGE, through - cursor)}",
             timeout,
         )
         if page.get("samples_lost"):
@@ -1020,7 +1063,7 @@ def summarize(
                 local.setdefault(sample["block_id"], []).append((node_id, sample))
     latencies = []
     latency_eligible = len(reference_samples)
-    pending = []
+    executable = []
     blocks = []
     for committed in reference_samples:
         candidates = local.get(committed["block_id"], [])
@@ -1039,8 +1082,8 @@ def summarize(
         else:
             latency_eligible -= 1
         pending_value = sample.get("pending_transactions_at_proposal")
-        if pending_value is not None:
-            pending.append(int(pending_value))
+        # Resident pending includes transactions already consumed by ancestors.
+        executable.append(int(sample["transaction_count"]))
         blocks.append(
             {
                 "protocol": protocol,
@@ -1067,7 +1110,7 @@ def summarize(
     )
     latency_coverage = len(latencies) / latency_eligible if latency_eligible else 0.0
     saturation = (
-        sum(value >= block_size for value in pending) / len(pending) if pending else 0.0
+        sum(value >= block_size for value in executable) / len(executable) if executable else 0.0
     )
     agreeing_nodes = [
         item["node_id"]
@@ -1111,13 +1154,14 @@ def summarize(
         "valid": not invalid,
         "invalid_reasons": "; ".join(invalid),
         "reference_node": reference["node_id"],
+        "reference_throughput_tps": reference["tps"],
         "agreement_node_count": len(agreeing_nodes),
         "required_agreement_nodes": required_agreement,
         "outlier_nodes": json.dumps(outlier_nodes),
         "measurement_seconds": reference["seconds"],
         "committed_blocks": reference["blocks"],
         "committed_transactions": reference["transactions"],
-        "throughput_tps": reference["tps"],
+        "throughput_tps": median_tps,
         "node_tps": json.dumps({item["node_id"]: item["tps"] for item in measurements}),
         "supply_tps": (window.supply_end - window.supply_start) / window.elapsed,
         "full_block_ratio": fill_ratio,
@@ -1264,7 +1308,9 @@ def git_metadata() -> dict[str, Any]:
         return {"error": str(error)}
 
 
-def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
+def parse_args(
+    arguments: list[str] | None = None, *, defaults: dict[str, Any] | None = None,
+) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--protocol", action="append", choices=[*PROTOCOLS, "all"])
     parser.add_argument("--faults", type=int, default=1)
@@ -1273,15 +1319,16 @@ def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-block-txs", type=int, default=100)
     parser.add_argument("--max-block-txs", type=int, default=1000)
     parser.add_argument("--step", type=int, default=100)
+    parser.add_argument("--block-sizes", type=int, nargs="+", help="Explicit block capacities instead of a stepped range")
     parser.add_argument("--transaction-bytes", type=int, default=DEFAULT_TRANSACTION_BYTES)
-    parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--warmup-blocks", type=int, default=DEFAULT_PHASE_BLOCKS)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--warmup-blocks", type=int, default=10)
     parser.add_argument("--measure-blocks", type=int, default=DEFAULT_PHASE_BLOCKS)
     parser.add_argument("--phase-timeout", type=float, default=300.0,
                         help="failure deadline per block phase, in seconds")
     parser.add_argument(
         "--pending-blocks", type=int, default=DEFAULT_PENDING_BLOCKS,
-        help="pending capacity in blocks (2..8; default: 4; increase for refill/gossip headroom)",
+        help="startup prefill and refill headroom in blocks; pool also retains confirmation depth (2..8; default: 8)",
     )
     parser.add_argument(
         "--batch-size",
@@ -1290,7 +1337,7 @@ def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--load-workers", type=int, default=1)
     parser.add_argument("--reserve-blocks", type=int,
-                        help="prepared supply in full-block equivalents (default: twice the requested phases plus buffering)")
+                        help="prepared supply in full-block equivalents (default: twice the phases, resident pool and refill headroom)")
     parser.add_argument("--ingress-node", type=int, default=1)
     parser.add_argument("--startup-timeout", type=float, default=45.0)
     parser.add_argument("--request-timeout", type=float, default=10.0)
@@ -1308,6 +1355,7 @@ def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     destination = parser.add_mutually_exclusive_group()
     destination.add_argument("--output", type=Path)
     destination.add_argument("--resume", type=Path, help="resume an existing output directory")
+    parser.set_defaults(**(defaults or {}))
     return parser.parse_args(arguments)
 
 
@@ -1324,20 +1372,22 @@ def case_committee_size(args: argparse.Namespace, protocol: str) -> int:
     return requested
 
 
-def validate_args(args: argparse.Namespace) -> tuple[list[str], list[int]]:
-    sizes = block_sizes(args.min_block_txs, args.max_block_txs, args.step)
+def validate_args(args: argparse.Namespace, *, remote: bool = False) -> tuple[list[str], list[int]]:
+    sizes = args.block_sizes or block_sizes(args.min_block_txs, args.max_block_txs, args.step)
+    if len(set(sizes)) != len(sizes) or any(not 0 < size <= MAX_BLOCK_TRANSACTIONS for size in sizes):
+        raise BenchmarkError("block sizes must be unique positive u32 values")
     protocols = args.protocol or ["guppy"]
     protocols = list(PROTOCOLS) if "all" in protocols else list(dict.fromkeys(protocols))
     if args.faults <= 0 or args.sleep_bound < 0:
         raise BenchmarkError("faults must be positive and sleep-bound non-negative")
     if (
         args.repeats <= 0
-        or not 2 <= args.pending_blocks <= PROPOSAL_CANDIDATE_FACTOR
+        or not 2 <= args.pending_blocks <= MAX_PENDING_BLOCKS
         or (args.batch_size is not None and args.batch_size <= 0)
     ):
         raise BenchmarkError(
             "repeats and batch-size must be positive; "
-            f"pending-blocks must be in 2..={PROPOSAL_CANDIDATE_FACTOR}"
+            f"pending-blocks must be in 2..={MAX_PENDING_BLOCKS}"
         )
     if args.load_workers <= 0 or (args.reserve_blocks is not None and args.reserve_blocks <= 0) or args.case_retries < 0:
         raise BenchmarkError(
@@ -1368,13 +1418,13 @@ def validate_args(args: argparse.Namespace) -> tuple[list[str], list[int]]:
         for name in protocols
     )
     ranges = [
-        set(range(base + 1, base + largest + 1))
+        # 远端每台机器使用实际端口；本地多进程才按节点编号偏移。
+        {base} if remote else set(range(base + 1, base + largest + 1))
         for base in (args.base_public_port, args.base_p2p_port)
     ]
-    if min(args.base_public_port, args.base_p2p_port) < 0 or max(
-        set().union(*ranges)
-    ) > 65_535:
-        raise BenchmarkError("derived ports are outside the TCP range")
+    ports = set().union(*ranges)
+    if min(ports) < 1 or max(ports) > 65_535:
+        raise BenchmarkError("listener ports are outside the TCP range")
     if ranges[0] & ranges[1]:
         raise BenchmarkError("public and P2P port ranges overlap")
     smallest = min(
@@ -1417,6 +1467,17 @@ def benchmark_configuration(
         "block_sizes": sizes,
         "effective_batch_sizes": {
             str(size): transaction_batch_size(size, args.batch_size) for size in sizes
+        },
+        "prefill_transactions": {
+            str(size): args.pending_blocks * size for size in sizes
+        },
+        "pending_pool_blocks": {
+            protocol: {
+                str(size): pending_pool_blocks(
+                    protocol, args.faults, args.sleep_bound, size, args.pending_blocks,
+                    transaction_batch_size(size, args.batch_size),
+                ) for size in sizes
+            } for protocol in protocols
         },
         "consensus_critical_limits": {
             protocol: {
@@ -1494,6 +1555,10 @@ def run_case(
     name: str,
     case_root: Path,
     attempt: int,
+    *,
+    cluster_factory: Callable[..., Any] | None = None,
+    preparation: dict[str, Any] | None = None,
+    require_all_nodes: bool = False,
 ) -> CaseResult:
     validate_compiled_presets(binary, [protocol])
     batch_size = transaction_batch_size(block_size, args.batch_size)
@@ -1511,10 +1576,12 @@ def run_case(
         args.base_p2p_port,
         binary,
         committee_size=case_committee_size(args, protocol),
+        **(preparation or {}),
     )
-    if args.load_workers > layout.pending_capacity:
-        raise BenchmarkError("load-workers exceeds the funded pending account count")
-    reserve_blocks = args.reserve_blocks or (2 * (args.warmup_blocks + args.measure_blocks) + 4 * args.pending_blocks)
+    reserve_blocks = args.reserve_blocks or (
+        2 * (args.warmup_blocks + args.measure_blocks + layout.pending_capacity // block_size)
+        + 2 * args.pending_blocks
+    )
     reserve = block_size * reserve_blocks
     print(f"  artifacts={case_root.name}")
     print(f"  preparing {reserve:,} transactions outside the measured run")
@@ -1528,18 +1595,18 @@ def run_case(
         reserve,
         args.request_timeout,
         pending_capacity=layout.pending_capacity,
-    ) as load, Cluster(layout, binary) as cluster:
+    ) as load, (cluster_factory or Cluster)(layout, binary) as cluster:
         cluster.start(args.startup_timeout)
         load.start()
         wait_until_primed(
             layout.endpoints[args.ingress_node - 1],
-            layout.pending_capacity,
+            args.pending_blocks * block_size,
             args.startup_timeout,
             args.request_timeout,
             cluster,
             load,
         )
-        required = len(layout.endpoints) - args.faults - sleeps
+        required = len(layout.endpoints) if require_all_nodes else len(layout.endpoints) - args.faults - sleeps
         nodes = list(range(1, len(layout.endpoints) + 1))
         warmup_starts = snapshots_at(layout.endpoints, args.request_timeout)
         warmup_ends = wait_for_blocks(
@@ -1606,6 +1673,15 @@ def run_case(
         summary["warmup_blocks"] = args.warmup_blocks
         summary["measure_blocks"] = args.measure_blocks
         summary["attempt"] = attempt
+        if require_all_nodes:
+            agreement = chain_agreement(samples_by_node, window.starts, window.ends)
+            write_json(case_root / "chain-agreement.json", agreement)
+            summary["chain_agreement"] = agreement["valid"]
+            summary["actual_faults"] = 0
+            summary["actual_sleepers"] = 0
+            if not agreement["valid"]:
+                summary["valid"] = False
+                summary["invalid_reasons"] += "; " + agreement["reason"]
         summary["case_path"] = str(case_root)
         write_json(case_root / "attempt-summary.json", summary)
         if not summary["valid"]:
@@ -1615,3 +1691,43 @@ def run_case(
             case_blocks,
             timeline_rows(protocol, block_size, repeat, window, samples_by_node),
         )
+
+
+def chain_agreement(
+    samples_by_node: list[list[dict[str, Any]]],
+    starts: list[dict[str, Any]], ends: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare a contiguous common committed prefix, not just block counts."""
+    chains = []
+    for samples in samples_by_node:
+        chain = {}
+        for sample in samples:
+            height, block = int(sample["height"]), sample["block_id"]
+            if height in chain and chain[height] != block:
+                return {"valid": False, "reason": "conflicting commits on one node"}
+            chain[height] = block
+        chains.append(chain)
+    if not chains or any(not chain for chain in chains):
+        return {"valid": False, "reason": "missing node chain samples"}
+    measured_heights = []
+    for node, (samples, start, end) in enumerate(zip(samples_by_node, starts, ends, strict=True), 1):
+        measured = window_samples(start, end, samples)
+        if not measured or len(measured) != int(end["current_sequence"]) - int(start["current_sequence"]):
+            return {"valid": False, "reason": f"node {node} has incomplete measured commits"}
+        measured_heights.append([int(sample["height"]) for sample in measured])
+    if max(min(heights) for heights in measured_heights) > min(max(heights) for heights in measured_heights):
+        return {"valid": False, "reason": "no common measured heights"}
+    first = max(min(chain) for chain in chains)
+    last = min(max(chain) for chain in chains)
+    if first > last:
+        return {"valid": False, "reason": "no common committed heights"}
+    heights = sorted(height for height in chains[0] if first <= height <= last)
+    if len(heights) != last - first + 1:
+        return {"valid": False, "reason": "missing common committed heights"}
+    for height in heights:
+        blocks = [chain.get(height) for chain in chains]
+        if None in blocks or len(set(blocks)) != 1:
+            return {"valid": False, "reason": f"chain mismatch or missing height {height}",
+                    "height": height, "blocks": blocks}
+    return {"valid": True, "reason": "", "first_height": first,
+            "last_height": last, "compared_heights": last - first + 1}

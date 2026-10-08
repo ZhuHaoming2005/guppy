@@ -20,6 +20,30 @@ import performance_benchmark as runner
 
 class PerformanceBenchmarkTests(unittest.TestCase):
 
+    def test_run_case_prefills_headroom_without_filling_retention_capacity(self) -> None:
+        for protocol in benchmark.PROTOCOLS:
+            for pending_blocks in (2, 8):
+                with self.subTest(protocol=protocol, pending_blocks=pending_blocks):
+                    args = benchmark.parse_args(["--pending-blocks", str(pending_blocks)])
+                    capacity = benchmark.pending_pool_blocks(
+                        protocol, args.faults, args.sleep_bound, 5000, pending_blocks, 5000,
+                    ) * 5000
+                    layout = benchmark.Layout(Path("unused"), ["node"], capacity, [])
+                    configuration = benchmark.benchmark_configuration(args, [protocol], [5000])
+                    self.assertEqual(configuration["prefill_transactions"]["5000"], pending_blocks * 5000)
+                    with patch.object(benchmark, "validate_compiled_presets"), \
+                         patch.object(benchmark, "prepare_case", return_value=layout), \
+                         patch.object(benchmark, "PreparedLoad"), \
+                         patch.object(benchmark, "Cluster"), \
+                         patch.object(benchmark, "wait_until_primed", side_effect=RuntimeError("prefill reached")) as primed:
+                        with self.assertRaisesRegex(RuntimeError, "prefill reached"):
+                            benchmark.run_case(
+                                args, Path("unused"), protocol, args.sleep_bound,
+                                5000, 1, "case", Path("unused"), 1,
+                            )
+                    self.assertEqual(primed.call_args.args[1], pending_blocks * 5000)
+                    self.assertLess(primed.call_args.args[1], layout.pending_capacity)
+
     def test_default_transaction_is_paper_aligned_250_bytes_and_signed(self) -> None:
         account = benchmark.accounts(bytes(range(32)), 1)[0]
         transaction = benchmark.TransactionStream(
@@ -84,6 +108,53 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             self.assertEqual([worker.batch_size for worker in load.workers], [4, 4])
             self.assertEqual(load.generated_transactions, 16)
             load.stop()
+
+    def test_load_stop_signals_every_worker_before_join_and_preserves_failure(self) -> None:
+        for primary in (None, RuntimeError("measurement failed")):
+            with self.subTest(primary=primary), tempfile.TemporaryDirectory() as temporary:
+                load = benchmark.PreparedLoad(
+                    Path(temporary), "http://127.0.0.1:1", benchmark.accounts(b"b" * 32, 2),
+                    2, 2, 250, 2, 1,
+                )
+                for worker in load.workers:
+                    worker.thread = Mock()
+                    worker.thread.is_alive.return_value = False
+                    worker.thread.join.side_effect = lambda **kwargs: self.assertTrue(
+                        all(item.stop_event.is_set() for item in load.workers)
+                    )
+                load.workers[0].error = benchmark.BenchmarkError("load failed", retryable=False)
+                with self.assertRaises(type(primary) if primary is not None else benchmark.BenchmarkError) as raised:
+                    with load:
+                        if primary is not None:
+                            raise primary
+                for worker in load.workers:
+                    worker.thread.join.assert_called_once()
+                    self.assertFalse(worker.path.exists())
+                if primary is not None:
+                    self.assertIs(raised.exception, primary)
+                    self.assertIn("load failed", primary.__notes__[0])
+                else:
+                    self.assertFalse(raised.exception.retryable)
+
+    def test_sample_fetch_bounds_pages_and_keeps_integrity_checks(self) -> None:
+        from urllib.parse import parse_qs, urlsplit
+
+        limits = []
+        def page(url, timeout):
+            query = parse_qs(urlsplit(url).query)
+            after, limit = int(query["after_sequence"][0]), int(query["limit"][0])
+            limits.append(limit)
+            return {"samples": [{"sequence": str(i)} for i in range(after + 1, after + limit + 1)]}
+
+        with patch.object(benchmark, "MAX_SAMPLE_PAGE", 3), patch.object(benchmark, "json_get", side_effect=page):
+            samples = benchmark.fetch_samples("http://node", 10, 15, 1)
+            self.assertEqual(benchmark.fetch_samples("http://node", 15, 15, 1), [])
+        self.assertEqual(limits, [3, 2])
+        self.assertEqual([item["sequence"] for item in samples], ["11", "12", "13", "14", "15"])
+        for response, message in (({"samples_lost": True}, "overwritten"), ({"samples": []}, "stalled")):
+            with self.subTest(response=response), patch.object(benchmark, "json_get", return_value=response):
+                with self.assertRaisesRegex(benchmark.BenchmarkError, message):
+                    benchmark.fetch_samples("http://node", 10, 15, 1)
 
     def test_case_funds_one_sender_per_block_position(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, patch.object(
@@ -292,7 +363,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         self.assertEqual(limits["guppy"]["100"]["max_certificate_signers"], 128)
         self.assertEqual(limits["goldfish"]["100"]["max_protocol_payload_bytes"], 4_194_304)
         self.assertEqual(limits["goldfish"]["16000"]["max_protocol_payload_bytes"], 10_056_192)
-        for difference in ("missing_limits", "changed_limits", "changed_batch", "changed_binary"):
+        for difference in ("missing_limits", "changed_limits", "changed_batch", "changed_pool", "changed_binary"):
             with self.subTest(difference=difference):
                 changed = json.loads(serialized)
                 configuration = changed["configuration"]
@@ -304,6 +375,8 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                     ] = 167_772_160
                 elif difference == "changed_batch":
                     configuration["effective_batch_sizes"]["100"] = 99
+                elif difference == "changed_pool":
+                    configuration["pending_pool_blocks"]["guppy"]["100"] = 8
                 else:
                     changed["environment"]["node_binary_sha256"] = "different-binary"
                 with self.assertRaisesRegex(benchmark.BenchmarkError, "does not match"):
@@ -341,10 +414,10 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 self.assertEqual(run_case.call_count, 1)
 
     def test_transport_pressure_limits_do_not_scale_with_workload(self) -> None:
-        small = benchmark.resource_lines(400, 4, 4)
-        large = benchmark.resource_lines(80_000, 4, 91)
+        small = benchmark.resource_lines(7200, 8, 4, candidate_blocks=72)
+        large = benchmark.resource_lines(720_000, 8, 91, candidate_blocks=72)
         for expected in (
-            f"max_candidates_per_spend_key = {benchmark.PROPOSAL_CANDIDATE_FACTOR}",
+            "max_candidates_per_spend_key = 72",
             f"max_pending_protocol_sends_per_peer = {benchmark.P2P_PROTOCOL_QUEUE}",
             f"p2p_outbound_queue_bound = {benchmark.P2P_FRAME_QUEUE}",
         ):
@@ -413,11 +486,11 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         self.assertIsNone(args.batch_size)
         self.assertEqual(args.load_workers, 1)
         self.assertIsNone(args.reserve_blocks)
-        self.assertEqual(args.warmup_blocks, 50)
+        self.assertEqual(args.warmup_blocks, 10)
         self.assertEqual(args.measure_blocks, 50)
         self.assertFalse(hasattr(args, "timeout_ms"))
         self.assertFalse(hasattr(args, "checkpoint_interval"))
-        self.assertEqual(args.pending_blocks, 4)
+        self.assertEqual(args.pending_blocks, 8)
 
     def test_case_uses_protocol_owned_standard_parameters(self) -> None:
         for protocol in benchmark.PROTOCOLS:
@@ -426,12 +499,13 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 with patch.object(benchmark, "run_checked", return_value=""), patch.object(benchmark.setup, "provision_threshold_keys"):
                     benchmark.prepare_case(
                         root, protocol, 1, 0, 2, 250, 8, 2, "seed",
-                        28_000, 29_000, Path("unused"),
+                        28_000, 29_000, Path("unused"), committee_size=21,
                     )
                 genesis = json.loads((root / "genesis.json").read_text())
                 args = benchmark.parse_args([
                     "--protocol", protocol, "--sleep-bound", "0",
                     "--min-block-txs", "2", "--max-block-txs", "2",
+                    "--committee-size", "21",
                 ])
                 protocols, sizes = benchmark.validate_args(args)
                 configuration = benchmark.benchmark_configuration(args, protocols, sizes)
@@ -441,10 +515,17 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 )
                 parameters = genesis["manifest"]["protocol_params"]
                 expected = benchmark.protocol_parameters(
-                    protocol, faults=1, sleeps=0,
+                    protocol, faults=1, sleeps=0, node_count=21,
                 )
                 self.assertEqual(parameters, expected)
+                if protocol == "goldfish":
+                    self.assertEqual(parameters["proposal_probability_ppm"], "1000000")
+                    self.assertEqual(parameters["min_awake"], "21")
                 config = tomllib.loads((root / "node-1/node.toml").read_text())
+                pool_blocks = int(parameters["confirmation_depth"]) + 8
+                self.assertEqual(configuration["pending_pool_blocks"][protocol]["2"], pool_blocks)
+                self.assertEqual(config["resources"]["max_pending_transactions"], pool_blocks * 2)
+                self.assertEqual(config["resources"]["max_candidates_per_spend_key"], pool_blocks)
                 self.assertNotIn("admin_listen", config)
                 self.assertNotIn("development", config)
                 self.assertEqual(config["absolute_timing"]["report"], "../timing.json")
@@ -479,11 +560,13 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         cluster, load = Mock(), Mock()
         with patch.object(benchmark, "snapshots_at", side_effect=[
             snapshots([50, 50, 49, 0]), snapshots([53, 52, 50, 0]),
-        ]), patch.object(benchmark.time, "sleep"):
+        ]), patch.object(benchmark.time, "sleep") as sleep:
             result = benchmark.wait_for_blocks(
                 layout, cluster, load, starts, 50, [1, 2, 3, 4], 3, 100, 1,
             )
         self.assertEqual(result[2]["current_sequence"], "50")
+        sleep.assert_called_once_with(0.2)
+        self.assertEqual(cluster.ensure_alive.call_count, 2)
         self.assertEqual(load.check.call_count, 2)
         with patch.object(benchmark, "snapshots_at", return_value=starts), patch.object(
             benchmark.time, "monotonic", side_effect=[0, 2]
@@ -493,27 +576,34 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                     layout, cluster, load, starts, 50, [1, 2, 3, 4], 3, 1, 1,
                 )
 
-    def test_pending_windows_capture_all_pending_and_preserve_headroom_option(self) -> None:
+    def test_pending_windows_cover_confirmation_pipeline_and_refill(self) -> None:
         for pending in (4, 6, 8):
             args = benchmark.parse_args(["--protocol", "goldfish", "--pending-blocks", str(pending)])
             _, sizes = benchmark.validate_args(args)
             for block_size in sizes:
                 with self.subTest(pending=pending, block_size=block_size):
                     batch_size = benchmark.transaction_batch_size(block_size, args.batch_size)
-                    capacity = max(block_size * args.pending_blocks, batch_size * 2)
+                    pool_blocks = benchmark.pending_pool_blocks(
+                        "goldfish", args.faults, args.sleep_bound,
+                        block_size, args.pending_blocks, batch_size,
+                    )
+                    capacity = block_size * pool_blocks
                     resources = tomllib.loads("\n".join(
-                        benchmark.resource_lines(capacity, args.pending_blocks, 4)
+                        benchmark.resource_lines(capacity, args.pending_blocks, 4, candidate_blocks=pool_blocks)
                     ))["resources"]
-                    self.assertEqual(capacity, block_size * pending)
-                    # A smaller default does not shrink capture or conflicting
-                    # alternatives; eight remains available for refill delays.
-                    self.assertEqual(resources["max_candidates_per_spend_key"], 8)
+                    self.assertEqual(capacity, block_size * (64 + pending))
                     self.assertGreaterEqual(
                         block_size * resources["max_candidates_per_spend_key"],
                         resources["max_pending_transactions"],
                     )
-                    if pending == 8:
-                        self.assertGreater(capacity - 3 * block_size - batch_size, block_size)
+                    # Before finalization releases an ancestor, its transactions
+                    # remain resident but cannot fill the next proposal.
+                    self.assertGreaterEqual(capacity - 64 * block_size - batch_size, block_size)
+
+        # Large explicit requests need two batches of refill room as well.
+        self.assertEqual(benchmark.pending_pool_blocks("guppy", 1, 0, 100, 8, 1000), 84)
+        with self.assertRaisesRegex(benchmark.BenchmarkError, "exceeds u32"):
+            benchmark.pending_pool_blocks("guppy", 1, 0, 100_000_000, 8, 100)
 
     def test_explicit_batch_size_must_fit_one_request(self) -> None:
         args = benchmark.parse_args(
@@ -542,7 +632,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(benchmark.BenchmarkError, "must divide"):
             benchmark.validate_args(args)
 
-    def test_pending_window_must_fit_the_candidate_window(self) -> None:
+    def test_pending_refill_headroom_is_bounded(self) -> None:
         for count in (2, 4, 8):
             benchmark.validate_args(benchmark.parse_args(["--pending-blocks", str(count)]))
         for count in (1, 9):
@@ -588,8 +678,33 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         self.assertTrue(row["valid"], row["invalid_reasons"])
         self.assertEqual(row["reference_node"], 2)
         self.assertEqual(row["throughput_tps"], 100.0)
+        self.assertEqual(row["reference_throughput_tps"], 100.0)
         self.assertEqual(row["latency_p95_ms"], 400.0)
         self.assertEqual(len(blocks), 2)
+
+    def test_summary_separates_even_node_median_from_reference_rate(self) -> None:
+        starts = [self.snapshot(0) for _ in range(5)]
+        ends, samples = [], []
+        for rate in (100, 10, 20, 40, 50):
+            end_ns = int(200 / rate * 1_000_000_000)
+            ends.append(self.snapshot(end_ns, sequence=2))
+            samples.append([
+                self.sample("a", 1, 0, end_ns // 3),
+                self.sample("b", 2, 0, 2 * end_ns // 3),
+            ])
+        for sample in samples[2]:
+            sample.update(locally_proposed=True, pending_transactions_at_proposal="100", latency_ns="400000000")
+        window = benchmark.Window(starts, ends, 0, 200, 20, 2)
+        row, blocks = benchmark.summarize(
+            "guppy", 1, 1, 100, 1, 800, 1, window, samples,
+            Mock(generated_transactions=1000, retry_rounds=0, capacity_waits=0),
+        )
+        self.assertTrue(row["valid"], row["invalid_reasons"])
+        self.assertEqual(row["throughput_tps"], 30.0)
+        self.assertEqual((row["reference_node"], row["reference_throughput_tps"]), (3, 20.0))
+        self.assertEqual((row["measurement_seconds"], row["committed_transactions"]), (10.0, 200))
+        self.assertEqual([block["proposer_node_id"] for block in blocks], [3, 3])
+        self.assertEqual(benchmark.aggregate([row])[0]["throughput_mean_tps"], 30.0)
 
     def test_summary_allows_one_guppy_outlier_when_n_minus_f_nodes_agree(self) -> None:
         starts = [self.snapshot(0) for _ in range(4)]
@@ -720,7 +835,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             benchmark.Window(starts, ends, 0, 200, 3.0, 3),
             samples, Mock(generated_transactions=1000, retry_rounds=0, capacity_waits=0),
         )
-        self.assertEqual(row["saturated_proposal_ratio"], 1.0)
+        self.assertAlmostEqual(row["saturated_proposal_ratio"], 2 / 3)
         self.assertAlmostEqual(row["full_block_ratio"], 2 / 3)
         self.assertFalse(row["valid"])
         self.assertIn("full-block ratio", row["invalid_reasons"])
