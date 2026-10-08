@@ -412,13 +412,33 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
             with patch.object(aws.platform, "system", return_value="Linux"), patch.object(
                 aws.platform, "machine", return_value="x86_64"
             ), patch.object(perf, "RELEASE", root), patch.object(aws.subprocess, "run") as compiler:
-                aws.build(argparse.Namespace(output=root / "build"))
+                aws.build(argparse.Namespace(output=root / "build", mode="performance"))
             compiler.assert_called_once()
             self.assertEqual(compiler.call_args.args[0], [
                 "cargo", "build", "-p", "guppy-node", "--release", "--features", "performance", "--locked", "--offline",
             ])
             self.assertEqual((root / "build/guppy-node").read_bytes(), b"node")
             self.assertEqual({path.name for path in (root / "build").iterdir()}, {"guppy-node", "build-1.txt"})
+
+    def test_debug_experiment_recompiles_and_launches_debug_nodes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "guppy-node").write_bytes(b"node")
+            args, remaining = aws.parse_args(["build", "--output", str(root / "build"), "--mode", "debug"])
+            self.assertEqual(remaining, [])
+            with patch.object(aws.platform, "system", return_value="Linux"), patch.object(
+                aws.platform, "machine", return_value="x86_64"
+            ), patch.object(perf, "RELEASE", root), patch.object(aws.subprocess, "run") as compiler:
+                aws.build(args)
+            self.assertIn("benchmark", compiler.call_args.args[0])
+            benchmark, _, _ = aws.parse_remote_benchmark(["--mode", "debug"], 5)
+            ssh = Mock()
+            layout = perf.Layout(root, ["http://node"], 8, [])
+            cluster = aws.RemoteCluster(layout, hosts(), ssh, mode=benchmark.mode)
+            cluster._launch_node((hosts()["nodes"][0], "test-unit"))
+            launch = ssh.script.call_args.args[1]
+            self.assertIn("--debug", launch)
+            self.assertNotIn("--performance", launch)
 
     def test_failed_linux_build_preserves_compiler_output(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -430,7 +450,7 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
                 aws.platform, "machine", return_value="x86_64"
             ), patch.object(aws.subprocess, "run", side_effect=compiler):
                 with self.assertRaisesRegex(perf.BenchmarkError, "build-1.txt"):
-                    aws.build(argparse.Namespace(output=output))
+                    aws.build(argparse.Namespace(output=output, mode="performance"))
             self.assertEqual((output / "build-1.txt").read_text(), "compiler diagnostic\n")
 
     def test_deployment_diagnostic_failure_preserves_install_error(self):
@@ -857,6 +877,7 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
             cluster = Mock()
             def exit_cluster(*unused):
                 self.assertTrue((root / "performance-samples.json").is_file())
+                self.assertEqual(read_json(root / "performance-samples.json")["mode"], "PERFORMANCE")
                 self.assertTrue((root / "chain-agreement.json").is_file())
             cluster_context = Mock()
             cluster_context.__enter__ = Mock(return_value=cluster)

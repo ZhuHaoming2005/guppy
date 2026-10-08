@@ -177,7 +177,10 @@ fn publication_guard_covers_wake_continuing_slots_and_parts_under_clock_skew() {
                     timer: types::TimerOperation::Schedule {timer_kind: 2, deadline_kind: types::DeadlineKind::Absolute, deadline_value_ms, ..}
                 }, ..} if *deadline_value_ms == release_at
             )));
-            assert!(proposals(&tick(&mut *source, release_at - 1)).is_empty());
+            assert_eq!(
+                proposals(&tick(&mut *source, release_at - 1)),
+                [] as [wire_payload::WirePayload; 0]
+            );
             let release = event(EngineEventBody::TransactionAvailable {
                 tx_id: TxId([1; 32]),
             });
@@ -260,7 +263,7 @@ fn full_declared_delay_proposal_remains_eligible_at_the_deadline() {
         height: 1,
     };
     let built = apply(&mut *source, proposal_ready(value.clone()), 1201);
-    assert!(proposals(&built).is_empty());
+    assert_eq!(proposals(&built), [] as [wire_payload::WirePayload; 0]);
     let publication = 1203;
     let proposal = proposals(&tick(&mut *source, publication)).pop().unwrap();
     let WirePayload::Propose(p) = &proposal else {

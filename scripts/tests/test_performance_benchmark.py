@@ -20,6 +20,52 @@ import performance_benchmark as runner
 
 class PerformanceBenchmarkTests(unittest.TestCase):
 
+    def test_aggregation_keeps_debug_and_performance_measurements_separate(self) -> None:
+        row = {
+            "protocol": "guppy", "faults": 1, "sleep_bound": 0, "block_size": 100,
+            "valid": True, "mode": "PERFORMANCE", "throughput_tps": 100,
+            "latency_mean_ms": 1000, "latency_boundary": "SLOT_START",
+            "latency_end_boundary": "AUTHORITATIVE_LEDGER_COMMIT_RETURNED",
+        }
+        results = benchmark.aggregate([row, row | {"mode": "DEBUG", "throughput_tps": 10}])
+        self.assertEqual({item["mode"]: item["throughput_mean_tps"] for item in results}, {
+            "PERFORMANCE": 100, "DEBUG": 10,
+        })
+        self.assertTrue(all(item["repeats"] == 1 for item in results))
+
+    def test_measurement_modes_recompile_the_selected_feature(self) -> None:
+        self.assertEqual(benchmark.parse_args([]).mode, "performance")
+        self.assertEqual(benchmark.parse_args(["--mode", "debug"]).mode, "debug")
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / "node"
+            binary.touch()
+            (binary.parent / "node-1").mkdir()
+            for mode, feature in (("performance", "performance"), ("debug", "benchmark")):
+                with self.subTest(mode=mode), patch.object(
+                    benchmark, "run_checked", side_effect=["", f"--{mode}\nBenchmark metrics endpoint: /performance/samples"]
+                ) as run:
+                    self.assertEqual(benchmark.performance_binary(False, binary, mode=mode), binary)
+                    self.assertEqual(run.call_args_list[0].args[0], [
+                        "cargo", "build", "-p", "guppy-node", "--release", "--features",
+                        feature, "--locked", "--offline",
+                    ])
+                with patch.object(benchmark, "run_checked", return_value="--performance" if mode == "debug" else "--debug"):
+                    with self.assertRaisesRegex(benchmark.BenchmarkError, "rebuild"):
+                        benchmark.performance_binary(True, binary, mode=mode)
+                with patch.object(benchmark, "run_checked", return_value=f"--{mode}"):
+                    with self.assertRaisesRegex(benchmark.BenchmarkError, "benchmark support"):
+                        benchmark.performance_binary(True, binary, mode=mode)
+                layout = benchmark.Layout(binary.parent, ["http://node"], 8, [])
+                process = Mock()
+                process.poll.return_value = None
+                with patch.object(benchmark.subprocess, "Popen", return_value=process) as launch, patch.object(
+                    benchmark, "snapshots_at", return_value=[{
+                        "ready": True, "clock": "PROCESS_MONOTONIC", "established_peer_count": "0",
+                    }]
+                ), benchmark.Cluster(layout, binary, mode=mode) as cluster:
+                    cluster.start(1)
+                    self.assertEqual(launch.call_args.args[0][-1], f"--{mode}")
+
     def test_run_case_prefills_headroom_without_filling_retention_capacity(self) -> None:
         for protocol in benchmark.PROTOCOLS:
             for pending_blocks in (2, 8):
@@ -363,7 +409,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         self.assertEqual(limits["guppy"]["100"]["max_certificate_signers"], 128)
         self.assertEqual(limits["goldfish"]["100"]["max_protocol_payload_bytes"], 4_194_304)
         self.assertEqual(limits["goldfish"]["16000"]["max_protocol_payload_bytes"], 10_056_192)
-        for difference in ("missing_limits", "changed_limits", "changed_batch", "changed_pool", "changed_binary"):
+        for difference in ("missing_limits", "changed_limits", "changed_batch", "changed_pool", "changed_mode", "changed_binary"):
             with self.subTest(difference=difference):
                 changed = json.loads(serialized)
                 configuration = changed["configuration"]
@@ -377,6 +423,8 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                     configuration["effective_batch_sizes"]["100"] = 99
                 elif difference == "changed_pool":
                     configuration["pending_pool_blocks"]["guppy"]["100"] = 8
+                elif difference == "changed_mode":
+                    configuration["mode"] = "debug"
                 else:
                     changed["environment"]["node_binary_sha256"] = "different-binary"
                 with self.assertRaisesRegex(benchmark.BenchmarkError, "does not match"):
@@ -704,7 +752,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         self.assertEqual((row["reference_node"], row["reference_throughput_tps"]), (3, 20.0))
         self.assertEqual((row["measurement_seconds"], row["committed_transactions"]), (10.0, 200))
         self.assertEqual([block["proposer_node_id"] for block in blocks], [3, 3])
-        self.assertEqual(benchmark.aggregate([row])[0]["throughput_mean_tps"], 30.0)
+        self.assertEqual(benchmark.aggregate([row | {"mode": "PERFORMANCE"}])[0]["throughput_mean_tps"], 30.0)
 
     def test_summary_allows_one_guppy_outlier_when_n_minus_f_nodes_agree(self) -> None:
         starts = [self.snapshot(0) for _ in range(4)]
@@ -755,7 +803,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         self.assertTrue(row["valid"], row["invalid_reasons"])
         self.assertEqual(row["latency_boundary"], "SLOT_START")
         self.assertEqual([block["latency_ms"] for block in blocks], [520.0, 1520.0])
-        self.assertEqual(benchmark.aggregate([row])[0]["latency_mean_ms"], 1020.0)
+        self.assertEqual(benchmark.aggregate([row | {"mode": "PERFORMANCE"}])[0]["latency_mean_ms"], 1020.0)
         goldfish_samples = [[dict(sample) for sample in node] for node in samples]
         for sample in goldfish_samples[1]:
             sample["latency_ns"] = "400000000"

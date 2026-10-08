@@ -38,7 +38,10 @@ fn virtual_network_orders_duplicates_and_retains_partitions() {
     let first = network.send(NodeId(1), NodeId(2), 10, "a").unwrap();
     network.duplicate(first, 5).unwrap();
     network.partition(NodeId(1), NodeId(2));
-    assert!(network.advance_to(20).unwrap().is_empty());
+    assert_eq!(
+        network.advance_to(20).unwrap(),
+        [] as [runtime::ScheduledEnvelope<&str>; 0]
+    );
     assert_eq!(network.queued(), 2);
     network.heal(NodeId(1), NodeId(2));
     let delivered = network.advance_to(20).unwrap();

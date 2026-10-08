@@ -58,8 +58,8 @@ fn probe(
     if workers == 0 || repeats == 0 {
         return Err("workers and repeats must be positive".into());
     }
-    if !(2..=8).contains(&pending_blocks) || parent_nonce >= pending_blocks {
-        return Err("pending blocks must be in 2..=8 and exceed the parent nonce".into());
+    if pending_blocks < 2 || parent_nonce >= pending_blocks {
+        return Err("pending blocks must be at least 2 and exceed the parent nonce".into());
     }
     let config = ExecutionConfig {
         chain_id: ChainId([0x11; 32]),
@@ -98,7 +98,10 @@ fn probe(
     let ring = std::env::var_os("PROPOSAL_COST_RING").is_some();
     // Match the benchmark's pending window of 250-byte self-transfers.
     // Key generation, signing and admission verification are outside the timer.
-    let verifier = BatchVerifier::new(workers, size as usize * usize::try_from(pending_blocks)?);
+    let capacity = (size as usize)
+        .checked_mul(usize::try_from(pending_blocks)?)
+        .ok_or("candidate capacity overflow")?;
+    let verifier = BatchVerifier::new(workers, capacity);
     let mut candidates = Vec::new();
     for nonce in 0..pending_blocks {
         let transactions = keys

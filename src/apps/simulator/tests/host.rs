@@ -161,5 +161,5 @@ fn rejected_turn_fail_stops_without_processing_later_inputs() {
     assert!(host.drive(&mut ports, 1).is_err());
     assert!(host.enqueue(event(1), event_timing()).is_err());
     assert_eq!(host.engine().status().current_view, Some(0));
-    assert!(ports.order.is_empty());
+    assert_eq!(ports.order, [] as [&str; 0]);
 }

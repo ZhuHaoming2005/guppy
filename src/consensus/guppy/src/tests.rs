@@ -232,13 +232,13 @@ fn host_factory_requires_identity_timing_and_genesis_only_process_start() {
             &mut |_, _| true,
         )
         .unwrap();
-    assert!(
+    assert_eq!(
         engine
             .on_event_with_timing(tick, timing(1300), &mut |_, _| true)
             .unwrap()
             .unwrap()
-            .action_intents
-            .is_empty()
+            .action_intents,
+        [] as [consensus_api::EngineActionIntent; 0]
     );
     assert_eq!(engine.status().current_view, Some(1));
 }
@@ -411,7 +411,10 @@ fn wake_dependency_backlog_and_retries_are_bounded_without_losing_targets() {
             )
             .unwrap()
             .unwrap();
-        assert!(transition.action_intents.is_empty());
+        assert_eq!(
+            transition.action_intents,
+            [] as [consensus_api::EngineActionIntent; 0]
+        );
     }
     engine
         .on_event_with_timing(
@@ -516,7 +519,7 @@ fn simulator_drives_real_engine_at_absolute_slot_boundary() {
             _: u64,
             delta: &consensus_api::StableDelta,
         ) -> Result<(), consensus_api::EngineError> {
-            assert!(delta.operations.is_empty());
+            assert_eq!(delta.operations, [] as [consensus_api::StableKvOp; 0]);
             Ok(())
         }
         fn publish_content(

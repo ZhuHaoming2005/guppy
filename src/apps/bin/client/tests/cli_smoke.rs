@@ -83,11 +83,11 @@ fn client_queries_fall_back_when_log_paths_are_unavailable() {
     assert!(warning.contains("continuing with stderr logging only"));
 
     let writable = directory.join("writable");
-    assert!(query(&writable).is_empty());
+    assert_eq!(query(&writable), "");
     let log_file = writable.join("logs/client.log");
     assert!(log_file.is_file());
     fs::write(&log_file, "existing diagnostic\n").expect("existing log content");
-    assert!(query(&writable).is_empty());
+    assert_eq!(query(&writable), "");
     assert_eq!(
         fs::read_to_string(log_file).expect("client log"),
         "existing diagnostic\n"

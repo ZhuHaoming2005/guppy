@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use std::time::Instant;
 
 use crate::{
@@ -82,7 +82,7 @@ use send::{SendWorkerContext, send_loop, send_resident_capacity};
 use sync::{SyncWorkerContext, sync_loop};
 use work::spawn_local_work_workers;
 
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use crate::performance::{CommittedBlockMeasurement, PerformanceMetrics};
 
 const COORDINATOR_QUEUE_CAPACITY: usize = 64;
@@ -434,11 +434,11 @@ impl ConsensusFailureContext {
                 tracing::debug!(target: "dataplane::runtime", lane, %error, "consensus worker stopped with its lifecycle");
                 return;
             }
-            tracing::error!(target: "dataplane::runtime", lane, %error, "consensus worker failed closed");
             self.failed.store(true, Ordering::Release);
             self.coordinator.set_lifecycle(Lifecycle::ShuttingDown);
             self.fatal.trip();
             self.coordinator.ledger.stop_storage_retries();
+            tracing::error!(target: "dataplane::runtime", lane, ?error, "consensus worker failed closed");
         }
         let _ = tokio::time::timeout(CONSENSUS_STOP_TIMEOUT, self.host.shutdown()).await;
     }
@@ -611,7 +611,7 @@ struct ConsensusAssembly {
     resources: ResourceLimits,
     protocol_state_journal: Arc<dyn ProtocolStateJournal>,
     absolute_timing: Option<Arc<dyn AbsoluteTiming>>,
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     performance_metrics: Arc<PerformanceMetrics>,
     p2p: P2pHandle,
 }
@@ -643,7 +643,7 @@ impl ValidatorRuntime {
         data_dir: &std::path::Path,
         resources: &ResourceLimits,
         absolute_timing: Option<Arc<dyn AbsoluteTiming>>,
-        #[cfg(feature = "performance")] performance_metrics: Arc<PerformanceMetrics>,
+        #[cfg(feature = "benchmark")] performance_metrics: Arc<PerformanceMetrics>,
         p2p: P2pHandle,
         protocol: ProtocolBindings,
     ) -> Result<Self> {
@@ -678,7 +678,7 @@ impl ValidatorRuntime {
             data_dir,
             resources,
             Arc::clone(&fatal),
-            #[cfg(feature = "performance")]
+            #[cfg(feature = "benchmark")]
             Arc::clone(&performance_metrics),
             Arc::clone(&verifier),
         )?;
@@ -709,7 +709,7 @@ impl ValidatorRuntime {
             resources: resources.clone(),
             protocol_state_journal: Arc::clone(&protocol_state_journal),
             absolute_timing: absolute_timing.clone(),
-            #[cfg(feature = "performance")]
+            #[cfg(feature = "benchmark")]
             performance_metrics: Arc::clone(&performance_metrics),
             p2p: p2p.clone(),
         };
@@ -1041,7 +1041,7 @@ impl ValidatorRuntime {
         self.p2p.established_peer_count()
     }
 
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     #[must_use]
     pub fn pending_transactions(&self) -> usize {
         self.coordinator.pending_transactions()
@@ -1452,7 +1452,7 @@ async fn start_consensus(
         resources,
         protocol_state_journal: journal,
         absolute_timing,
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         performance_metrics,
         p2p,
     } = assembly;
@@ -1471,14 +1471,7 @@ async fn start_consensus(
     let mut runtime_context = EngineRuntimeContext::new(boot_id, absolute_schedule);
     runtime_context.durable_storage = !mode.memory_only();
     runtime_context.proposal_pace_ms = host_mode(mode).proposal_pace_ms();
-    #[cfg(not(feature = "performance"))]
-    {
-        runtime_context.inspect_full_state = matches!(mode, NodeRunMode::Debug);
-    }
-    #[cfg(feature = "performance")]
-    {
-        runtime_context.inspect_full_state = false;
-    }
+    runtime_context.inspect_full_state = mode.is_debug();
     let factory = Arc::clone(&protocol.factory);
     let verifier = factory.verifier_bundle();
     let descriptor = verifier.descriptor().clone();
@@ -1573,7 +1566,7 @@ async fn start_consensus(
     )
     .await?;
     let engine = factory.create(runtime_context, bootstrap)?;
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     let engine = {
         let mut engine = engine;
         let local_confirmation = engine.observe_local_confirmation(performance_metrics.clone());
@@ -1647,7 +1640,7 @@ async fn start_consensus(
             Arc::clone(&genesis),
             absolute_timing,
             boot_id,
-            #[cfg(feature = "performance")]
+            #[cfg(feature = "benchmark")]
             performance_metrics,
             p2p,
             node_id,
@@ -1736,7 +1729,7 @@ fn spawn_lane_workers(
     genesis: Arc<GenesisContext>,
     absolute_timing: Option<Arc<dyn AbsoluteTiming>>,
     boot_id: types::BootId,
-    #[cfg(feature = "performance")] performance_metrics: Arc<PerformanceMetrics>,
+    #[cfg(feature = "benchmark")] performance_metrics: Arc<PerformanceMetrics>,
     p2p: P2pHandle,
     local_node_id: NodeId,
     failure: &ConsensusFailureContext,
@@ -1754,7 +1747,7 @@ fn spawn_lane_workers(
         timer,
         delivery,
     } = lanes;
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     let (send, send_drain) = spool_send_lane(
         send,
         send_spool_capacity,
@@ -1763,7 +1756,7 @@ fn spawn_lane_workers(
         absolute_timing.clone(),
         failure.clone(),
     );
-    #[cfg(not(feature = "performance"))]
+    #[cfg(not(feature = "benchmark"))]
     let (send, send_drain) = spool_lane(send, send_spool_capacity, "send-spool", failure.clone());
     let (local_work, local_work_drain) = spool_lane(
         local_work,
@@ -1891,7 +1884,7 @@ fn spool_lane<T: Send + 'static>(
     (receiver, task)
 }
 
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 fn spool_send_lane(
     source: tokio::sync::mpsc::Receiver<SendPeerTask>,
     capacity: usize,

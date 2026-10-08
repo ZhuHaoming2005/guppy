@@ -49,6 +49,7 @@ impl CoordinatorHandle {
         supplied_bytes: Option<Arc<[u8]>>,
         available: &mut bool,
     ) -> Result<BlockValidationResult> {
+        let started = self.mode.is_debug().then(std::time::Instant::now);
         let lifecycle_generation = ticket.lifecycle_generation;
         // Preparation is registered before protocol dispatch. Keep validation
         // available while joining it instead of fetching content already here.
@@ -120,6 +121,8 @@ impl CoordinatorHandle {
             host.validation_availability(ticket, true).await?;
             *available = true;
         }
+        let prepare_us = started.map_or(0, |at| at.elapsed().as_micros());
+        let execution_started = started.map(|_| std::time::Instant::now());
         let execution_parent = parent.clone();
         let execution_value = value.clone();
         let executed =
@@ -164,6 +167,12 @@ impl CoordinatorHandle {
                 }
             })
             .await??;
+        if started.is_some() {
+            tracing::debug!(target: "debug_diagnostics", event = "validation_stages",
+            block_id = ?value.block_id, height = value.height,
+            prepare_us = %prepare_us, execution_us = %execution_started.map_or(0, |at| at.elapsed().as_micros()),
+            total_us = %started.map_or(0, |at| at.elapsed().as_micros()), valid = executed.is_some());
+        }
         let Some(executed) = executed else {
             return Ok(BlockValidationResult::Invalid);
         };

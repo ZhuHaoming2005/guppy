@@ -289,6 +289,65 @@ impl Network {
 }
 
 #[test]
+fn missed_even_proposals_after_finalization_fail_closed() {
+    // Diagnostic reproduction outside the synchronous processing assumption,
+    // not evidence of a safety violation within that assumption.
+    let mut net = Network::new(4, 1, 64);
+    for slot in 1..=3 {
+        net.enter(slot);
+        net.vote(slot, 4);
+    }
+    let finalized = net.replicas[0].finalized_head();
+    assert_ne!(finalized, net.genesis);
+
+    // Model one whole round of proposal work missing its deadline. All nodes
+    // stay awake and run the voting handler; no Byzantine votes are injected.
+    net.now = net.params.boundary(4).unwrap();
+    let mut out = Vec::new();
+    for (i, replica) in net.replicas.iter_mut().enumerate() {
+        let effects = replica
+            .apply(
+                net.now,
+                Event::Slot {
+                    slot: 4,
+                    ingress_complete: true,
+                },
+            )
+            .unwrap();
+        out.extend(
+            effects
+                .into_iter()
+                .filter(|e| !matches!(e, Effect::Build { .. }))
+                .map(|e| (i, e)),
+        );
+    }
+    net.pump(out);
+    net.vote(4, 4);
+    assert!(
+        !net.effects
+            .iter()
+            .any(|(_, e)| matches!(e, Effect::Broadcast(Payload::Vote(v)) if v.slot == 4))
+    );
+
+    net.enter(5);
+    net.vote(5, 4);
+    assert_eq!(net.replicas[0].ghost(4), net.genesis);
+    net.enter(6);
+    let winner = net.replicas[0].unique_winner(6).unwrap();
+    assert!(!net.replicas[0].extends(finalized, winner));
+    // Timely honest votes resume, but certify the branch produced after the gap.
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| net.vote(6, 4)))
+        .expect_err("conflicting finalization must fail closed");
+    let message = failure.downcast_ref::<String>().unwrap();
+    assert!(
+        message.contains("Guppy finalized conflicting protocol branches"),
+        "{message}"
+    );
+    assert!(net.replicas[0].extends(finalized, net.replicas[0].finalized_head()));
+    assert!(!net.replicas[0].is_finalized(winner));
+}
+
+#[test]
 fn even_fast_finality_and_odd_ready_finality_follow_distinct_rules() {
     let mut net = Network::new(4, 1, 50);
     net.enter(1);
@@ -703,7 +762,7 @@ fn children_and_votes_wait_for_verified_parents_without_blocking_other_handlers(
     )
     .unwrap();
     for payload in [Payload::Block(child), Payload::Vote(vote)] {
-        assert!(
+        assert_eq!(
             p.apply(
                 net.now,
                 Event::Receive {
@@ -711,8 +770,8 @@ fn children_and_votes_wait_for_verified_parents_without_blocking_other_handlers(
                     arrival_ms: net.now
                 }
             )
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+            [] as [consensus_guppy::Effect; 0]
         );
     }
     assert_eq!(

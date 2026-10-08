@@ -18,7 +18,7 @@ use super::{
     admission_input_charge, anyhow, bail, checkpoint_snapshot_object, ensure,
     materialize_block_sync_objects, peer_input_charge, prepare_finalization, prepare_peer_blocks,
 };
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use super::{CommittedBlockMeasurement, Instant};
 use super::{ParentReplayCapture, ParentReplayResult, block_value};
 
@@ -70,7 +70,7 @@ impl CoordinatorHandle {
             .await
     }
 
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     pub(in crate::runtime) fn pending_transactions(&self) -> usize {
         self.pending_count.load(Ordering::Relaxed)
     }
@@ -157,7 +157,7 @@ impl CoordinatorHandle {
 struct LedgerFinalization {
     batch: FinalizedBatch,
     update: FinalizationUpdate,
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     measured_blocks: Vec<CommittedBlockMeasurement>,
 }
 

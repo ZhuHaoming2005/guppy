@@ -108,6 +108,7 @@ struct PendingTurn {
 /// Process restart does not restore private protocol state.
 #[derive(Clone, Debug)]
 pub struct Protocol {
+    pub(crate) debug_diagnostics: bool,
     params: Params,
     authentication: Arc<Authentication>,
     key: crypto::ThresholdSecretShare,
@@ -138,6 +139,9 @@ pub struct Protocol {
     finalized_head: Hash32,
     canonical: Arc<[Hash32]>,
     build: Option<(u64, Hash32, Arc<[Vote]>)>,
+    finalized_counts: [u64; 3],
+    late_builds: u64,
+    automatic_sleeps: u64,
 }
 
 impl Protocol {
@@ -159,6 +163,7 @@ impl Protocol {
             return Err(input("invalid Guppy genesis"));
         }
         Ok(Self {
+            debug_diagnostics: false,
             quorum: usize::try_from(Params::quorum(n, f)).map_err(input)?,
             params,
             authentication,
@@ -189,6 +194,9 @@ impl Protocol {
             finalized_head: genesis,
             canonical: Arc::from([genesis]),
             build: None,
+            finalized_counts: [0; 3],
+            late_builds: 0,
+            automatic_sleeps: 0,
         })
     }
 
@@ -380,6 +388,38 @@ impl Protocol {
         Ok(())
     }
 
+    pub(crate) fn record_automatic_sleep(&mut self) {
+        if !self.debug_diagnostics {
+            return;
+        }
+        self.automatic_sleeps = self.automatic_sleeps.saturating_add(1);
+        self.log_slot("automatic_sleep");
+    }
+
+    pub(crate) fn log_slot(&self, event: &'static str) {
+        if !self.debug_diagnostics
+            || !tracing::enabled!(target: "debug_diagnostics", tracing::Level::DEBUG)
+        {
+            return;
+        }
+        let mut votes_by_target = BTreeMap::<Hash32, usize>::new();
+        for ((_, _, target), _) in self.votes.range(
+            (self.slot, NodeId(0), Hash32::ZERO)..=(self.slot, NodeId(u32::MAX), Hash32([255; 32])),
+        ) {
+            *votes_by_target.entry(*target).or_default() += 1;
+        }
+        tracing::debug!(target: "debug_diagnostics", event, node = self.local.0,
+            slot = self.slot, now_ms = self.now, awake = self.awake,
+            eligible_proposals = self.eligible.get(&self.slot).map_or(0, CandidateMap::len),
+            voted = self.voted.contains(&self.slot), ?votes_by_target, quorum = self.quorum,
+            waiting_blocks = self.waiting_blocks.len(), waiting_messages = self.waiting_messages.len(),
+            ingress_pending = self.ingress_pending(), pending_turn = ?self.pending_turn,
+            finalized_head = ?self.finalized_head,
+            depth_finalized = self.finalized_counts[0], even_finalized = self.finalized_counts[1],
+            ready_finalized = self.finalized_counts[2], late_builds = self.late_builds,
+            automatic_sleeps = self.automatic_sleeps);
+    }
+
     fn boundary(&self, slot: u64) -> Result<u64, EngineError> {
         self.params
             .boundary(slot)
@@ -417,6 +457,7 @@ impl Protocol {
                 "Guppy slot entry requires its exact boundary; wake only at odd slots",
             ));
         }
+        self.log_slot("slot_end");
         self.awake = true;
         self.slot = if waking { slot } else { slot - 1 };
         self.pending_turn = Some(PendingTurn {
@@ -568,6 +609,12 @@ impl Protocol {
         }
         self.build = None;
         if self.now > self.deadline(slot)? {
+            if self.debug_diagnostics {
+                self.late_builds = self.late_builds.saturating_add(1);
+                tracing::debug!(target: "debug_diagnostics", event = "late_build",
+                node = self.local.0, slot, now_ms = self.now,
+                deadline_ms = self.deadline(slot)?, late_builds = self.late_builds);
+            }
             return Ok(());
         }
         let block = self
@@ -928,13 +975,32 @@ impl Protocol {
             return Ok(());
         }
         if !self.extends(self.finalized_head, head) {
-            return Err(EngineError::SafetyInvariant(
-                "Guppy finalized conflicting protocol branches".into(),
-            ));
+            let old_chain = self.chain(self.finalized_head);
+            let new_chain = self.chain(head);
+            let common_ancestor = old_chain
+                .iter()
+                .zip(&new_chain)
+                .take_while(|(old, new)| old == new)
+                .last()
+                .map_or(self.genesis, |(id, _)| *id);
+            self.log_slot("conflicting_finalization");
+            return Err(EngineError::SafetyInvariant(format!(
+                "Guppy finalized conflicting protocol branches: slot={} rule={rule:?} old_head={:?} new_head={head:?} common_ancestor={common_ancestor:?}",
+                self.slot, self.finalized_head,
+            )));
         }
         for id in self.chain(head) {
             if self.finalized.insert(id).is_none() {
                 let block = self.buffer[&id].clone();
+                if self.debug_diagnostics {
+                    let counter = match rule {
+                        FinalizationRule::Depth => 0,
+                        FinalizationRule::EvenCertificate => 1,
+                        FinalizationRule::ReadyMajority => 2,
+                    };
+                    self.finalized_counts[counter] =
+                        self.finalized_counts[counter].saturating_add(1);
+                }
                 out.push(Effect::Finalize { id, block, rule });
             }
         }
@@ -988,6 +1054,10 @@ impl Protocol {
             })
             .cloned();
         let Some(proposal) = selected else {
+            if self.debug_diagnostics {
+                tracing::debug!(target: "debug_diagnostics", event = "vote_skipped",
+                node = self.local.0, slot, reason = "no_eligible_winner");
+            }
             return Ok(());
         };
         let head = if slot.is_multiple_of(2) {
@@ -1003,6 +1073,10 @@ impl Protocol {
         } else {
             let head = self.fork_choice(slot - 1, out)?;
             if self.block_slot(head) != Some(slot - 1) || !self.certified(slot - 1, head) {
+                if self.debug_diagnostics {
+                    tracing::debug!(target: "debug_diagnostics", event = "vote_skipped",
+                    node = self.local.0, slot, ?head, reason = "previous_slot_not_certified");
+                }
                 return Ok(());
             }
             head

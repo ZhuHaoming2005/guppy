@@ -20,6 +20,7 @@ impl CoordinatorHandle {
     ) -> Result<ProposalResult> {
         let this = self.clone();
         tokio::spawn(async move {
+            let started = this.mode.is_debug().then(std::time::Instant::now);
             let capture = async || {
                 this.call_async(false, |reply| CoordinatorCommand::CaptureProposal {
                     lifecycle_generation,
@@ -46,11 +47,22 @@ impl CoordinatorHandle {
             } else {
                 None
             };
+            let capture_us = started.map_or(0, |at| at.elapsed().as_micros());
             let cpu = this.clone();
+            let execution_started = started.map(|_| std::time::Instant::now());
             let prepared =
                 tokio::task::spawn_blocking(move || cpu.materialize_proposal(plan, || {}))
                     .await??;
-            this.install_proposal(host.as_ref(), prepared).await
+            let execution_us = execution_started.map_or(0, |at| at.elapsed().as_micros());
+            let install_started = started.map(|_| std::time::Instant::now());
+            let result = this.install_proposal(host.as_ref(), prepared).await;
+            if started.is_some() {
+                tracing::debug!(target: "debug_diagnostics", event = "proposal_stages",
+                target_height, ?parent_block_id, capture_us = %capture_us,
+                execution_us = %execution_us, install_us = %install_started.map_or(0, |at| at.elapsed().as_micros()),
+                total_us = %started.map_or(0, |at| at.elapsed().as_micros()));
+            }
+            result
         })
         .await?
     }

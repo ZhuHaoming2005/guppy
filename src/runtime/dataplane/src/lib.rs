@@ -6,7 +6,7 @@
 
 pub mod config;
 pub mod peers;
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 pub mod performance;
 pub mod runtime;
 

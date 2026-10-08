@@ -23,7 +23,7 @@ fn dealer_cli_generates_private_shares_and_refuses_overwrite() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(result.stdout.is_empty());
+    assert_eq!(result.stdout, [] as [u8; 0]);
     let public: serde_json::Value =
         serde_json::from_slice(&fs::read(path.join("public.json")).unwrap()).unwrap();
     let keys = crypto::ThresholdPublicKeys::from_bytes(

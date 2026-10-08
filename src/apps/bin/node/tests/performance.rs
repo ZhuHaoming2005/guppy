@@ -1,4 +1,4 @@
-#![cfg(feature = "performance")]
+#![cfg(feature = "benchmark")]
 
 // Reuse the production collector/router module so this contract test cannot
 // drift from the route merged by the composition root.

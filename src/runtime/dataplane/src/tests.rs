@@ -69,7 +69,7 @@ fn admission_is_atomic_bounded_and_duplicate_first() {
     assert!(pool.get_prepared(&selected_id).is_none());
 }
 
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 #[test]
 fn performance_pending_count_tracks_actual_pool_mutations() {
     use std::sync::atomic::Ordering;
@@ -103,7 +103,7 @@ fn performance_pending_count_tracks_actual_pool_mutations() {
     check(&pool, 1);
     assert_eq!(pool.remove_ids(&[remove_id]), 0);
     check(&pool, 1);
-    assert!(pool.retire_expired(9).is_empty());
+    assert_eq!(pool.retire_expired(9), [] as [types::TxId; 0]);
     check(&pool, 1);
     assert_eq!(pool.retire_expired(10).len(), 1);
     check(&pool, 0);
@@ -130,7 +130,7 @@ fn admission_retires_only_named_senders_below_nonce() {
     assert_eq!(retired.len(), 1);
     assert_eq!(pool.len(), 2);
     let retired = pool.retire_consumed_senders([(Address32([0xff; 32]), Nonce(8))]);
-    assert!(retired.is_empty());
+    assert_eq!(retired, [] as [types::TxId; 0]);
     assert_eq!(pool.len(), 2);
 }
 
@@ -170,9 +170,9 @@ fn sender_nonce_index_keeps_future_candidates_and_tracks_every_removal() {
         .collect::<Vec<_>>();
     admit(&mut pool, &encoded).unwrap();
     assert_eq!(pool.len(), encoded.len());
-    assert!(
-        pool.retire_consumed_senders([(sender, Nonce::ZERO)])
-            .is_empty()
+    assert_eq!(
+        pool.retire_consumed_senders([(sender, Nonce::ZERO)]),
+        [] as [types::TxId; 0]
     );
 
     let expected = originals[..2]
@@ -186,9 +186,9 @@ fn sender_nonce_index_keeps_future_candidates_and_tracks_every_removal() {
             .collect::<BTreeSet<_>>(),
         expected
     );
-    assert!(
-        pool.retire_consumed_senders([(sender, Nonce(2))])
-            .is_empty()
+    assert_eq!(
+        pool.retire_consumed_senders([(sender, Nonce(2))]),
+        [] as [types::TxId; 0]
     );
     let expected = [
         transaction_id(&originals[2]).unwrap(),
@@ -222,13 +222,13 @@ fn sender_nonce_index_keeps_future_candidates_and_tracks_every_removal() {
     let selected_id = pool.iter_prepared().next().unwrap().tx_id();
     assert_eq!(pool.remove_ids(&[selected_id]), 1);
     assert_eq!(pool.retire_expired(10).len(), 1);
-    assert!(
-        pool.retire_consumed_senders([(sender, Nonce(u64::MAX)), (other_sender, Nonce(u64::MAX))])
-            .is_empty()
+    assert_eq!(
+        pool.retire_consumed_senders([(sender, Nonce(u64::MAX)), (other_sender, Nonce(u64::MAX))]),
+        [] as [types::TxId; 0]
     );
     assert_eq!(pool.len(), 0);
     assert_eq!(pool.resident_bytes(), 0);
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     assert_eq!(
         pool.pending_count()
             .load(std::sync::atomic::Ordering::Relaxed),
@@ -293,7 +293,7 @@ fn restart_retention_keeps_ancestor_bodies_without_execution_or_rewrites() {
         indexed.committed(RestartReferences::new(), &update);
         let release = RestartReferences::from([(b"lock".to_vec(), None)]);
         let update = indexed.plan(&release, &graph, 0);
-        assert!(update.inserted.is_empty());
+        assert_eq!(update.inserted, [] as [store::ProtocolBlock; 0]);
         assert_eq!(
             update.removed.into_iter().collect::<BTreeSet<_>>(),
             BTreeSet::from([first_id, second_id])
@@ -301,11 +301,9 @@ fn restart_retention_keeps_ancestor_bodies_without_execution_or_rewrites() {
     }
     let empty = RestartBlocks::default();
     assert_eq!(empty.roots(&graph).count(), 0);
-    assert!(
-        empty
-            .plan(&RestartReferences::new(), &graph, 0)
-            .inserted
-            .is_empty()
+    assert_eq!(
+        empty.plan(&RestartReferences::new(), &graph, 0).inserted,
+        [] as [store::ProtocolBlock; 0]
     );
     let mut retention = RestartBlocks::default();
     let changes = RestartReferences::from([(b"lock".to_vec(), Some(vec![second_id]))]);
@@ -646,7 +644,7 @@ fn finalized_height_retires_expired_transactions_and_releases_all_capacity() {
         .map(|item| item.tx_id)
         .collect::<BTreeSet<_>>();
 
-    assert!(pool.retire_expired(9).is_empty());
+    assert_eq!(pool.retire_expired(9), [] as [types::TxId; 0]);
     let retired = pool.retire_expired(10).into_iter().collect::<BTreeSet<_>>();
     assert_eq!(retired, expected);
     assert!(pool.is_empty());

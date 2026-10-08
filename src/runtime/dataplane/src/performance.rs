@@ -967,7 +967,7 @@ mod tests {
         drop(state);
 
         let snapshot = metrics.snapshot(u64::MAX, PERFORMANCE_QUERY_LIMIT, 0, true, None);
-        assert!(snapshot.samples.is_empty());
+        assert_eq!(snapshot.samples, [] as [PerformanceBlockSample; 0]);
         assert!(!snapshot.has_more);
     }
 

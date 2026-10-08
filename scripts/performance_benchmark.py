@@ -17,7 +17,7 @@ def main(arguments: list[str] | None = None) -> int:
     protocols, sizes = perf.validate_args(args)
     configuration = perf.benchmark_configuration(args, protocols, sizes)
     perf.validate_manifests()
-    binary = perf.performance_binary(args.skip_build, args.node_binary)
+    binary = perf.performance_binary(args.skip_build, args.node_binary, mode=args.mode)
     binary_sha256 = file_sha256(binary)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = (args.resume or args.output or perf.ROOT / "out" / timestamp).resolve()

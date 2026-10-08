@@ -10,6 +10,30 @@ use super::{
 use crate::ContentInsertError;
 use crate::peers::ProtocolSendReservation;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Default)]
+struct SendDiagnostics {
+    attempts: AtomicU64,
+    payload_bytes: AtomicU64,
+    sidecar_bytes: AtomicU64,
+    suppressed_sidecar_bytes: AtomicU64,
+    capacity_waits: AtomicU64,
+    remote_retries: AtomicU64,
+}
+
+impl SendDiagnostics {
+    fn report(&self, node: NodeId) {
+        tracing::debug!(target: "debug_diagnostics", event = "protocol_send_totals", node = node.0,
+            action_attempts = self.attempts.load(Ordering::Relaxed),
+            logical_payload_bytes = self.payload_bytes.load(Ordering::Relaxed),
+            logical_sidecar_bytes = self.sidecar_bytes.load(Ordering::Relaxed),
+            suppressed_sidecar_bytes = self.suppressed_sidecar_bytes.load(Ordering::Relaxed),
+            capacity_waits = self.capacity_waits.load(Ordering::Relaxed),
+            remote_retries = self.remote_retries.load(Ordering::Relaxed));
+    }
+}
+
 #[derive(Clone)]
 struct PreparedSend {
     canonical: runtime_transport::CanonicalProtocolSend,
@@ -42,6 +66,19 @@ pub(super) async fn send_loop(
     transport_active_capacity: usize,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
+    let diagnostics = context
+        .coordinator
+        .mode
+        .is_debug()
+        .then(|| Arc::new(SendDiagnostics::default()));
+    let mut report = diagnostics.as_ref().map(|_| {
+        let mut timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+        );
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        timer
+    });
     let mut prepared: Option<PreparedSend> = None;
     let sidecar_pushes = Arc::new(std::sync::Mutex::new(SidecarPushes::new(capacity)));
     let mut queue: PeerSendQueue<(SendPeerTask, PreparedSend)> = PeerSendQueue::new(
@@ -84,6 +121,7 @@ pub(super) async fn send_loop(
                         Err(error) => return Err(error.into()),
                     }
                 };
+                let diagnostics = diagnostics.clone();
                 let sidecar_pushes = Arc::clone(&sidecar_pushes);
                 let context = context.clone();
                 let mut shutdown = worker_shutdown.subscribe();
@@ -99,13 +137,14 @@ pub(super) async fn send_loop(
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert((task.context.ticket.lifecycle_generation, peer, sidecar.object_ref.object_id));
                         if first { send } else {
+                            if let Some(diagnostics) = &diagnostics { diagnostics.suppressed_sidecar_bytes.fetch_add(sidecar.canonical_bytes.len() as u64, Ordering::Relaxed); }
                             send.without_sidecar()
                         }
                     } else { send };
                     (
                         peer,
                         control,
-                        send_one(context, task, send, reservation, shutdown).await,
+                        send_one(context, task, send, reservation, shutdown, diagnostics).await,
                     )
                 });
             }
@@ -114,6 +153,9 @@ pub(super) async fn send_loop(
             }
             tokio::select! {
                 _ = &mut shutdown => return Ok(()),
+                _ = async { report.as_mut().expect("Debug SEND timer").tick().await }, if report.is_some() => {
+                    diagnostics.as_ref().expect("Debug SEND counters").report(context.local_node_id);
+                },
                 finished = workers.join_next(), if !workers.is_empty() => {
                     let (peer, control, result) = finished.expect("active send worker")?;
                     queue.complete(peer, control);
@@ -134,6 +176,7 @@ pub(super) async fn send_loop(
                         || core.consensus_position.position_kind == types::ConsensusPositionKind::Control
                         || codec.codec().is_priority_payload(core.payload_kind);
                     if !queue.can_accept(task.recipient, control) {
+                        if let Some(diagnostics) = &diagnostics { diagnostics.capacity_waits.fetch_add(1, Ordering::Relaxed); }
                         // Keep a disconnected peer within its resident share. The
                         // exact engine outbox retains this SEND for bounded retry.
                         context.host.complete_with_backpressure(ActionCompletion::SendPeer {
@@ -220,12 +263,13 @@ pub(super) async fn attach_proposal_sidecar(
     })
 }
 
-pub(super) async fn send_one(
+async fn send_one(
     context: SendWorkerContext,
     task: SendPeerTask,
     send: runtime_transport::CanonicalProtocolSend,
     reservation: Option<ProtocolSendReservation>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    diagnostics: Option<Arc<SendDiagnostics>>,
 ) -> Result<()> {
     let SendWorkerContext {
         host,
@@ -311,6 +355,17 @@ pub(super) async fn send_one(
 
     let reservation =
         reservation.ok_or_else(|| anyhow!("remote SEND is missing its FIFO reservation"))?;
+    if let Some(diagnostics) = &diagnostics {
+        diagnostics.attempts.fetch_add(1, Ordering::Relaxed);
+        diagnostics
+            .payload_bytes
+            .fetch_add(task.payload_borsh.len() as u64, Ordering::Relaxed);
+        diagnostics.sidecar_bytes.fetch_add(
+            send.sidecar()
+                .map_or(0, |sidecar| sidecar.canonical_bytes.len() as u64),
+            Ordering::Relaxed,
+        );
+    }
     let delivery: Result<Option<u8>> = async {
         loop {
             if *shutdown.borrow() {
@@ -328,6 +383,7 @@ pub(super) async fn send_one(
                         send = send.without_sidecar();
                     }
                     Err(P2pSendError::RemoteBackpressured(_)) => {
+                        if let Some(diagnostics) = &diagnostics { diagnostics.remote_retries.fetch_add(1, Ordering::Relaxed); }
                         // Correlated feedback retains the frame in the engine's
                         // outbox and releases this worker so dependencies can run.
                         return Ok(Some(TRANSPORT_RETRYABLE_FAILURE));

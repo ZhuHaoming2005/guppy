@@ -4,8 +4,6 @@ use std::{io, path::Path};
 
 use anyhow::{Context, Result};
 use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
-#[cfg(feature = "performance")]
-use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::NodeRunMode;
 
@@ -21,7 +19,7 @@ fn writer(sink: impl io::Write + Send + 'static, name: &str) -> (NonBlocking, Wo
 
 const DEFAULT_FILE_FILTER: &str = "info,consensus_console=off";
 #[cfg(not(feature = "performance"))]
-const DEBUG_FILE_FILTER: &str = "info,consensus_console=info,consensus=debug,guppy_node=debug,runtime_host=debug,runtime_transport=debug,execution=debug,dataplane=debug,store=debug";
+const DEBUG_FILE_FILTER: &str = "info,debug_diagnostics=debug,consensus_console=info,consensus=debug,guppy_node=debug,runtime_host=debug,runtime_transport=debug,execution=debug,dataplane=debug,store=debug";
 
 fn file_filter(mode: NodeRunMode) -> &'static str {
     match mode {
@@ -34,16 +32,31 @@ fn file_filter(mode: NodeRunMode) -> &'static str {
 pub(crate) fn initialize(log_dir: &Path, mode: NodeRunMode) -> Result<Vec<WorkerGuard>> {
     #[cfg(feature = "performance")]
     if mode == NodeRunMode::Performance {
+        use tracing_subscriber::{
+            Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _,
+        };
+        let (errors, guard) = writer(io::stderr(), "log-performance");
         tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(errors)
+                    .with_ansi(false)
+                    .with_target(true)
+                    .with_filter(tracing_subscriber::filter::LevelFilter::ERROR),
+            )
             .try_init()
-            .context("initialize disabled performance logging")?;
-        return Ok(Vec::new());
+            .map_err(|error| {
+                anyhow::anyhow!("initialize performance diagnostic logging: {error}")
+            })?;
+        return Ok(vec![guard]);
     }
 
     let console_default = match mode {
         NodeRunMode::Default => "off,guppy_node=info,dataplane=info,ledger_console=info",
         #[cfg(not(feature = "performance"))]
-        NodeRunMode::Debug => "off,consensus_console=info,ledger_console=info",
+        NodeRunMode::Debug => {
+            "off,consensus_console=info,ledger_console=info,debug_diagnostics=debug"
+        }
         #[cfg(feature = "performance")]
         NodeRunMode::Performance => "off",
     };
@@ -67,6 +80,46 @@ mod tests {
     use std::fs;
     use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt as _};
 
+    #[cfg(feature = "performance")]
+    #[test]
+    fn performance_logs_errors_without_progress_or_files() {
+        const CHILD: &str = "GUPPY_TEST_PERFORMANCE_ERROR_LOGGING";
+        if std::env::var_os(CHILD).is_some() {
+            let directory = tempfile::tempdir().unwrap();
+            let guards = initialize(directory.path(), NodeRunMode::Performance).unwrap();
+            tracing::info!("performance progress sentinel");
+            tracing::warn!("performance warning sentinel");
+            tracing::debug!(target: "debug_diagnostics", "slot diagnostic sentinel");
+            let error = anyhow::anyhow!("root failure sentinel").context("worker context sentinel");
+            tracing::error!(lane = "delivery", ?error, "performance fatal sentinel");
+            assert_eq!(guards.len(), 1);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::tests::performance_logs_errors_without_progress_or_files",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for expected in [
+            "performance fatal sentinel",
+            "root failure sentinel",
+            "worker context sentinel",
+            "delivery",
+        ] {
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+        assert!(!stderr.contains("performance progress sentinel"));
+        assert!(!stderr.contains("performance warning sentinel"));
+        assert!(!stderr.contains("slot diagnostic sentinel"));
+    }
+
     #[test]
     fn file_filter_preserves_mode_specific_diagnostics() {
         check_file_filter(NodeRunMode::Default, false);
@@ -89,6 +142,7 @@ mod tests {
             tracing::debug!(target: "runtime_host", "verbose host turn");
             tracing::debug!(target: "dataplane::runtime", "verbose runtime turn");
             tracing::debug!(target: "dataplane::peers", "verbose peer session");
+            tracing::debug!(target: "debug_diagnostics", "slot diagnostic sentinel");
             tracing::info!(target: "dataplane::runtime", "logging shutdown marker");
         });
         drop(guard);
@@ -97,6 +151,7 @@ mod tests {
         assert_eq!(text.contains("verbose host turn"), verbose);
         assert_eq!(text.contains("verbose runtime turn"), verbose);
         assert_eq!(text.contains("verbose peer session"), verbose);
+        assert_eq!(text.contains("slot diagnostic sentinel"), verbose);
         assert!(text.contains("proposal construction completed"));
         assert!(text.ends_with("logging shutdown marker\n"));
     }

@@ -3726,7 +3726,10 @@ async fn over_capacity_candidate_rolls_back_without_stopping_later_input_or_comp
         let status = handle.status().await.expect("host remains live");
         assert_eq!(status.pending_actions, 0);
         assert_eq!(status.engine.current_view, Some(0));
-        assert!(journal.load().unwrap().is_empty());
+        assert_eq!(
+            journal.load().unwrap(),
+            [] as [consensus_api::StableStateEntry; 0]
+        );
         assert!(matches!(
             lanes.send.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)

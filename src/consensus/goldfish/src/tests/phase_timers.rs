@@ -220,10 +220,9 @@ fn retained_phase_timer_admission_is_transactional() {
             .unwrap()
             .is_none()
     );
-    assert!(
-        apply(&mut *engine, lifecycle(2), 900)
-            .action_intents
-            .is_empty()
+    assert_eq!(
+        apply(&mut *engine, lifecycle(2), 900).action_intents,
+        [] as [consensus_api::EngineActionIntent; 0]
     );
     let mut rejected = None;
     assert!(
@@ -238,16 +237,14 @@ fn retained_phase_timer_admission_is_transactional() {
     let accepted = apply(&mut *engine, original.clone(), 1001);
     assert_eq!(Some(accepted.action_intents.clone()), rejected);
     let next = phase_callback(&accepted);
-    assert!(
-        apply(&mut *engine, original, 1050)
-            .action_intents
-            .is_empty()
+    assert_eq!(
+        apply(&mut *engine, original, 1050).action_intents,
+        [] as [consensus_api::EngineActionIntent; 0]
     );
     apply(&mut *engine, lifecycle(1), 1060);
-    assert!(
-        apply(&mut *engine, lifecycle(2), 1070)
-            .action_intents
-            .is_empty()
+    assert_eq!(
+        apply(&mut *engine, lifecycle(2), 1070).action_intents,
+        [] as [consensus_api::EngineActionIntent; 0]
     );
     phase_callback(&apply(&mut *engine, next, 1101));
 }

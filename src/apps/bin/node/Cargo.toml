@@ -8,7 +8,8 @@ license.workspace = true
 [features]
 default = ["all-protocols"]
 all-protocols = ["consensus-registry/all-protocols"]
-performance = ["dataplane/performance"]
+benchmark = ["dataplane/benchmark"]
+performance = ["benchmark", "dataplane/performance"]
 
 [dependencies]
 app-logging = { path = "../../logging" }

@@ -313,6 +313,11 @@ impl Engine {
     fn advance(&mut self, now: u64, ingress_closed: Option<u64>) -> Result<(), EngineError> {
         if let Some((cutoff, expires)) = self.protocol.pending_deadline() {
             if now > expires {
+                if self.runtime.inspect_full_state {
+                    tracing::debug!(target: "debug_diagnostics", event = "goldfish_deadline_missed",
+                    reason = "pending_turn", now, cutoff, expires, ?ingress_closed,
+                    ingress_pending = self.protocol.ingress_pending());
+                }
                 return self.defer_wake(now);
             }
             if self.protocol.ingress_pending()
@@ -333,6 +338,10 @@ impl Engine {
                 .and_then(|n| n.checked_sub(1))
                 .ok_or(EngineError::Arithmetic("Goldfish phase expiry"))?;
             if now > expires {
+                if self.runtime.inspect_full_state {
+                    tracing::debug!(target: "debug_diagnostics", event = "goldfish_deadline_missed",
+                    reason = "timer", now, cutoff = at, expires, slot, ?phase, ?ingress_closed);
+                }
                 return self.defer_wake(now);
             }
             self.apply_protocol(
@@ -1264,6 +1273,23 @@ fn test_engine(bundle: &VerifierBundle, key: crypto::ThresholdSecretShare) -> En
 }
 
 #[test]
+fn runtime_rebind_updates_diagnostics_only_after_validation() {
+    let (_, bundle, keys) = crate::tests::setup(4096);
+    let mut engine = test_engine(&bundle, keys[0].clone());
+    let mut runtime = crate::tests::runtime();
+    engine.rebind_runtime(runtime).unwrap();
+    assert!(engine.protocol.debug_diagnostics);
+    let mut invalid = runtime;
+    invalid.boot_id = types::BootId([88; 32]);
+    invalid.inspect_full_state = false;
+    assert!(engine.rebind_runtime(invalid).is_err());
+    assert!(engine.protocol.debug_diagnostics);
+    runtime.inspect_full_state = false;
+    engine.rebind_runtime(runtime).unwrap();
+    assert!(!engine.protocol.debug_diagnostics);
+}
+
+#[test]
 fn deferred_send_backlog_stays_shared_and_due_retries_share_the_publication_budget() {
     let (_, bundle, keys) = crate::tests::setup(4096);
     let mut engine = test_engine(&bundle, keys[0].clone());
@@ -1423,6 +1449,7 @@ impl ConsensusEngine for Engine {
         {
             return Err(input("Goldfish schedule/boot identity changed"));
         }
+        self.protocol.debug_diagnostics = runtime.inspect_full_state;
         self.runtime = runtime;
         Ok(())
     }

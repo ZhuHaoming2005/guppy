@@ -834,6 +834,27 @@ async fn wait_for_full_mesh(
                 .iter()
                 .all(|node| node.has_full_mesh_trace(addresses.len() - 1))
         {
+            #[cfg(feature = "benchmark")]
+            for address in addresses {
+                let response = client
+                    .get(format!(
+                        "http://{}/performance/samples?after_sequence=0&limit=0",
+                        address.public
+                    ))
+                    .send()
+                    .await
+                    .expect("Debug benchmark metrics request");
+                assert!(
+                    response.status().is_success(),
+                    "Debug benchmark metrics unavailable"
+                );
+                let snapshot: Value = response.json().await.expect("Debug benchmark snapshot");
+                snapshot["now_ns"]
+                    .as_str()
+                    .expect("benchmark timestamp uses decimal strings")
+                    .parse::<u64>()
+                    .expect("Debug benchmark timestamp");
+            }
             return;
         }
         assert!(

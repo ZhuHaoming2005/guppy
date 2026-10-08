@@ -212,7 +212,10 @@ fn deferred_validation_rolls_back_and_preserves_the_block_for_a_fresh_authorizat
     engine
         .on_event_with_timing(completion(3, &old), timing(1051), &mut |_, _| true)
         .unwrap();
-    assert!(engine.active_work_authorizations().is_empty());
+    assert_eq!(
+        engine.active_work_authorizations(),
+        [] as [consensus_api::WorkAuthorization; 0]
+    );
     for at in [1101, 1201, 1255] {
         tick(&mut *engine, at);
     }

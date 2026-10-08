@@ -38,11 +38,9 @@ fn account_pages_preserve_boundaries_and_seek_past_the_cursor() {
         second.iter().map(|row| row.address).collect::<Vec<_>>(),
         addresses[2..]
     );
-    assert!(
-        store
-            .load_account_page(Some(addresses[3]), 2)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.load_account_page(Some(addresses[3]), 2).unwrap(),
+        [] as [StoredAccount; 0]
     );
     assert!(store.load_account_page(None, 0).is_err());
     let plan: String = store
@@ -2124,23 +2122,23 @@ fn block_ancestry_is_newest_first_bounded_exclusive_and_stops_at_missing_parent(
             .collect::<Vec<_>>(),
         vec![third_id],
     );
-    assert!(
+    assert_eq!(
         store
             .load_block_ancestry(third_id, Some(third_id), 8, usize::MAX)
-            .expect("head equals stop")
-            .is_empty()
+            .expect("head equals stop"),
+        [] as [StoredBlock; 0]
     );
-    assert!(
+    assert_eq!(
         store
             .load_block_ancestry(third_id, None, 0, usize::MAX)
-            .expect("zero bound")
-            .is_empty()
+            .expect("zero bound"),
+        [] as [StoredBlock; 0]
     );
-    assert!(
+    assert_eq!(
         store
             .load_block_ancestry(BlockId::new([0xee; 32]), None, 8, usize::MAX)
-            .expect("missing head")
-            .is_empty()
+            .expect("missing head"),
+        [] as [StoredBlock; 0]
     );
 
     store
@@ -2223,11 +2221,11 @@ fn block_ancestry_stops_at_the_canonical_response_byte_budget() {
             .collect::<Vec<_>>(),
         vec![third_id]
     );
-    assert!(
+    assert_eq!(
         store
             .load_block_ancestry(third_id, None, 3, third_bytes - 1)
-            .expect("insufficient newest-block budget")
-            .is_empty()
+            .expect("insufficient newest-block budget"),
+        [] as [StoredBlock; 0]
     );
     assert!(store.load_block(first_id).expect("oldest block").is_some());
 }
@@ -2734,7 +2732,10 @@ fn restart_bodies_commit_and_roll_back_with_private_state() {
             },
         )
         .unwrap();
-    assert!(reopened.load_protocol_blocks().unwrap().is_empty());
+    assert_eq!(
+        reopened.load_protocol_blocks().unwrap(),
+        [] as [ProtocolBlock; 0]
+    );
     reopened
         .apply_protocol_state(2, &mutations, &ProtocolBlockUpdate::default())
         .unwrap();

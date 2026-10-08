@@ -25,9 +25,9 @@ use dataplane::{
 const SERVICE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const SHUTDOWN_SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(250);
 
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use crate::performance::PerformanceSnapshotSource;
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use dataplane::performance::{PerformanceMetrics, PerformanceSnapshot};
 
 pub(crate) struct DataPlaneService {
@@ -38,7 +38,7 @@ pub(crate) struct DataPlaneService {
     allow_lifecycle: bool,
     _p2p: P2pNetwork,
     runtime: Arc<ValidatorRuntime>,
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     performance_metrics: Arc<PerformanceMetrics>,
     shutdown: watch::Sender<bool>,
     shutdown_lock: Arc<tokio::sync::Mutex<()>>,
@@ -76,7 +76,7 @@ impl DataPlaneService {
             absolute_scheduler_contract: consensus_registry::absolute_scheduler_contract(&genesis)?,
         };
         let peers = P2pHandle::new(&genesis, resources)?;
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         let performance_metrics = Arc::new(PerformanceMetrics::default());
         let runtime = Arc::new(
             ValidatorRuntime::open(
@@ -91,7 +91,7 @@ impl DataPlaneService {
                 absolute_timing
                     .clone()
                     .map(|gate| gate as Arc<dyn AbsoluteTiming>),
-                #[cfg(feature = "performance")]
+                #[cfg(feature = "benchmark")]
                 Arc::clone(&performance_metrics),
                 peers.clone(),
                 protocol.clone(),
@@ -110,13 +110,13 @@ impl DataPlaneService {
                 )
                 .await
                 {
-                    tracing::error!(
-                        fault_code = crate::timing::CLOCK_ASSUMPTION_FAULT_CODE,
-                        %error,
-                        "absolute timing gate failed closed"
-                    );
                     runtime.fail_stop();
                     shutdown.send_replace(true);
+                    tracing::error!(
+                        fault_code = crate::timing::CLOCK_ASSUMPTION_FAULT_CODE,
+                        ?error,
+                        "absolute timing gate failed closed"
+                    );
                 }
             })
         });
@@ -184,7 +184,7 @@ impl DataPlaneService {
             allow_lifecycle,
             _p2p: p2p,
             runtime,
-            #[cfg(feature = "performance")]
+            #[cfg(feature = "benchmark")]
             performance_metrics,
             shutdown,
             shutdown_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -263,7 +263,7 @@ impl Drop for DataPlaneService {
     }
 }
 
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 #[async_trait]
 impl PerformanceSnapshotSource for DataPlaneService {
     async fn performance_snapshot(&self, after_sequence: u64, limit: usize) -> PerformanceSnapshot {
@@ -634,7 +634,7 @@ mod tests {
     #[test]
     fn checkpoint_only_chain_keeps_the_cursor_without_inventing_a_block() {
         let blocks = project_finalized_blocks(9, [9; 32], Vec::new(), 64);
-        assert!(blocks.is_empty());
+        assert_eq!(blocks, [] as [node_api::FinalizedBlock; 0]);
 
         let genesis = project_finalized_blocks(0, [7; 32], Vec::new(), 64);
         assert_eq!(genesis.len(), 1);

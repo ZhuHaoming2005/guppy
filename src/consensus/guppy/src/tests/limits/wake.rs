@@ -135,7 +135,7 @@ fn unavailable_validation_releases_timed_drain_without_losing_its_authorization(
         )
         .unwrap();
     let voted = tick(&mut *engine, 1301);
-    assert!(sent(&voted).is_empty());
+    assert_eq!(sent(&voted), [] as [payload::Payload; 0]);
     validate(&mut *engine, &request, &missing.value, 1302);
     assert!(!engine.active_work_authorizations().contains(&authorization));
     apply(
@@ -644,13 +644,13 @@ fn over_budget_wake_retains_validation_and_retries_at_future_odd_slot() {
     let wake = tick(&mut *engine, 1400);
     assert_eq!(build_parent(&wake), None);
     let authorization = engine.active_work_authorizations();
-    assert!(!authorization.is_empty());
+    assert_ne!(authorization, [] as [consensus_api::WorkAuthorization; 0]);
     let expired = tick(&mut *engine, 1501);
     assert_eq!(build_parent(&expired), None);
     assert_eq!(engine.active_work_authorizations(), authorization);
     let completed = validate(&mut *engine, &wake, &parent.value, 1502);
     assert_eq!(build_parent(&completed), None);
-    assert!(frames(&completed).is_empty());
+    assert_eq!(frames(&completed), [] as [wire_payload::WirePayload; 0]);
     assert_eq!(build_parent(&tick(&mut *engine, 1601)), None);
     let resumed = tick(&mut *engine, 1800);
     assert_eq!(engine.status().current_view, Some(5));
@@ -785,7 +785,10 @@ fn block_fallback_preserves_envelope_signatures_domains_and_frame_bounds() {
                 .on_event_with_timing(event(body), timing(900), &mut |_, _| true)
                 .is_err()
         );
-        assert!(engine.active_work_authorizations().is_empty());
+        assert_eq!(
+            engine.active_work_authorizations(),
+            [] as [consensus_api::WorkAuthorization; 0]
+        );
     }
     let mut vote = bundle
         .codec

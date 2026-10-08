@@ -105,7 +105,7 @@ async fn open_runtime(
         directory.path(),
         &resources,
         Some(gate.clone()),
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         Arc::new(dataplane::performance::PerformanceMetrics::default()),
         peers,
         bindings,

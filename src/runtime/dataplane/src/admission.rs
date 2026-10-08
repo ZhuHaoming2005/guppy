@@ -1,6 +1,6 @@
 //! Atomic bounded admission and deterministic proposal selection.
 
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -98,7 +98,7 @@ pub struct AdmissionPool {
     sender_index: execution::ProposalIndex,
     expiry_index: BTreeMap<u64, BTreeSet<TxId>>,
     resident_bytes: usize,
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     pending_count: Arc<AtomicUsize>,
 }
 
@@ -124,7 +124,7 @@ impl AdmissionPool {
             sender_index: execution::ProposalIndex::new(),
             expiry_index: BTreeMap::new(),
             resident_bytes: 0,
-            #[cfg(feature = "performance")]
+            #[cfg(feature = "benchmark")]
             pending_count: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -142,7 +142,7 @@ impl AdmissionPool {
         self.sender_index.clone()
     }
 
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     pub(crate) fn pending_count(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.pending_count)
     }
@@ -166,7 +166,6 @@ impl AdmissionPool {
     }
 
     /// Iterates retained capabilities in deterministic transaction-ID order.
-    #[must_use]
     pub fn iter_prepared(&self) -> impl ExactSizeIterator<Item = &Arc<VerifiedTransaction>> {
         self.entries.values()
     }
@@ -280,7 +279,7 @@ impl AdmissionPool {
         }
         self.entries.extend(additions);
         self.resident_bytes += addition_bytes;
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         self.update_pool_gauge();
         Ok(AdmissionBatchOutcome {
             items: outcomes,
@@ -317,7 +316,7 @@ impl AdmissionPool {
                 removed += 1;
             }
         }
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         self.update_pool_gauge();
         removed
     }
@@ -341,12 +340,12 @@ impl AdmissionPool {
             let removed = self.remove_entry(tx_id);
             debug_assert!(removed.is_some());
         }
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         self.update_pool_gauge();
         expired
     }
 
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     fn update_pool_gauge(&self) {
         self.pending_count
             .store(self.entries.len(), Ordering::Relaxed);

@@ -48,6 +48,7 @@ def parse_args(arguments=None) -> tuple[argparse.Namespace, list[str]]:
     commands = parser.add_subparsers(dest="action", required=True)
     compiler = commands.add_parser("build", help="Build locked/offline release binaries on x86_64 Linux")
     compiler.add_argument("--output", type=Path, required=True)
+    compiler.add_argument("--mode", choices=tuple(perf.MODE_FEATURES), default="performance")
     for action in ("create", "experiment"):
         sub = commands.add_parser(action, help="Launch n+1 instances" if action == "create" else "Build, deploy, run and collect")
         for name in ("ami-id", "subnet-id", "security-group-id", "key-name"):
@@ -378,7 +379,7 @@ def build(args) -> None:
         raise ValueError("build requires x86_64 Linux")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    arguments = ["cargo", "build", "-p", "guppy-node", "--release", "--features", "performance", "--locked", "--offline"]
+    arguments = ["cargo", "build", "-p", "guppy-node", "--release", "--features", perf.MODE_FEATURES[args.mode], "--locked", "--offline"]
     with (output / "build-1.txt").open("w", encoding="utf-8") as log:
         try:
             subprocess.run(arguments, stdout=log, stderr=subprocess.STDOUT,
@@ -484,8 +485,9 @@ def deploy(args) -> None:
 class RemoteCluster:
     """管理一个 case 的文件、服务和采样器；EC2 创建与回收由独立命令负责。"""
 
-    def __init__(self, layout: perf.Layout, hosts: dict, ssh: SSH):
+    def __init__(self, layout: perf.Layout, hosts: dict, ssh: SSH, *, mode: str = "performance"):
         self.layout = layout
+        self.mode = mode
         self.hosts = hosts
         self.ssh = ssh
         self.remote = hosts["remote_root"] + "/experiments/" + layout.root.name
@@ -567,7 +569,7 @@ class RemoteCluster:
             "--property=User=ubuntu", "--property=TimeoutStopSec=15",
             "--property=KillMode=control-group", "--property=WorkingDirectory=" + root,
             self.hosts["remote_root"] + "/bin/guppy-node",
-            "--config", root + "/node.toml", "--performance",
+            "--config", root + "/node.toml", f"--{self.mode}",
         ]
         sampler = [
             "sudo", "systemd-run", "--unit", unit + "-resources", "--property=User=ubuntu",
@@ -739,7 +741,7 @@ def execute_schedule(
     """逐项执行已保存的实验顺序，每项成功才更新 CSV；失败即停止，不隐式重试。"""
     output = args.results.resolve()
     summaries, blocks, timeline = [], [], []
-    factory = lambda layout, _: RemoteCluster(layout, hosts, ssh)
+    factory = lambda layout, _: RemoteCluster(layout, hosts, ssh, mode=benchmark.mode)
     for size, repeat, protocol in schedule:
         name = f"{protocol}-b{size}-r{repeat}-{uuid.uuid4().hex[:8]}"
         root = output / "cases" / name
@@ -782,7 +784,7 @@ def run(args, arguments: list[str]) -> None:
     # 解析共享测量参数，并确保委员会规模来自已记录的验证节点集合。
     benchmark, protocols, sizes = parse_remote_benchmark(arguments, len(hosts["nodes"]))
     # 只定位并检查已部署二进制，运行阶段不隐式重新编译。
-    binary = perf.performance_binary(True, benchmark.node_binary)
+    binary = perf.performance_binary(True, benchmark.node_binary, mode=benchmark.mode)
     # 检查冻结协议目录与当前元数据一致，拒绝使用不匹配的公共契约。
     perf.validate_manifests()
     # 实验期间由控制器通过 VPC 私网管理节点，使用独立控制器身份。
@@ -799,7 +801,7 @@ def run(args, arguments: list[str]) -> None:
     metadata = {
         "started_at": datetime.now(timezone.utc).isoformat(), "status": "RUNNING", "hosts": hosts,
         "configuration": perf.benchmark_configuration(benchmark, protocols, sizes),
-        "schedule": schedule, "actual_faults": 0, "actual_sleepers": 0, "mode": "PERFORMANCE",
+        "schedule": schedule, "actual_faults": 0, "actual_sleepers": 0, "mode": benchmark.mode.upper(),
         "timing_evidence": "auto-generated protocol preset declarations; not measured clock/network/local-path bounds",
     }
     # 执行前保存实际顺序和 RUNNING 状态，即使中途失败也保留系列实验输入。
@@ -936,11 +938,11 @@ def run_remote(args, arguments: list[str]) -> None:
 
 def experiment(args, arguments: list[str]) -> None:
     """构建、创建、部署、运行；同步成功收集后回收实例，失败或分离运行保留现场。"""
-    parse_remote_benchmark(arguments, args.nodes)
+    benchmark, _, _ = parse_remote_benchmark(arguments, args.nodes)
     root = args.output.resolve()
     build_dir = args.build_dir.resolve() if args.build_dir else root / "build"
     if args.build_dir is None:
-        build(argparse.Namespace(output=build_dir))
+        build(argparse.Namespace(output=build_dir, mode=benchmark.mode))
     # 提供已构建目录时也先确认产物可读，避免创建后才发现本地文件缺失。
     with (build_dir / "guppy-node").open("rb"):
         pass

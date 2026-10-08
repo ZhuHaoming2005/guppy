@@ -149,7 +149,7 @@ fn coordinator_in_mode(
         directory.path(),
         &test_resources(),
         Arc::new(RuntimeFailure::new()),
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         Arc::new(PerformanceMetrics::default()),
         consensus_registry::create_verifier_bundle(genesis.clone())
             .unwrap()
@@ -274,12 +274,12 @@ async fn malformed_peer_protocol_object_is_rejected_before_cache_admission() {
                 .await
                 .is_err()
         );
-        assert!(
+        assert_eq!(
             coordinator
                 .resolve_sync(STARTUP_GENERATION, selector.clone())
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            [] as [consensus_api::AvailableObject; 0]
         );
     }
 }
@@ -922,12 +922,12 @@ async fn cached_sync_ancestry_excludes_the_stop_even_when_it_is_the_head() {
             3
         );
         bounded.peer_max_canonical_bytes -= 1;
-        assert!(
+        assert_eq!(
             bounded
                 .cached_sync_blocks(STARTUP_GENERATION, selector.clone())
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            [] as [consensus_api::AvailableObject; 0]
         );
         bounded.peer_max_canonical_bytes = bytes;
         bounded.peer_max_object_bytes = chain[2].canonical_block_bytes().len() - 1;
@@ -1035,7 +1035,10 @@ async fn revoked_validation_cancels_its_network_wait_and_releases_the_only_worke
         observed.lock().unwrap().availability,
         [(missing.block_id, false)]
     );
-    assert!(observed.lock().unwrap().validated.is_empty());
+    assert_eq!(
+        observed.lock().unwrap().validated,
+        [] as [(consensus_api::BlockId, u8); 0]
+    );
     assert_eq!(host.status().await.unwrap().pending_actions, 1);
     hint(&host, 0).await;
     hint(&host, 1).await;

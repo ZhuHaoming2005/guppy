@@ -1,10 +1,10 @@
 //! Single-owner admission, execution cache, and finalized-ledger coordination.
 
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use super::CommittedBlockMeasurement;
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use super::Instant;
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use super::PerformanceMetrics;
 use super::{
     ADMISSION_QUEUE_CAPACITY, ActionObjectKind, ActionObjectRef, Address32, AdmissionError,
@@ -508,9 +508,9 @@ pub(super) struct ProposalPlan {
     pub(super) candidate_index: execution::ProposalIndex,
     pub(super) followup: ProposalFollowup,
     pub(super) captured_pool_len: usize,
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     pub(super) pending_transactions: u64,
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     pub(super) started_at: Instant,
 }
 
@@ -1043,6 +1043,7 @@ pub(super) enum CoordinatorCommand {
 
 #[derive(Clone)]
 pub(super) struct CoordinatorHandle {
+    pub(super) mode: NodeRunMode,
     pub(super) protocol_bundle: Arc<dyn consensus_api::ProtocolVerifierBundle>,
     pub(super) sender: tokio::sync::mpsc::Sender<CoordinatorCommand>,
     pub(super) admission_sender: tokio::sync::mpsc::Sender<AdmissionJob>,
@@ -1065,9 +1066,9 @@ pub(super) struct CoordinatorHandle {
     pub(super) max_chain_page_bytes: usize,
     pub(super) consensus_verifier: TransactionVerifier,
     pub(super) genesis_block_id: BlockId,
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     pub(super) pending_count: Arc<AtomicUsize>,
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     pub(super) performance_metrics: Arc<PerformanceMetrics>,
 }
 
@@ -1102,7 +1103,7 @@ pub(super) struct CoordinatorState {
     snapshot_install_authorization: Option<SnapshotInstallAuthorization>,
     next_finalization_authorization: u64,
     finalization_authorization: Option<FinalizationAuthorization>,
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     performance_metrics: Arc<PerformanceMetrics>,
 }
 
@@ -1190,7 +1191,7 @@ pub(super) fn spawn_coordinator_with_fatal(
     data_dir: &std::path::Path,
     resources: &ResourceLimits,
     fatal: Arc<RuntimeFailure>,
-    #[cfg(feature = "performance")] performance_metrics: Arc<PerformanceMetrics>,
+    #[cfg(feature = "benchmark")] performance_metrics: Arc<PerformanceMetrics>,
     protocol_bundle: Arc<dyn consensus_api::ProtocolVerifierBundle>,
 ) -> Result<CoordinatorHandle> {
     let limits = &genesis.genesis.consensus_critical_limits;
@@ -1242,7 +1243,7 @@ pub(super) fn spawn_coordinator_with_fatal(
     let consensus_verifier =
         TransactionVerifier::with_shared_cache(execution, consensus_pool, consensus_cache)?;
     let pool = AdmissionPool::new(execution, admission_limits)?;
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     let pending_count = pool.pending_count();
     let max_admission_charge = admission_retained_charge(max_batch_bytes, max_batch_items)
         .map_err(|error| anyhow!(error.to_string()))?;
@@ -1513,7 +1514,7 @@ pub(super) fn spawn_coordinator_with_fatal(
         snapshot_install_authorization: None,
         next_finalization_authorization: 1,
         finalization_authorization: None,
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         performance_metrics: Arc::clone(&performance_metrics),
     };
     let owner_lifecycle = Arc::clone(&lifecycle);
@@ -1554,6 +1555,7 @@ pub(super) fn spawn_coordinator_with_fatal(
             })?;
     }
     Ok(CoordinatorHandle {
+        mode,
         protocol_bundle,
         sender,
         admission_sender,
@@ -1576,9 +1578,9 @@ pub(super) fn spawn_coordinator_with_fatal(
         max_chain_page_bytes,
         consensus_verifier,
         genesis_block_id,
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         pending_count,
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         performance_metrics,
     })
 }

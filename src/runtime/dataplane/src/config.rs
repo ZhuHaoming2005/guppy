@@ -18,6 +18,18 @@ pub enum NodeRunMode {
 
 impl NodeRunMode {
     #[must_use]
+    pub const fn is_debug(self) -> bool {
+        #[cfg(not(feature = "performance"))]
+        {
+            matches!(self, Self::Debug)
+        }
+        #[cfg(feature = "performance")]
+        {
+            false
+        }
+    }
+
+    #[must_use]
     pub const fn memory_only(self) -> bool {
         match self {
             Self::Default => false,

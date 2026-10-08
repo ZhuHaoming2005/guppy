@@ -181,12 +181,10 @@ where
         }
     }
 
-    #[must_use]
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &K> + ExactSizeIterator {
         self.inner.keys()
     }
 
-    #[must_use]
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> + ExactSizeIterator {
         self.inner.values().map(Arc::as_ref)
     }

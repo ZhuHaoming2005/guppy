@@ -265,6 +265,11 @@ impl Engine {
                 }
                 // No retroactive actions after an over-budget ingress drain.
                 // Keep state/work and retry participation at a future odd slot.
+                if self.runtime.inspect_full_state {
+                    tracing::debug!(target: "debug_diagnostics", event = "deadline_missed",
+                    reason = "pending_turn", now_ms = now,
+                    cutoff_ms = cutoff, expires_ms = expires);
+                }
                 self.defer_wake(now)?;
                 continue;
             }
@@ -289,6 +294,10 @@ impl Engine {
             // Check the observation before applying the logical boundary. A
             // delayed timer must not manufacture participation in expired slots.
             if now > expires {
+                if self.runtime.inspect_full_state {
+                    tracing::debug!(target: "debug_diagnostics", event = "deadline_missed",
+                    reason = "timer", now_ms = now, slot, voting, waking, expires_ms = expires);
+                }
                 self.defer_wake(now)?;
                 continue;
             }
@@ -337,6 +346,7 @@ impl Engine {
         Ok(())
     }
     fn defer_wake(&mut self, now: u64) -> Result<(), EngineError> {
+        self.protocol.record_automatic_sleep();
         self.apply_protocol(now, Event::Sleep)?;
         self.waiting_build = None;
         let slot = self.next_wake(now)?;
@@ -1251,6 +1261,7 @@ impl ConsensusEngine for Engine {
         {
             return Err(input("Guppy schedule/boot identity changed"));
         }
+        self.protocol.debug_diagnostics = runtime.inspect_full_state;
         self.runtime = runtime;
         Ok(())
     }

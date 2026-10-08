@@ -203,7 +203,7 @@ pub(super) fn fixture() -> (GenesisContext, Vec<crypto::ThresholdSecretShare>) {
         crypto::protocol_manifest_hash(&context.manifest).unwrap();
     (context, keys)
 }
-fn runtime() -> EngineRuntimeContext {
+pub(super) fn runtime() -> EngineRuntimeContext {
     EngineRuntimeContext::new(
         BootId([77; 32]),
         Some(AbsoluteScheduleObservation {
@@ -373,7 +373,10 @@ fn wake_dependency_backlog_retries_keep_oldest_order_and_rejected_turns() {
             peer_payload(&bundle, WirePayload::Vote(vote), 2),
             800,
         );
-        assert!(transition.action_intents.is_empty());
+        assert_eq!(
+            transition.action_intents,
+            [] as [consensus_api::EngineActionIntent; 0]
+        );
     }
     let mut first = Some(apply(
         &mut *engine,
@@ -804,7 +807,7 @@ fn continuation_coalesces_ingress_and_rolls_back_rejected_admission() {
             })
             .unwrap()
             .expect("existing timer must suffice even with no additional TIMER capacity");
-        assert!(frames(&output).is_empty());
+        assert_eq!(frames(&output), [] as [wire_payload::WirePayload; 0]);
         if let Some(rejected) = rejected_timers {
             assert_eq!(continuations(&output), rejected);
         }
@@ -908,11 +911,17 @@ fn continuation_survives_sleep_and_shares_send_retries() {
             },
             7410,
         );
-        assert!(continuations(&sleep).is_empty());
+        assert_eq!(
+            continuations(&sleep),
+            [] as [consensus_api::EngineEventBody; 0]
+        );
         if fires_asleep {
             let output = apply(&mut *engine, original.clone(), 7411);
-            assert!(frames(&output).is_empty());
-            assert!(continuations(&output).is_empty());
+            assert_eq!(frames(&output), [] as [wire_payload::WirePayload; 0]);
+            assert_eq!(
+                continuations(&output),
+                [] as [consensus_api::EngineEventBody; 0]
+            );
         }
         let wake = apply(
             &mut *engine,
@@ -927,7 +936,10 @@ fn continuation_survives_sleep_and_shares_send_retries() {
         assert_eq!(after_wake.len(), usize::from(fires_asleep));
         let current = if fires_asleep {
             let stale = apply(&mut *engine, original.clone(), 7412);
-            assert!(stale.action_intents.is_empty());
+            assert_eq!(
+                stale.action_intents,
+                [] as [consensus_api::EngineActionIntent; 0]
+            );
             after_wake.remove(0)
         } else {
             original
@@ -980,7 +992,10 @@ fn continuation_survives_sleep_and_shares_send_retries() {
         assert_eq!(retry_timer.len(), 1);
         let retried = apply(&mut *engine, retry_timer.remove(0), 7414);
         assert_eq!(frames(&retried).len(), 1);
-        assert!(continuations(&retried).is_empty());
+        assert_eq!(
+            continuations(&retried),
+            [] as [consensus_api::EngineEventBody; 0]
+        );
         let feedback = apply(
             &mut *engine,
             EngineEventBody::TransportFeedback {
@@ -991,7 +1006,7 @@ fn continuation_survives_sleep_and_shares_send_retries() {
             },
             7415,
         );
-        assert!(frames(&feedback).is_empty());
+        assert_eq!(frames(&feedback), [] as [wire_payload::WirePayload; 0]);
         let mut rearmed = continuations(&feedback);
         assert_eq!(
             rearmed.len(),
@@ -1400,7 +1415,10 @@ fn host_sleep_dreamy_deadline_and_admission_preserve_the_contract() {
             .iter()
             .any(|p| matches!(p, WirePayload::Propose(_)))
     );
-    assert!(frames(&tick(&mut *engine, 1500)).is_empty());
+    assert_eq!(
+        frames(&tick(&mut *engine, 1500)),
+        [] as [wire_payload::WirePayload; 0]
+    );
     let voting = tick(&mut *engine, 1501);
     assert!(
         frames(&voting)
@@ -1415,7 +1433,10 @@ fn host_sleep_dreamy_deadline_and_admission_preserve_the_contract() {
         },
         1510,
     );
-    assert!(frames(&tick(&mut *engine, 1901)).is_empty());
+    assert_eq!(
+        frames(&tick(&mut *engine, 1901)),
+        [] as [wire_payload::WirePayload; 0]
+    );
     apply(
         &mut *engine,
         EngineEventBody::Lifecycle {
@@ -1835,7 +1856,7 @@ fn stale_and_unavailable_validation_completions_do_not_admit_a_block() {
     };
     apply(&mut *engine, completion(3), 1003);
     let t = apply(&mut *engine, completion(1), 1004);
-    assert!(frames(&t).is_empty());
+    assert_eq!(frames(&t), [] as [wire_payload::WirePayload; 0]);
     assert!(
         engine
             .public_protocol_object(BLOCK, Authentication::block_id(&b).unwrap())
@@ -2150,7 +2171,7 @@ fn simulator_drives_real_engine_at_absolute_slot_boundary() {
             _: u64,
             delta: &consensus_api::StableDelta,
         ) -> Result<(), consensus_api::EngineError> {
-            assert!(delta.operations.is_empty());
+            assert_eq!(delta.operations, [] as [consensus_api::StableKvOp; 0]);
             Ok(())
         }
         fn publish_content(
@@ -2271,7 +2292,10 @@ fn send_retries_reuse_bytes_and_back_off_without_blocking_new_sends() {
             _ => None,
         })
         .unwrap();
-    assert!(continuations(&initial).is_empty());
+    assert_eq!(
+        continuations(&initial),
+        [] as [consensus_api::EngineEventBody; 0]
+    );
     let start = std::time::Instant::now();
     let mut attempts = 0;
     let mut now = 1404;

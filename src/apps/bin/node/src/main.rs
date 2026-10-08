@@ -5,7 +5,7 @@
 mod config;
 mod genesis;
 mod logging;
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 mod performance;
 mod safety;
 mod service;
@@ -84,6 +84,10 @@ fn max_http_batch_request_bytes(
 
 #[derive(Debug, Parser)]
 #[command(about = "GUPPY lightweight batch data-plane node")]
+#[cfg_attr(
+    feature = "benchmark",
+    command(after_help = "Benchmark metrics endpoint: /performance/samples")
+)]
 #[allow(clippy::struct_excessive_bools)] // Independent switches validated by clap.
 struct Args {
     /// Generate an offline trusted-dealer threshold key set in a new directory.
@@ -310,7 +314,7 @@ async fn run_node(
         "GUPPY lightweight node started"
     );
     let public_router = node_api::public_router(Arc::clone(&service), api_limits);
-    #[cfg(feature = "performance")]
+    #[cfg(feature = "benchmark")]
     let public_router = public_router.merge(performance::router(Arc::clone(&service)));
     let public = axum::serve(listener, public_router)
         .with_graceful_shutdown(termination_signal(Arc::clone(&service), true));
@@ -473,11 +477,16 @@ mod tests {
     #[test]
     fn run_modes_keep_the_three_storage_boundaries() {
         assert!(!NodeRunMode::Default.memory_only());
+        assert!(!NodeRunMode::Default.is_debug());
         #[cfg(not(feature = "performance"))]
-        assert!(NodeRunMode::Debug.memory_only());
+        {
+            assert!(NodeRunMode::Debug.memory_only());
+            assert!(NodeRunMode::Debug.is_debug());
+        }
         #[cfg(feature = "performance")]
         {
             assert!(NodeRunMode::Performance.memory_only());
+            assert!(!NodeRunMode::Performance.is_debug());
             assert_eq!(NodeRunMode::Performance.label(), "PERFORMANCE");
         }
     }

@@ -143,6 +143,7 @@ struct Turn {
 /// available for dependencies; only the four timed rules merge votes into T.
 #[derive(Clone, Debug)]
 pub struct Protocol {
+    pub(crate) debug_diagnostics: bool,
     params: Params,
     authentication: Arc<Authentication>,
     key: crypto::ThresholdSecretShare,
@@ -205,6 +206,7 @@ impl Protocol {
             return Err(input("invalid Goldfish genesis"));
         }
         Ok(Self {
+            debug_diagnostics: false,
             quorum: usize::try_from(params.fast_quorum(n)).map_err(input)?,
             params,
             authentication,
@@ -1216,6 +1218,14 @@ impl Protocol {
             Phase::FastConfirm => {
                 self.merge_all();
                 let support = self.subtree_support(slot);
+                if self.debug_diagnostics {
+                    tracing::debug!(target: "debug_diagnostics", event = "goldfish_support",
+                    node = self.local.0, slot, mode = ?self.mode, quorum = self.quorum,
+                    voters = support.get(&self.genesis).copied().unwrap_or(0),
+                    max_block_support = support.iter().filter(|(id, _)| **id != self.genesis)
+                        .map(|(_, count)| *count).max().unwrap_or(0),
+                    fast = ?self.fast, confirmed = ?self.confirmed);
+                }
                 let candidate = self
                     .tree
                     .iter()
@@ -1239,7 +1249,7 @@ impl Protocol {
                             })
                     });
                 if let Some(id) = candidate {
-                    let Some(head) = self.advance_head(self.fast, id) else {
+                    let Some(head) = self.advance_head(self.fast, id, "fast") else {
                         return Ok(());
                     };
                     self.fast = head;
@@ -1249,6 +1259,11 @@ impl Protocol {
                 self.merge_all();
                 self.mode = Mode::Awake;
                 let head = self.ghost(slot);
+                if self.debug_diagnostics {
+                    tracing::debug!(target: "debug_diagnostics", event = "goldfish_confirm",
+                    node = self.local.0, slot, ?head, fast = ?self.fast, confirmed = ?self.confirmed,
+                    head_height = self.value(head).map(|value| value.height));
+                }
                 self.canonical = self.chain(head).into();
                 let depth_head = slot
                     .checked_sub(self.params.confirmation_depth)
@@ -1260,10 +1275,10 @@ impl Protocol {
                             .find(|id| self.block_slot(*id).is_some_and(|s| s <= cutoff))
                     })
                     .unwrap_or(self.genesis);
-                let Some(candidate) = self.advance_head(self.fast, depth_head) else {
+                let Some(candidate) = self.advance_head(self.fast, depth_head, "depth") else {
                     return Ok(());
                 };
-                let Some(head) = self.advance_head(self.confirmed, candidate) else {
+                let Some(head) = self.advance_head(self.confirmed, candidate, "confirmed") else {
                     return Ok(());
                 };
                 let rule = if head == self.fast {
@@ -1297,6 +1312,10 @@ impl Protocol {
         if self.params.deadline(slot).is_none_or(|at| self.now > at)
             || self.processed.contains(&(slot, Phase::Vote))
         {
+            if self.debug_diagnostics {
+                tracing::debug!(target: "debug_diagnostics", event = "goldfish_late_build",
+                node = self.local.0, slot, now = self.now, deadline = self.params.deadline(slot));
+            }
             return Ok(());
         }
         let b = self
@@ -1342,12 +1361,19 @@ impl Protocol {
     }
     // ADVANCE's failed REQUIRE terminates this phase handler. Keep both
     // confirmed heads and the ordered application prefix on rejection.
-    fn advance_head(&self, old: Hash32, new: Hash32) -> Option<Hash32> {
+    fn advance_head(&self, old: Hash32, new: Hash32, rule: &str) -> Option<Hash32> {
         if self.extends(old, new) {
             Some(new)
         } else if self.extends(new, old) {
             Some(old)
         } else {
+            if self.debug_diagnostics {
+                tracing::debug!(target: "debug_diagnostics", event = "goldfish_advance_rejected",
+                node = self.local.0, slot = self.slot, rule, ?old, ?new,
+                old_height = self.value(old).map(|value| value.height),
+                new_height = self.value(new).map(|value| value.height),
+                confirmed = ?self.confirmed, fast = ?self.fast);
+            }
             None
         }
     }

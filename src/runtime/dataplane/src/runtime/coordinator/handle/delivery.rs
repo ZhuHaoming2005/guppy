@@ -1,8 +1,8 @@
 //! Delivery work outside the coordinator owner.
 
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use super::CommittedBlockMeasurement;
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use super::Instant;
 use super::{
     Address32, Arc, BTreeMap, CoordinatorCommand, CoordinatorHandle, DeliveryIntent,
@@ -46,7 +46,7 @@ impl CoordinatorHandle {
                     tokio::task::spawn_blocking(move || cpu.materialize_finalization(plan))
                         .await??;
                 let cursor = this.ledger.commit_finalized(prepared.batch).await?;
-                #[cfg(feature = "performance")]
+                #[cfg(feature = "benchmark")]
                 this.performance_metrics
                     .record_committed_blocks(&prepared.measured_blocks, Instant::now());
                 Ok((cursor, prepared.update))
@@ -95,7 +95,7 @@ impl CoordinatorHandle {
         let mut consumed_senders = BTreeMap::<Address32, Nonce>::new();
         let mut finalized_states = VecDeque::with_capacity(max_cached_states.min(blocks.len()));
         let mut store_blocks = Vec::with_capacity(blocks.len());
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         let mut measured_blocks = Vec::with_capacity(blocks.len());
         for super::super::FinalizationBlock {
             block,
@@ -146,7 +146,7 @@ impl CoordinatorHandle {
                     parent.state.clone(),
                 ));
             }
-            #[cfg(feature = "performance")]
+            #[cfg(feature = "benchmark")]
             measured_blocks.push(CommittedBlockMeasurement {
                 block_id: parent.block_id,
                 height: parent.height,
@@ -193,7 +193,7 @@ impl CoordinatorHandle {
         Ok(LedgerFinalization {
             batch,
             update,
-            #[cfg(feature = "performance")]
+            #[cfg(feature = "benchmark")]
             measured_blocks,
         })
     }

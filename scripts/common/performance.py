@@ -4,7 +4,7 @@
 The orchestrator does all signing and JSON encoding before validators start.
 During a measured run, a small fixed set of workers only streams prepared HTTP
 request bodies over persistent connections. Measurements come from each node's
-process-monotonic Performance-mode counters, never from client polling.
+process-monotonic benchmark counters, never from client polling.
 """
 
 from __future__ import annotations
@@ -239,7 +239,10 @@ def run_checked(arguments: list[str], cwd: Path = ROOT) -> str:
     return completed.stdout
 
 
-def performance_binary(skip_build: bool, requested: Path | None) -> Path:
+MODE_FEATURES = {"performance": "performance", "debug": "benchmark"}
+
+
+def performance_binary(skip_build: bool, requested: Path | None, *, mode: str = "performance") -> Path:
     binary = (requested or RELEASE / executable_name("guppy-node")).resolve()
     if not skip_build:
         run_checked(
@@ -250,15 +253,18 @@ def performance_binary(skip_build: bool, requested: Path | None) -> Path:
                 "guppy-node",
                 "--release",
                 "--features",
-                "performance",
+                MODE_FEATURES[mode],
                 "--locked",
+                "--offline",
             ]
         )
     if not binary.is_file():
         raise BenchmarkError(f"performance node binary does not exist: {binary}")
     help_text = run_checked([str(binary), "--help"])
-    if "--performance" not in help_text or "--debug" in help_text:
-        raise BenchmarkError(f"{binary} is not a Performance-mode build")
+    other_mode = "debug" if mode == "performance" else "performance"
+    if (f"--{mode}" not in help_text or f"--{other_mode}" in help_text
+            or "/performance/samples" not in help_text):
+        raise BenchmarkError(f"{binary} lacks --{mode} benchmark support; rebuild with --features {MODE_FEATURES[mode]}")
     return binary
 
 
@@ -509,9 +515,10 @@ def prepare_case(
 
 
 class Cluster:
-    def __init__(self, layout: Layout, binary: Path) -> None:
+    def __init__(self, layout: Layout, binary: Path, *, mode: str = "performance") -> None:
         self.layout = layout
         self.binary = binary
+        self.mode = mode
         self.processes: list[subprocess.Popen[bytes]] = []
         self.logs: list[tuple[Path, BinaryIO]] = []
 
@@ -522,7 +529,7 @@ class Cluster:
             log = path.open("ab", buffering=0)
             try:
                 process = subprocess.Popen(
-                    [str(self.binary), "--config", str(root / "node.toml"), "--performance"],
+                    [str(self.binary), "--config", str(root / "node.toml"), f"--{self.mode}"],
                     cwd=root,
                     stdin=subprocess.DEVNULL,
                     stdout=log,
@@ -1272,6 +1279,7 @@ def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 int(row["faults"]),
                 int(row["sleep_bound"]),
                 int(row["block_size"]),
+                str(row["mode"]),
             )
             groups.setdefault(key, []).append(row)
     result = []
@@ -1284,6 +1292,7 @@ def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "faults": key[1],
                 "sleep_bound": key[2],
                 "block_size": key[3],
+                "mode": key[4],
                 "repeats": len(group),
                 "throughput_mean_tps": statistics.fmean(throughput),
                 "throughput_stdev_tps": statistics.stdev(throughput) if len(group) > 1 else 0.0,
@@ -1312,6 +1321,8 @@ def parse_args(
     arguments: list[str] | None = None, *, defaults: dict[str, Any] | None = None,
 ) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=tuple(MODE_FEATURES), default="performance",
+                        help="validator run mode (default: performance; debug enables diagnostics)")
     parser.add_argument("--protocol", action="append", choices=[*PROTOCOLS, "all"])
     parser.add_argument("--faults", type=int, default=1)
     parser.add_argument("--committee-size", type=int, help="Use the same committee size for selected protocols with threshold key setup")
@@ -1437,6 +1448,7 @@ def validate_args(args: argparse.Namespace, *, remote: bool = False) -> tuple[li
 
 
 RESUME_ARGUMENTS = (
+    "mode",
     "committee_size",
     "faults",
     "sleep_bound",
@@ -1595,7 +1607,7 @@ def run_case(
         reserve,
         args.request_timeout,
         pending_capacity=layout.pending_capacity,
-    ) as load, (cluster_factory or Cluster)(layout, binary) as cluster:
+    ) as load, (cluster_factory(layout, binary) if cluster_factory else Cluster(layout, binary, mode=args.mode)) as cluster:
         cluster.start(args.startup_timeout)
         load.start()
         wait_until_primed(
@@ -1642,6 +1654,7 @@ def run_case(
         write_json(
             case_root / "performance-samples.json",
             {
+                "mode": args.mode.upper(),
                 "warmup": {"target_blocks": args.warmup_blocks, "starts": warmup_starts, "ends": warmup_ends},
                 "window": {
                     "target_blocks": args.measure_blocks,
@@ -1671,6 +1684,7 @@ def run_case(
         summary["certificate_scheme"] = preset.get("certificate_scheme", "threshold-bls12-381" if preset.get("threshold_quorum") else "protocol-defined")
         summary["progress_quorum"] = len(layout.endpoints) - args.faults - sleeps
         summary["warmup_blocks"] = args.warmup_blocks
+        summary["mode"] = args.mode.upper()
         summary["measure_blocks"] = args.measure_blocks
         summary["attempt"] = attempt
         if require_all_nodes:
@@ -1686,11 +1700,11 @@ def run_case(
         write_json(case_root / "attempt-summary.json", summary)
         if not summary["valid"]:
             raise BenchmarkError(summary["invalid_reasons"])
-        return (
-            summary,
-            case_blocks,
-            timeline_rows(protocol, block_size, repeat, window, samples_by_node),
-        )
+        case_timeline = timeline_rows(protocol, block_size, repeat, window, samples_by_node)
+        for rows in (case_blocks, case_timeline):
+            for row in rows:
+                row["mode"] = summary["mode"]
+        return summary, case_blocks, case_timeline
 
 
 def chain_agreement(

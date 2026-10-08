@@ -102,6 +102,13 @@ its host arrival timestamp before waiting for CPU. That exact host/generation
 reservation survives dispatch and sidecar preparation; rejected or cancelled
 inputs release it. Consensus engines, timers and the TLS writer stay on Tokio.
 
+Debug diagnostics report cumulative protocol SEND action attempts, logical
+payload/body bytes, local capacity waits and remote admission retries once per second. These are
+pre-framing counters, not NIC byte measurements or reconnect retransmission counts.
+Goldfish reports per-slot support, confirmation heads, ancestry rejection reasons and
+missed phase deadlines without changing fork choice. Default and Performance
+omit these counters, stage clock reads and the periodic SEND report timer.
+
 `resources.network` accepts `gossip_window` (default 4), `gossip_batch_bytes`
 (131072), and `gossip_flush_micros` (1000; zero flushes immediately). Window size
 is capped at the shared transport receive window (4), the outbound queue and

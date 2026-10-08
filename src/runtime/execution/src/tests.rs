@@ -1070,11 +1070,11 @@ fn block_byte_limits_match_canonical_header_and_body_boundaries() {
                 Err(ExecutionError::BlockLimit)
             ));
         } else {
-            assert!(
+            assert_eq!(
                 build(exact_bytes - 1)
                     .expect("oversized candidate leaves an empty proposal")
-                    .transactions()
-                    .is_empty()
+                    .transactions(),
+                []
             );
         }
 
@@ -1764,7 +1764,7 @@ fn proposal_builder_skips_bad_candidates_without_order_dependence() {
         &pool,
     )
     .expect("empty proposal");
-    assert!(empty.block().body.0.is_empty());
+    assert_eq!(empty.block().body.0, [] as [SignedTransfer; 0]);
 }
 
 #[test]

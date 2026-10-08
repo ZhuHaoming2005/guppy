@@ -228,7 +228,10 @@ fn ready_arriving_after_wake_boundary_cannot_change_delayed_entry() {
         },
     )
     .unwrap();
-    assert!(receive(p, 1801, late_ready).is_empty());
+    assert_eq!(
+        receive(p, 1801, late_ready),
+        [] as [consensus_guppy::Effect; 0]
+    );
     let effects = validated(p, 1802, &pending, true);
     assert!(
         effects
@@ -318,7 +321,10 @@ fn late_wake_validation_is_retained_for_next_odd_entry() {
         },
     )
     .unwrap();
-    assert!(validated(p, 1901, &b, true).is_empty());
+    assert_eq!(
+        validated(p, 1901, &b, true),
+        [] as [consensus_guppy::Effect; 0]
+    );
     assert!(!p.awake());
     assert!(!p.is_finalized(a_id));
     let effects = p

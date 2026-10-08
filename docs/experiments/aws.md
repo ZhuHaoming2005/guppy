@@ -61,6 +61,10 @@ and `results/`. To compile separately and reuse the build, run
 `experiment`. The latter works from Windows too; without it, use Linux.
 Builds use locked/offline release commands and keep compiler logs. Deployment
 uses the node binary directly; Python generates and signs the load.
+The default is `--mode performance`. For diagnostics, append `--mode debug` to
+`experiment`, or compile with `build --mode debug` and pass `--mode debug` to
+`run`. Switching modes requires rebuilding and deploying the corresponding
+binary; the controller records the mode in configuration and case results.
 
 Before the formal run, repeat pilots at the largest block capacity with one/two
 `--load-workers`, and freeze the worker count after checking load supply. Reuse

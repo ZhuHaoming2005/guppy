@@ -1,6 +1,6 @@
 //! Owner-thread state transitions and prepared-result installation.
 
-#[cfg(feature = "performance")]
+#[cfg(feature = "benchmark")]
 use super::Instant;
 use super::{
     ActionObjectKind, ActionObjectRef, Address32, AdmissionFailure, AdmissionInstallResult,
@@ -278,7 +278,7 @@ impl CoordinatorState {
         if parent.height.checked_add(1) != Some(target_height) {
             return None;
         }
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         let started_at = Instant::now();
         tracing::debug!(target: "dataplane::runtime",
             node = self.node_id.0,
@@ -309,9 +309,9 @@ impl CoordinatorState {
             candidate_index: self.pool.proposal_index(),
             followup,
             captured_pool_len,
-            #[cfg(feature = "performance")]
+            #[cfg(feature = "benchmark")]
             pending_transactions: u64::try_from(self.pool.len()).unwrap_or(u64::MAX),
-            #[cfg(feature = "performance")]
+            #[cfg(feature = "benchmark")]
             started_at,
         })
     }
@@ -348,10 +348,10 @@ impl CoordinatorState {
         let block_value = block_value(&executed);
         let block_ref = regular_block_ref(executed.block_id());
         let transaction_count = executed.transactions().len();
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         let transaction_count_u32 = executed.block().header.tx_count;
         self.install_executed(executed)?;
-        #[cfg(feature = "performance")]
+        #[cfg(feature = "benchmark")]
         self.performance_metrics.stage_local_proposal(
             block_value.block_id,
             plan.target_height,

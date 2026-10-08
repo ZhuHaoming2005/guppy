@@ -31,6 +31,8 @@ cargo run -p guppy-client --features all-verifiers --locked --offline -- --help
 `--offline` requires dependencies in the local Cargo cache. Cargo options precede
 `--`; executable arguments follow it. Add `--release` for optimized binaries.
 Node Performance mode additionally requires `--features performance`.
+Debug measurements use `--features benchmark`. The builds expose mutually
+exclusive `--performance` and `--debug` controls; switching modes recompiles.
 
 ## Local experiments
 
@@ -42,10 +44,16 @@ node configurations, then prepares a local run directory.
 python scripts/demo.py --protocol guppy --prepare-only
 python scripts/demo.py --protocol guppy --skip-build --force --launch silent
 python scripts/performance_benchmark.py --protocol guppy
+python scripts/performance_benchmark.py --protocol guppy --mode debug
 ```
 
 Select `goldfish` for the other protocol; benchmark `--protocol all` runs both.
 Use each script's `--help` for committee sizes, timing, output and workload options.
+Performance scripts default to `--mode performance`; `--mode debug` rebuilds
+with diagnostics and records the mode in results. With `--skip-build`, supply
+a binary compiled with the selected feature above.
+Scripts verify both the selected mode and the compiled measurement endpoint
+before preparing cases. CSV results retain the mode, including aggregates.
 Benchmark `--resume <output>` requires matching arguments, effective batch sizes,
 Genesis limits and node binary hash; incomplete configuration records are rejected.
 For a single-AZ AWS experiment with five validators and a separate controller,
@@ -81,7 +89,7 @@ the HTTP surface; [logging](src/apps/logging/README.md) describes outputs and fi
 |---|---|---|
 | Default | File SQLite, WAL, `synchronous=FULL` | Console and file logging |
 | Debug | Process-local SQLite | Consensus and ledger console output plus file logging |
-| Performance | Process-local SQLite | Auxiliary work omitted; node logging disabled |
+| Performance | Process-local SQLite | Auxiliary work omitted; bounded nonblocking ERROR output on stderr |
 
 All modes use the same validation and voting rules and retain the live engine and
 queued traffic through sleep. File-backed application data does not provide private

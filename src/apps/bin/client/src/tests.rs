@@ -1165,7 +1165,7 @@ async fn transaction_query_isolates_bad_evidence_before_collecting_delayed_recei
     assert_eq!(result["valid_receipts"], 2);
     assert_eq!(result["node_snapshots"].as_array().map(Vec::len), Some(1));
     let errors = result["node_errors"].as_array().expect("node errors");
-    assert!(!errors.is_empty());
+    assert_ne!(errors.as_slice(), [] as [serde_json::Value; 0]);
     assert!(errors.iter().all(|error| {
         error["node"] == bad.endpoint
             && error["error"]

@@ -303,8 +303,8 @@ mod tests {
         for registration in REGISTRATIONS {
             registration.semantics.validate().expect("valid semantics");
             assert!(ids.insert(registration.semantics.protocol_id));
-            assert!(!registration.diagnostic_name.is_empty());
-            assert!(!registration.manifest_json.is_empty());
+            assert_ne!(registration.diagnostic_name, "");
+            assert_ne!(registration.manifest_json, "");
             assert!(
                 registration
                     .payload_specs

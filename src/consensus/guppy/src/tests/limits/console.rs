@@ -66,7 +66,7 @@ fn console_reports_only_admitted_messages_and_completed_wake_entry() {
             .unwrap()
             .is_none()
     );
-    assert!(capture.text().is_empty());
+    assert_eq!(capture.text(), "");
     tick(&mut *engine, 1000);
     assert_eq!(capture.text().matches("awake (view=-, slot=1)").count(), 1);
     assert_eq!(
@@ -97,7 +97,7 @@ fn console_reports_only_admitted_messages_and_completed_wake_entry() {
             .unwrap()
             .is_none()
     );
-    assert!(capture.text().is_empty());
+    assert_eq!(capture.text(), "");
     apply(&mut *engine, vote.clone(), 1001);
     apply(&mut *engine, vote, 1002);
     assert_eq!(
@@ -129,7 +129,7 @@ fn console_reports_only_admitted_messages_and_completed_wake_entry() {
             .unwrap()
             .is_none()
     );
-    assert!(capture.text().is_empty());
+    assert_eq!(capture.text(), "");
     build(&mut *engine, value, 1003);
     assert_eq!(
         capture
@@ -147,7 +147,7 @@ fn console_reports_only_admitted_messages_and_completed_wake_entry() {
             .unwrap()
             .is_none()
     );
-    assert!(capture.text().is_empty());
+    assert_eq!(capture.text(), "");
     tick(&mut *engine, 1201);
     assert_eq!(capture.text().matches("broadcast READY").count(), 1);
     assert!(capture.text().contains("entered slot (view=-, slot=2)"));
