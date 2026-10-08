@@ -13,6 +13,26 @@ pub(in crate::runtime::coordinator) struct PreparedBlockCache {
         std::collections::VecDeque<Arc<CachedPreparedBlock>>,
     pending: std::collections::BTreeMap<(u64, BlockId), Vec<PendingSidecar>>,
     fetches: std::collections::BTreeMap<(u64, BlockId), std::sync::Weak<tokio::sync::Mutex<()>>>,
+    executions: std::collections::BTreeMap<(u64, BlockId), std::sync::Weak<tokio::sync::Mutex<()>>>,
+    #[cfg(test)]
+    pub(in crate::runtime::coordinator) validation_jobs_started: usize,
+}
+
+fn block_lock(
+    locks: &mut std::collections::BTreeMap<(u64, BlockId), std::sync::Weak<tokio::sync::Mutex<()>>>,
+    generation: u64,
+    block_id: BlockId,
+) -> Arc<tokio::sync::Mutex<()>> {
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks
+        .get(&(generation, block_id))
+        .and_then(std::sync::Weak::upgrade)
+    {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert((generation, block_id), Arc::downgrade(&lock));
+    lock
 }
 
 struct PendingSidecar {
@@ -70,19 +90,19 @@ impl CoordinatorHandle {
             .prepared_block
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.fetches.retain(|_, lock| lock.strong_count() != 0);
-        if let Some(lock) = cache
-            .fetches
-            .get(&(generation, block_id))
-            .and_then(std::sync::Weak::upgrade)
-        {
-            return lock;
-        }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        cache
-            .fetches
-            .insert((generation, block_id), Arc::downgrade(&lock));
-        lock
+        block_lock(&mut cache.fetches, generation, block_id)
+    }
+
+    pub(in crate::runtime::coordinator) fn validation_execution_lock(
+        &self,
+        generation: u64,
+        block_id: BlockId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut cache = self
+            .prepared_block
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        block_lock(&mut cache.executions, generation, block_id)
     }
 
     pub(in crate::runtime::coordinator) fn cached_prepared_block(

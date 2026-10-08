@@ -109,7 +109,7 @@ pub struct StateStorageLimits {
 impl Default for StateStorageLimits {
     fn default() -> Self {
         Self {
-            max_cache_nodes: 8192,
+            max_cache_nodes: 32768,
             max_database_bytes: 4 * 1024 * 1024 * 1024,
             max_snapshot_archive_bytes: default_snapshot_archive_bytes(),
         }

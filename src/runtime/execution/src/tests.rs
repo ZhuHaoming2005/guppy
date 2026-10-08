@@ -810,6 +810,7 @@ fn proposal_parent_accounts_yield_to_funding_and_nonce_updates() {
     let sender = key(24);
     let funded = key(25);
     let recipient = address(&key(26));
+    let later_recipient = address(&key(27));
     let original = parent([
         (
             address(&sender),
@@ -833,7 +834,7 @@ fn proposal_parent_accounts_yield_to_funding_and_nonce_updates() {
                 transfer(&sender, address(&funded), 3, 0),
                 transfer(&funded, recipient, 3, 0),
                 transfer(&sender, address(&funded), 2, 1),
-                transfer(&funded, recipient, 2, 1),
+                transfer(&funded, later_recipient, 2, 1),
             ],
         )
         .unwrap();
@@ -859,7 +860,13 @@ fn proposal_parent_accounts_yield_to_funding_and_nonce_updates() {
             );
             assert_eq!(parent.state.account(account).next_nonce, Nonce(0));
         }
-        assert_eq!(built.post_state().account(recipient).balance, Balance(5));
+        assert_eq!(built.post_state().account(recipient).balance, Balance(3));
+        assert_eq!(
+            built.post_state().account(later_recipient).balance,
+            Balance(2)
+        );
+        assert!(!parent.state.contains_account(recipient));
+        assert!(!parent.state.contains_account(later_recipient));
         let prepared = prepare_block(
             config(),
             parent,
@@ -921,19 +928,21 @@ fn proposal_conflict_waves_are_deterministic_across_worker_counts() {
         &ExecutionPool::new(1),
     )
     .expect("serial proposal waves");
-    let parallel = build_block_from_verified_with_pool(
-        config(),
-        &parent,
-        verified_candidates.into_iter().rev(),
-        7,
-        1_000_000,
-        &ExecutionPool::new(4),
-    )
-    .expect("parallel proposal waves");
-    assert_eq!(parallel, serial);
+    for workers in [2, 4] {
+        let parallel = build_block_from_verified_with_pool(
+            config(),
+            &parent,
+            verified_candidates.iter().rev().cloned(),
+            7,
+            1_000_000,
+            &ExecutionPool::new(workers),
+        )
+        .expect("parallel proposal waves");
+        assert_eq!(parallel, serial);
+    }
     // Fill the block partway through a later nonce cohort, with more resident
     // candidates remaining. Input order and lookup-table seeds cannot affect it.
-    assert_eq!(parallel.block().header.tx_count, 7);
+    assert_eq!(serial.block().header.tx_count, 7);
 }
 
 #[test]

@@ -84,6 +84,9 @@ Missing application blocks use verified SYNC; concurrent validations of the same
 block share one generation-bound fetch lock and reuse prepared content. Cancellation
 releases that lock, and bounded caches may evict only optional data. Content leases,
 parent checks and full block execution remain mandatory.
+Execution has a separate generation/block lock: concurrent validators recheck the
+installed result after waiting and reuse its execution. Each action retains its
+own authorization and completion; network fetches cannot hold this execution lock.
 
 Global SEND pressure retains the exact action until capacity becomes available;
 worker completion continues while admission waits. Each peer's resident bound
@@ -101,6 +104,9 @@ when a session is cancelled. A complete protocol frame (or final fragment) reser
 its host arrival timestamp before waiting for CPU. That exact host/generation
 reservation survives dispatch and sidecar preparation; rejected or cancelled
 inputs release it. Consensus engines, timers and the TLS writer stay on Tokio.
+Incomplete fragments of at most 16 KiB validate framing and append inline, avoiding
+a semaphore wait and blocking-worker handoff for every chunk. The final fragment
+still performs full decoding and authentication on the bounded worker path.
 
 Debug diagnostics report cumulative protocol SEND action attempts, logical
 payload/body bytes, local capacity waits and remote admission retries once per second. These are
@@ -140,6 +146,15 @@ version outside the coordinator.
 Admission queries finalized transaction IDs after capturing this version, then
 rechecks the cursor before installation. State-index misses pin their nodes and
 release the database/cache lock before hashing and decoding them.
+Committed nodes populate the bounded decoded cache directly, with descriptor-only
+children so cached branches cannot retain whole resident trees. SQLite reuses read
+and insert statements, inserts at most 128 nodes per statement, and has an 8 MiB
+page-cache target for this disposable index. Duplicate nodes do not increase the
+collection byte charge; the whole snapshot still commits in one transaction.
+Repeated node commitments reuse their cached allocations rather than rebuilding
+descriptor children or refreshing write-only entries in the read LRU.
+An already persisted version skips write-cache scanning and loads evicted nodes
+on demand; its root lease still protects the complete version during collection.
 
 State commitments use SHA-256 through `crypto::domain_hash`: the empty state is
 `H("state/empty", [])`; an explicit account leaf is
@@ -160,13 +175,14 @@ must be preserved. Old canonical genesis and snapshots fail current root checks.
 There is no fallback commitment, data conversion or database replacement. Human
 genesis account input and the 32-byte API/wire root fields retain their shape.
 
-Proposal construction and block validation split large in-memory state updates
+Proposal construction and block validation split large state updates
 into disjoint Patricia subtrees on the existing consensus execution pool. Jobs
 share sorted input and retain their immutable parent; their number is capped at
-twice the worker count, with batches below 512 updates remaining serial. Results
-are bound to one plan and merged in address order before producing a snapshot.
-Backed state updates remain serial and persist once after computation. Coordinator
-generation, authorization and parent checks still govern installation.
+twice the worker count, with batches below 512 in-memory or 1024 backed updates
+remaining serial. Results are bound to one plan and merged in address order before
+producing a snapshot.
+Backed plans resolve only their partition frontier and persist once after computation.
+Coordinator generation, authorization and parent checks still govern installation.
 
 Admission incrementally maintains persistent transaction and sender/nonce indexes.
 Proposal capture shares both snapshots without walking the resident pool. The
@@ -177,9 +193,12 @@ entries remain available to other parents. Admission item/byte limits bound the
 snapshots; capability, lifetime, block-byte and parent checks still apply. Exhausted
 candidates wait for admission/finalization progress instead of rescanning windows.
 Batch account reads traverse shared Patricia prefixes once. Proposals capture sender
-accounts and read other recipients on demand. Validation captures all accessed
-accounts into contiguous slots for its own parent; workers read immutable waves
-and account deltas update these slots between waves.
+accounts into contiguous slots and batch new recipients only from each selected wave.
+Validation captures all accessed accounts into the same slots for its own parent;
+workers read immutable waves and account deltas update these slots between waves.
+Ready-candidate checks reuse the sender value captured for their current nonce.
+Conflict indexes use hash lookups; input order determines waves and transaction
+order, independent of hash-table iteration order.
 Transfer deltas and result hashing use fixed-capacity stack storage. Canonical
 block preparation retains the original shared bytes and borrows transaction ranges
 for cache lookup; misses still undergo full validation and signature verification.
@@ -235,7 +254,7 @@ protocol state, actions, inboxes or timers.
 
 ## Storage limits
 
-`resources.state_storage` configures `max_cache_nodes` (8192 by default),
+`resources.state_storage` configures `max_cache_nodes` (32768 by default),
 `max_database_bytes` (4 GiB for the disposable Default index), and
 `max_snapshot_archive_bytes` (128 MiB for the public archive). Each database
 requires at least 1 MiB. These are local resource limits, separate from consensus

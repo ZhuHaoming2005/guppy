@@ -196,7 +196,7 @@ fn backed_update_jobs_pin_parent_and_persist_only_at_finish() {
     let mut plan = parent.plan_update(&updates, 4);
     plan.partition(4, 1);
     let jobs = plan.jobs();
-    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs.len(), 2);
     drop(parent);
     storage.collect().unwrap();
     let results = jobs.into_iter().map(StateUpdateJob::execute).collect();
@@ -205,6 +205,45 @@ fn backed_update_jobs_pin_parent_and_persist_only_at_finish() {
     storage.collect().unwrap();
     assert_eq!(next.ordered_accounts(), expected);
     assert_eq!(next.account_count(), 3);
+}
+
+#[test]
+fn partitioned_backed_updates_match_memory_with_new_accounts_and_retained_roots() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StateStorage::temporary(directory.path(), 64, 16 * 1024 * 1024).unwrap();
+    let accounts = (0_u32..1024).map(|index| {
+        (
+            Address32(crypto::raw_sha256(&index.to_le_bytes()).0),
+            state(10, 0),
+        )
+    });
+    let memory = StateSnapshot::new(accounts).unwrap();
+    let parent = memory.backed_by(Arc::clone(&storage)).unwrap();
+    let updates = (0_u32..1280)
+        .map(|index| {
+            (
+                Address32(crypto::raw_sha256(&index.to_le_bytes()).0),
+                state(9, 1),
+            )
+        })
+        .collect();
+    let expected = memory.apply_ordered(&updates).unwrap();
+    let plan = parent.plan_update(&updates, 8);
+    let jobs = plan.jobs();
+    assert!(jobs.len() > 1 && jobs.len() <= 8);
+    let results = jobs
+        .into_iter()
+        .rev()
+        .map(StateUpdateJob::execute)
+        .collect();
+    storage.collect().unwrap();
+    let next = plan.finish(results).unwrap();
+    storage.collect().unwrap();
+    assert_eq!(next.root(), expected.root());
+    assert_eq!(next.ordered_accounts(), expected.ordered_accounts());
+    assert_eq!(parent.ordered_accounts(), memory.ordered_accounts());
+    assert_eq!(next.account_count(), 1280);
+    assert!(storage.cached_nodes() <= 64);
 }
 
 #[test]

@@ -13,7 +13,7 @@ struct Progress {
 #[derive(Clone)]
 struct ValidationProbe {
     values: VecDeque<BlockValue>,
-    active: BTreeMap<BlockId, WorkAuthorization>,
+    active: BTreeMap<BlockId, (WorkAuthorization, usize)>,
     progress: Progress,
     observed: Arc<Mutex<Progress>>,
 }
@@ -38,7 +38,10 @@ impl ValidationProbe {
             subject: WorkSubject::Block { block_id },
             authorization_digest: Hash32(block_id.0),
         };
-        self.active.insert(block_id, auth.clone());
+        self.active
+            .entry(block_id)
+            .and_modify(|(_, count)| *count += 1)
+            .or_insert((auth.clone(), 1));
         let body = CanonicalActionBody::LocalWork {
             work: LocalWorkBody::ValidateBlock {
                 block_id,
@@ -90,7 +93,7 @@ impl ConsensusEngine for ValidationProbe {
                 available,
                 ..
             } => {
-                let auth = self.active.get(&block_id).expect("live validation");
+                let (auth, _) = self.active.get(&block_id).expect("live validation");
                 assert_eq!(
                     (class, authorization_digest),
                     (auth.class, auth.authorization_digest)
@@ -107,7 +110,11 @@ impl ConsensusEngine for ValidationProbe {
                 let WorkSubject::Block { block_id } = subject else {
                     panic!("chain target")
                 };
-                self.active.remove(&block_id);
+                let (_, count) = self.active.get_mut(&block_id).expect("live validation");
+                *count -= 1;
+                if *count == 0 {
+                    self.active.remove(&block_id);
+                }
                 if outcome == 1 {
                     assert_eq!(block_value.unwrap().block_id, block_id);
                 }
@@ -128,7 +135,7 @@ impl ConsensusEngine for ValidationProbe {
     }
 
     fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
-        self.active.values().cloned().collect()
+        self.active.values().map(|(auth, _)| auth.clone()).collect()
     }
 }
 
@@ -690,6 +697,120 @@ async fn application_fetches_share_a_lock_only_within_the_same_generation_and_bl
         &first,
         &coordinator.validation_fetch_lock(STARTUP_GENERATION, types::BlockId([2; 32]))
     ));
+    let execution =
+        coordinator.validation_execution_lock(STARTUP_GENERATION, types::BlockId([1; 32]));
+    assert!(!Arc::ptr_eq(&first, &execution));
+    assert!(Arc::ptr_eq(
+        &execution,
+        &coordinator.validation_execution_lock(STARTUP_GENERATION, types::BlockId([1; 32]))
+    ));
+}
+
+#[tokio::test]
+async fn concurrent_block_validations_reuse_execution_and_keep_exact_block_values() {
+    let genesis = retained_genesis();
+    let (_directory, coordinator) = coordinator_for(&genesis);
+    let block = empty_chain(&genesis, 1).pop().unwrap();
+    let value = block_value(&block);
+    let probe = ValidationProbe::new(vec![value.clone(), value.clone()]);
+    let observed = Arc::clone(&probe.observed);
+    let mut running = test_host(Box::new(probe));
+    hint(&running.handle, 1).await;
+    let first = running.lanes.local_work.recv().await.unwrap();
+    hint(&running.handle, 2).await;
+    let second = running.lanes.local_work.recv().await.unwrap();
+    assert_ne!(first.context.ticket, second.context.ticket);
+    let lock = coordinator.validation_execution_lock(STARTUP_GENERATION, value.block_id);
+    let barrier = lock.lock().await;
+    let validate = |ticket, value| {
+        let coordinator = coordinator.clone();
+        let host = running.handle.clone();
+        let bytes = block.canonical_block_bytes().into();
+        tokio::spawn(async move {
+            coordinator
+                .execute_block_validation(host, ticket, value, Some(bytes), false)
+                .await
+        })
+    };
+    let first_validation = validate(first.context.ticket, value.clone());
+    let second_validation = validate(second.context.ticket, value.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // The test and both requests own the lock after capturing unexecuted content.
+        while Arc::strong_count(&lock) != 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both validations reach the execution barrier");
+    assert_eq!(
+        coordinator
+            .prepared_block
+            .lock()
+            .unwrap()
+            .validation_jobs_started,
+        0
+    );
+    drop(barrier);
+    let (first_result, second_result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(first_validation, second_validation)
+    })
+    .await
+    .expect("both validations finish");
+    let execution = |result: Result<BlockValidationResult>| {
+        let BlockValidationResult::Valid {
+            execution: Some(execution),
+            ..
+        } = result.unwrap()
+        else {
+            panic!("valid execution")
+        };
+        execution
+    };
+    assert!(Arc::ptr_eq(
+        &execution(first_result.unwrap()),
+        &execution(second_result.unwrap())
+    ));
+    assert_eq!(
+        coordinator
+            .prepared_block
+            .lock()
+            .unwrap()
+            .validation_jobs_started,
+        1,
+        "duplicate validation must not start another CPU job"
+    );
+    let wrong = BlockValue {
+        height: value.height + 1,
+        ..value.clone()
+    };
+    assert!(matches!(
+        validate(first.context.ticket, wrong)
+            .await
+            .unwrap()
+            .unwrap(),
+        BlockValidationResult::Invalid
+    ));
+    for ticket in [first.context.ticket, second.context.ticket] {
+        assert!(matches!(
+            running
+                .handle
+                .complete_with_backpressure(ActionCompletion::Validation {
+                    ticket,
+                    completion: ValidationCompletion::Valid {
+                        block_value: Some(value.clone()),
+                    },
+                })
+                .await
+                .unwrap(),
+            CompletionDisposition::Applied
+        ));
+    }
+    assert_eq!(
+        observed.lock().unwrap().validated,
+        [(value.block_id, 1), (value.block_id, 1)]
+    );
+    running.handle.shutdown().await.unwrap();
+    running.task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

@@ -2,9 +2,9 @@
 
 use super::{AccountState, Address32, Hash32, PatriciaNode, StateError};
 use borsh::{BorshDeserialize, BorshSerialize};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params_from_iter};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{Arc, Mutex, mpsc},
 };
@@ -15,6 +15,17 @@ pub(super) struct NodeDescriptor {
     pub depth: u16,
     pub representative: Address32,
     pub hash: Hash32,
+}
+
+impl NodeDescriptor {
+    fn from_node(key: Hash32, node: &PatriciaNode) -> Self {
+        Self {
+            key,
+            depth: node.depth(),
+            representative: node.representative(),
+            hash: node.hash(),
+        }
+    }
 }
 
 #[derive(BorshSerialize, BorshDeserialize)]
@@ -33,7 +44,7 @@ enum NodeRecord {
 
 struct StorageInner {
     connection: Connection,
-    cache: BTreeMap<Hash32, (u64, Arc<PatriciaNode>)>,
+    cache: HashMap<Hash32, (u64, Arc<PatriciaNode>)>,
     cache_order: BTreeMap<u64, Hash32>,
     clock: u64,
     roots: BTreeMap<Hash32, usize>,
@@ -46,6 +57,23 @@ struct StorageInner {
 }
 
 impl StorageInner {
+    fn cache_node(&mut self, key: Hash32, node: Arc<PatriciaNode>) {
+        let age = self.next_cache_age();
+        if let Some((old_age, cached)) = self.cache.get_mut(&key) {
+            self.cache_order.remove(old_age);
+            *old_age = age;
+            *cached = node;
+        } else {
+            if self.cache.len() == self.max_cache_nodes
+                && let Some((_, oldest)) = self.cache_order.pop_first()
+            {
+                self.cache.remove(&oldest);
+            }
+            self.cache.insert(key, (age, node));
+        }
+        self.cache_order.insert(age, key);
+    }
+
     fn next_cache_age(&mut self) -> u64 {
         if self.clock == u64::MAX {
             self.cache.clear();
@@ -123,7 +151,7 @@ impl StateStorage {
         connection
             .execute_batch(
                 "PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF;
-            PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;
+            PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;
             CREATE TABLE nodes (key BLOB PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID;
             CREATE TABLE live_nodes (key BLOB PRIMARY KEY, visited INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
             CREATE INDEX pending_nodes ON live_nodes(visited,key);",
@@ -136,7 +164,7 @@ impl StateStorage {
         let storage = Arc::new(Self {
             inner: Mutex::new(StorageInner {
                 connection,
-                cache: BTreeMap::new(),
+                cache: HashMap::new(),
                 roots: BTreeMap::new(),
                 cache_order: BTreeMap::new(),
                 clock: 0,
@@ -187,20 +215,19 @@ impl StateStorage {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let age = inner.next_cache_age();
-        if let Some((old_age, node)) = inner.cache.remove(&descriptor.key) {
-            check_descriptor(&node, descriptor)?;
+        if let Some((cached_age, node)) = inner.cache.get_mut(&descriptor.key) {
+            check_descriptor(node, descriptor)?;
+            let old_age = std::mem::replace(cached_age, age);
+            let node = Arc::clone(node);
             inner.cache_order.remove(&old_age);
             inner.cache_order.insert(age, descriptor.key);
-            inner.cache.insert(descriptor.key, (age, Arc::clone(&node)));
             return Ok(node);
         }
         let bytes: Vec<u8> = inner
             .connection
-            .query_row(
-                "SELECT body FROM nodes WHERE key=?1",
-                [descriptor.key.as_bytes().as_slice()],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT body FROM nodes WHERE key=?1")
+            .map_err(storage_error)?
+            .query_row([descriptor.key.as_bytes().as_slice()], |row| row.get(0))
             .map_err(storage_error)?;
         // Pin this node while decoding outside the database/cache lock. A
         // collector already in progress must also discover the transient root.
@@ -248,22 +275,11 @@ impl StateStorage {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let age = inner.next_cache_age();
-        if let Some((old_age, cached)) = inner.cache.remove(&descriptor.key) {
-            inner.cache_order.remove(&old_age);
-            inner.cache_order.insert(age, descriptor.key);
-            inner
-                .cache
-                .insert(descriptor.key, (age, Arc::clone(&cached)));
-            return Ok(cached);
-        }
-        if inner.cache.len() == inner.max_cache_nodes
-            && let Some((_, key)) = inner.cache_order.pop_first()
-        {
-            inner.cache.remove(&key);
-        }
-        inner.cache_order.insert(age, descriptor.key);
-        inner.cache.insert(descriptor.key, (age, Arc::clone(&node)));
+        let node = inner
+            .cache
+            .get(&descriptor.key)
+            .map_or(node, |(_, cached)| Arc::clone(cached));
+        inner.cache_node(descriptor.key, Arc::clone(&node));
         Ok(node)
     }
 
@@ -293,6 +309,14 @@ impl StateStorage {
             result => result.map_err(storage_error)?,
         };
         inner.inserted_bytes = inner.inserted_bytes.saturating_add(added);
+        // Only committed shallow nodes enter the cache; children stay descriptors.
+        if added != 0 {
+            for record in records {
+                if !inner.cache.contains_key(&record.key) {
+                    inner.cache_node(record.key, record.into_cached_node());
+                }
+            }
+        }
         *inner.roots.entry(descriptor.key).or_default() += 1;
         Ok((
             Arc::new(PatriciaNode::Stored(descriptor)),
@@ -328,18 +352,26 @@ impl StateStorage {
 fn insert_records(
     inner: &mut StorageInner,
     descriptor: NodeDescriptor,
-    records: &[(Hash32, Vec<u8>)],
+    records: &[EncodedNode],
 ) -> rusqlite::Result<u64> {
     let collecting = inner.collecting;
     let transaction = inner.connection.transaction()?;
     let mut added = 0_u64;
-    {
-        let mut insert =
-            transaction.prepare("INSERT OR IGNORE INTO nodes(key,body) VALUES(?1,?2)")?;
-        for (key, bytes) in records {
-            if insert.execute(params![key.as_bytes().as_slice(), bytes])? != 0 {
-                added = added.saturating_add(bytes.len() as u64 + 64);
-            }
+    // Keep parameter and RETURNING buffers bounded, including partial final batches.
+    for batch in records.chunks(128) {
+        let sql = format!(
+            "INSERT OR IGNORE INTO nodes(key,body) VALUES {} RETURNING length(body)+64",
+            std::iter::repeat_n("(?,?)", batch.len())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut insert = transaction.prepare_cached(&sql)?;
+        let mut rows =
+            insert.query(params_from_iter(batch.iter().flat_map(|record| {
+                [record.key.as_bytes().as_slice(), record.bytes.as_slice()]
+            })))?;
+        while let Some(row) = rows.next()? {
+            added = added.saturating_add(row.get::<_, u64>(0)?);
         }
     }
     if collecting {
@@ -352,11 +384,40 @@ fn insert_records(
     Ok(added)
 }
 
+struct EncodedNode {
+    key: Hash32,
+    bytes: Vec<u8>,
+    node: Arc<PatriciaNode>,
+    children: Option<(Hash32, Hash32)>,
+}
+
+impl EncodedNode {
+    fn into_cached_node(self) -> Arc<PatriciaNode> {
+        let Some((left_key, right_key)) = self.children else {
+            return self.node;
+        };
+        let PatriciaNode::Branch { left, right, .. } = self.node.as_ref() else {
+            unreachable!("encoded branch")
+        };
+        Arc::new(PatriciaNode::Branch {
+            depth: self.node.depth(),
+            representative: self.node.representative(),
+            left: Arc::new(PatriciaNode::Stored(NodeDescriptor::from_node(
+                left_key, left,
+            ))),
+            right: Arc::new(PatriciaNode::Stored(NodeDescriptor::from_node(
+                right_key, right,
+            ))),
+            hash: self.node.hash(),
+        })
+    }
+}
+
 fn encode_nodes(
-    node: &PatriciaNode,
-    records: &mut Vec<(Hash32, Vec<u8>)>,
+    node: &Arc<PatriciaNode>,
+    records: &mut Vec<EncodedNode>,
 ) -> Result<NodeDescriptor, StateError> {
-    let record = match node {
+    let record = match node.as_ref() {
         PatriciaNode::Stored(descriptor) => return Ok(*descriptor),
         PatriciaNode::Leaf { address, state, .. } => NodeRecord::Leaf {
             address: *address,
@@ -373,13 +434,17 @@ fn encode_nodes(
     };
     let bytes = borsh::to_vec(&record).map_err(storage_error)?;
     let key = crypto::domain_hash("runtime/state-node", &bytes)?;
-    records.push((key, bytes));
-    Ok(NodeDescriptor {
+    let children = match &record {
+        NodeRecord::Leaf { .. } => None,
+        NodeRecord::Branch { left, right, .. } => Some((left.key, right.key)),
+    };
+    records.push(EncodedNode {
         key,
-        depth: node.depth(),
-        representative: node.representative(),
-        hash: node.hash(),
-    })
+        bytes,
+        node: Arc::clone(node),
+        children,
+    });
+    Ok(NodeDescriptor::from_node(key, node))
 }
 
 fn check_descriptor(node: &PatriciaNode, descriptor: NodeDescriptor) -> Result<(), StateError> {
@@ -402,6 +467,65 @@ fn storage_error(error: impl std::fmt::Display) -> StateError {
 mod tests {
     use super::*;
     use crate::StateSnapshot;
+    use rusqlite::params;
+
+    #[test]
+    fn batched_inserts_charge_only_new_nodes_across_partial_batches() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateStorage::temporary(directory.path(), 16, 1_048_576).unwrap();
+        let snapshot = StateSnapshot::new((0_u32..150).map(|index| {
+            (
+                Address32(crypto::raw_sha256(&index.to_le_bytes()).0),
+                AccountState::default(),
+            )
+        }))
+        .unwrap();
+        let first = snapshot.backed_by(Arc::clone(&storage)).unwrap();
+        let charged = storage.inner.lock().unwrap().inserted_bytes;
+        {
+            let mut inner = storage.inner.lock().unwrap();
+            inner.cache.clear();
+            inner.cache_order.clear();
+        }
+        let second = snapshot.backed_by(Arc::clone(&storage)).unwrap();
+        let inner = storage.inner.lock().unwrap();
+        let (count, bytes): (usize, u64) = inner
+            .connection
+            .query_row(
+                "SELECT count(*),sum(length(body)+64) FROM nodes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 299);
+        assert_eq!(charged, bytes);
+        assert_eq!(inner.inserted_bytes, bytes);
+        drop(inner);
+        drop(first);
+        storage.collect().unwrap();
+        assert_eq!(snapshot.ordered_accounts(), second.ordered_accounts());
+    }
+
+    #[test]
+    fn persisted_cache_nodes_do_not_retain_resident_child_trees() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateStorage::temporary(directory.path(), 16, 1_048_576).unwrap();
+        let memory = StateSnapshot::new(
+            (0..8).map(|address| (Address32([address; 32]), AccountState::default())),
+        )
+        .unwrap();
+        let backed = memory.backed_by(Arc::clone(&storage)).unwrap();
+        let inner = storage.inner.lock().unwrap();
+        assert_eq!(inner.cache.len(), 15);
+        for (_, node) in inner.cache.values() {
+            if let PatriciaNode::Branch { left, right, .. } = node.as_ref() {
+                assert!(matches!(left.as_ref(), PatriciaNode::Stored(_)));
+                assert!(matches!(right.as_ref(), PatriciaNode::Stored(_)));
+            }
+        }
+        drop(inner);
+        assert_eq!(backed.ordered_accounts(), memory.ordered_accounts());
+    }
 
     #[test]
     fn stored_branches_reject_noncanonical_shape_before_caching() {
@@ -461,6 +585,11 @@ mod tests {
         let (live, _live_lease) = persist_leaf(&storage, 1);
         let cached = storage.load(live).unwrap();
         let (loading, lease) = persist_leaf(&storage, 2);
+        {
+            let mut inner = storage.inner.lock().unwrap();
+            let (age, _) = inner.cache.remove(&loading.key).unwrap();
+            inner.cache_order.remove(&age);
+        }
         let (paused, pause) = mpsc::sync_channel(1);
         let (release, resume) = mpsc::sync_channel(1);
         let reader = Arc::clone(&storage);

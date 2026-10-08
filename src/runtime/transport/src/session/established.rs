@@ -104,35 +104,7 @@ impl EstablishedSession {
         frame: ConnectionFrame,
         codec: &dyn ProtocolCodec,
     ) -> Result<AcceptedInbound, TransportError> {
-        frame.validate(ConnectionPhase::Established, self.frame_limits.wire)?;
-        let Some(ConnectionBody::Session(session)) = frame.body else {
-            return Err(TransportError::Domain(
-                "handshake frame after establishment",
-            ));
-        };
-        if session.session_id.as_slice() != self.handshake.session_id.as_bytes() {
-            return Err(TransportError::Domain("session framing"));
-        }
-        let received = session
-            .frame_seq
-            .ok_or(TransportError::Domain("missing frame sequence"))?;
-        if received != self.next_inbound_sequence {
-            return Err(TransportError::Sequence {
-                expected: self.next_inbound_sequence,
-                received,
-            });
-        }
-        self.next_inbound_sequence = self
-            .next_inbound_sequence
-            .checked_add(1)
-            .ok_or(TransportError::SequenceExhausted)?;
-        let Some(body) = self.fragments.accept(
-            session
-                .body
-                .ok_or(TransportError::Domain("missing session body"))?,
-            self.frame_limits,
-        )?
-        else {
+        let Some(body) = self.accept_inbound_frame(frame)? else {
             return Ok(AcceptedInbound::Pending);
         };
         match body {
@@ -165,6 +137,40 @@ impl EstablishedSession {
                 decode_control(&frame)?,
             ))),
         }
+    }
+
+    pub(crate) fn accept_inbound_frame(
+        &mut self,
+        frame: ConnectionFrame,
+    ) -> Result<Option<SessionBody>, TransportError> {
+        frame.validate(ConnectionPhase::Established, self.frame_limits.wire)?;
+        let Some(ConnectionBody::Session(session)) = frame.body else {
+            return Err(TransportError::Domain(
+                "handshake frame after establishment",
+            ));
+        };
+        if session.session_id.as_slice() != self.handshake.session_id.as_bytes() {
+            return Err(TransportError::Domain("session framing"));
+        }
+        let received = session
+            .frame_seq
+            .ok_or(TransportError::Domain("missing frame sequence"))?;
+        if received != self.next_inbound_sequence {
+            return Err(TransportError::Sequence {
+                expected: self.next_inbound_sequence,
+                received,
+            });
+        }
+        self.next_inbound_sequence = self
+            .next_inbound_sequence
+            .checked_add(1)
+            .ok_or(TransportError::SequenceExhausted)?;
+        self.fragments.accept(
+            session
+                .body
+                .ok_or(TransportError::Domain("missing session body"))?,
+            self.frame_limits,
+        )
     }
 
     /// Coalesces admission-prepared canonical transaction byte slices into one

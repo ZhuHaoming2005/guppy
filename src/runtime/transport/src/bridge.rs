@@ -933,24 +933,37 @@ pub fn spawn_peer_session(
                 } else {
                     None
                 };
-                // One frame per session may wait for CPU; never spawn unbounded jobs.
-                // Keep session state inside the exact job and await it before reading
-                // another frame, preserving sequence, fragment and authentication order.
-                let permit = Arc::clone(&config.decode_slots)
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| TransportError::QueueClosed)?;
                 let mut current = session
                     .take()
                     .ok_or(TransportError::Domain("missing session decoder"))?;
-                let codec = Arc::clone(&config.codec);
-                let (returned, accepted) = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    let accepted = current.accept_inbound_deferred_candidates(frame, codec.codec());
-                    (current, accepted)
-                })
-                .await
-                .map_err(|_| TransportError::Domain("peer decoder task"))?;
+                // Incomplete small fragments only validate framing and copy bytes.
+                // Full decoding and authentication still use bounded CPU slots.
+                let inline = matches!(frame.body.as_ref(),
+                    Some(wire::ConnectionBody::Session(session))
+                        if matches!(session.body.as_ref(), Some(wire::SessionBody::Fragment(part))
+                            if part.body_bytes.len() <= crate::multiplex::MESSAGE_QUANTUM
+                                && u64::from(part.offset) + (part.body_bytes.len() as u64)
+                                    < u64::from(part.total_bytes)));
+                let (returned, accepted) = if inline {
+                    if current.accept_inbound_frame(frame)?.is_some() {
+                        return Err(TransportError::Domain("inline fragment completed"));
+                    }
+                    (current, Ok(AcceptedInbound::Pending))
+                } else {
+                    let permit = Arc::clone(&config.decode_slots)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| TransportError::QueueClosed)?;
+                    let codec = Arc::clone(&config.codec);
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let accepted =
+                            current.accept_inbound_deferred_candidates(frame, codec.codec());
+                        (current, accepted)
+                    })
+                    .await
+                    .map_err(|_| TransportError::Domain("peer decoder task"))?
+                };
                 session = Some(returned);
                 let accepted = accepted?;
                 let registration =

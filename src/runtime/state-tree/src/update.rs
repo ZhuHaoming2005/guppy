@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use super::{AccountState, Address32, CryptoError, PatriciaNode, StateError, StateSnapshot};
 
 const MIN_PARTITION_UPDATES: usize = 256;
+const MIN_BACKED_PARTITION_UPDATES: usize = 512;
 
 struct UpdateContext {
     // The snapshot also retains any backing-store lease until all jobs finish.
@@ -19,6 +20,7 @@ enum Part {
     },
     Branch {
         existing: Option<Arc<PatriciaNode>>,
+        resolved: Option<Arc<PatriciaNode>>,
         depth: u16,
         left: usize,
         right: usize,
@@ -52,8 +54,8 @@ pub struct StateUpdateResult {
 }
 
 impl StateSnapshot {
-    /// Plans at most `max_jobs.max(1)` disjoint subtree jobs. Small batches and backed
-    /// snapshots retain serial scheduling and the same update algorithm.
+    /// Plans at most `max_jobs.max(1)` disjoint subtree jobs. Small batches retain
+    /// serial scheduling and the same update algorithm.
     #[must_use]
     pub fn plan_update(
         &self,
@@ -74,16 +76,20 @@ impl StateSnapshot {
             }],
             context,
         };
-        plan.partition(max_jobs, MIN_PARTITION_UPDATES);
+        plan.partition(
+            max_jobs,
+            if self.inner.storage.is_some() {
+                MIN_BACKED_PARTITION_UPDATES
+            } else {
+                MIN_PARTITION_UPDATES
+            },
+        );
         plan
     }
 }
 
 impl StateUpdatePlan {
     pub(super) fn partition(&mut self, max_jobs: usize, minimum: usize) {
-        if self.context.parent.inner.storage.is_some() {
-            return;
-        }
         let max_jobs = max_jobs
             .max(1)
             .min((self.context.updates.len() / minimum).max(1));
@@ -112,14 +118,27 @@ impl StateUpdatePlan {
             let Part::Subtree { existing, range } = &self.parts[index] else {
                 unreachable!()
             };
+            let resolved = if let Some(PatriciaNode::Stored(descriptor)) = existing.as_deref() {
+                let Some(storage) = self.context.parent.inner.storage.as_ref() else {
+                    break;
+                };
+                let Ok(node) = storage.load(*descriptor) else {
+                    // The unsplit job reports storage errors through ordinary execution.
+                    break;
+                };
+                Some(node)
+            } else {
+                existing.clone()
+            };
             let Some(split) = PatriciaNode::split_update(
                 existing.as_ref(),
-                existing.as_ref(),
+                resolved.as_ref(),
                 &self.context.updates[range.clone()],
             ) else {
                 break;
             };
             let middle = range.start + split.index;
+            let depth = split.depth;
             let left = Part::Subtree {
                 existing: split.left.cloned(),
                 range: range.start..middle,
@@ -131,7 +150,8 @@ impl StateUpdatePlan {
             jobs += usize::from(middle > range.start && middle < range.end);
             self.parts[index] = Part::Branch {
                 existing: existing.clone(),
-                depth: split.depth,
+                resolved,
+                depth,
                 left: self.parts.len(),
                 right: self.parts.len() + 1,
             };
@@ -212,6 +232,7 @@ impl StateUpdatePlan {
                 .ok_or(StateError::InvalidUpdateResults)?,
             Part::Branch {
                 existing,
+                resolved,
                 depth,
                 left,
                 right,
@@ -224,7 +245,7 @@ impl StateUpdatePlan {
                     .ok_or(StateError::InvalidUpdateResults)?;
                 let tree = PatriciaNode::merge_update(
                     existing.as_ref(),
-                    existing.as_ref(),
+                    resolved.as_ref(),
                     *depth,
                     left.tree.ok_or(CryptoError::ProjectionMismatch)?,
                     right.tree.ok_or(CryptoError::ProjectionMismatch)?,

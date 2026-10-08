@@ -2148,6 +2148,58 @@ fn protocol_authentication_precedes_private_payload_decoding() {
 }
 
 #[test]
+fn incomplete_fragments_keep_sequence_checks_and_authenticate_only_at_completion() {
+    let fixture = fixture();
+    let (auth, mut session, sender, mut receiver) = sessions(&fixture);
+    let core = protocol_core(&fixture, AuthKind::Ed25519);
+    let send = canonical_send(&core, b"payload".to_vec(), &TestCodec)
+        .unwrap()
+        .with_sidecar(ProtocolContentSidecar {
+            object_ref: ActionObjectRef {
+                object_kind: ActionObjectKind::RegularBlock,
+                object_id: Hash32([0x11; 32]),
+            },
+            canonical_bytes: Arc::from(vec![7; 48 * 1024]),
+        });
+    let SessionBody::Protocol(mut forged) = auth.protocol_body(&send).unwrap() else {
+        panic!("protocol body")
+    };
+    forged.auth_tag[0] ^= 1;
+    sender.try_send(SessionBody::Protocol(forged)).unwrap();
+    let first = receiver.try_recv().unwrap().unwrap();
+    let mut reordered = first.clone();
+    let Some(ConnectionBody::Session(frame)) = &mut reordered.body else {
+        panic!("session frame")
+    };
+    frame.frame_seq = Some(1);
+    assert!(matches!(
+        session.accept_inbound_deferred_candidates(reordered, &TestCodec),
+        Err(TransportError::Sequence {
+            expected: 0,
+            received: 1
+        })
+    ));
+    assert!(matches!(
+        session
+            .accept_inbound_deferred_candidates(first, &TestCodec)
+            .unwrap(),
+        AcceptedInbound::Pending
+    ));
+    let mut pending = 1;
+    while let Some(frame) = receiver.try_recv().unwrap() {
+        match session.accept_inbound_deferred_candidates(frame, &TestCodec) {
+            Ok(AcceptedInbound::Pending) => pending += 1,
+            Err(TransportError::Crypto(crypto::CryptoError::InvalidEd25519Signature)) => {
+                assert!(pending >= 2);
+                return;
+            }
+            _ => panic!("forged fragmented protocol must not reach ingress"),
+        }
+    }
+    panic!("missing authenticated final fragment")
+}
+
+#[test]
 fn pairwise_keys_are_derived_once_per_direction_and_reused_for_messages() {
     let fixture = fixture();
     let derivations = AtomicUsize::new(0);

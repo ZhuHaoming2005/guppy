@@ -108,6 +108,20 @@ impl CoordinatorHandle {
             bytes.len() <= self.peer_max_object_bytes,
             "validation block exceeds max_sync_object_bytes"
         );
+        if !*available {
+            host.validation_availability(ticket, true).await?;
+            *available = true;
+        }
+        // Distinct protocol actions may validate the same public block. Recheck
+        // installed execution after joining its owner, but complete each ticket.
+        let lock = self.validation_execution_lock(lifecycle_generation, value.block_id);
+        let _execution = lock.lock().await;
+        if !host.validation_is_live(ticket).await? {
+            return Ok(BlockValidationResult::Retired);
+        }
+        if let BlockValidationCapture::Complete(result) = capture().await? {
+            return Ok(result);
+        }
         let Some(permit) = self.peer_budget.try_acquire(
             bytes
                 .len()
@@ -117,16 +131,16 @@ impl CoordinatorHandle {
             return Ok(BlockValidationResult::Unavailable);
         };
         let cpu = self.clone();
-        if !*available {
-            host.validation_availability(ticket, true).await?;
-            *available = true;
-        }
         let prepare_us = started.map_or(0, |at| at.elapsed().as_micros());
         let execution_started = started.map(|_| std::time::Instant::now());
         let execution_parent = parent.clone();
         let execution_value = value.clone();
         let executed =
             tokio::task::spawn_blocking(move || -> Result<Option<execution::ExecutedBlock>> {
+                #[cfg(test)]
+                {
+                    cpu.prepared_block.lock().unwrap().validation_jobs_started += 1;
+                }
                 if let Some(prepared) = prepared
                     && prepared.block.canonical_block_bytes().as_ref() == bytes.as_ref()
                 {

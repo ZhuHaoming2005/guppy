@@ -597,7 +597,6 @@ fn execute_proposal_candidates(
     let header_bytes = usize::try_from(types::CANONICAL_BLOCK_HEADER_BYTES)
         .map_err(|_| ExecutionError::BlockLimit)?;
     let mut body_bytes = size_of::<u32>();
-    let mut changes = Arc::new(BTreeMap::<Address32, AccountState>::new());
     let mut body = Vec::new();
     let mut transaction_ids = Vec::new();
     let mut transactions = Vec::new();
@@ -605,28 +604,15 @@ fn execute_proposal_candidates(
 
     // Admission maintains nonce and TxId ordering once. The per-parent overlay
     // chooses only the current nonce; future and consumed nonces are not rebuilt.
-    let mut parent_accounts = HashMap::new();
-    let candidate_senders = index.keys().copied().collect::<Vec<_>>();
-    parent_accounts.extend(
-        candidate_senders
-            .iter()
-            .copied()
-            .zip(parent.state.try_accounts(&candidate_senders)?),
-    );
-    let parent_accounts = Arc::new(parent_accounts);
+    let mut accounts = ExecutionAccounts::new(&parent.state, index.keys().copied().collect())?;
 
     let mut ready = BTreeSet::new();
-    let mut ready_by_sender = HashMap::with_capacity(candidate_senders.len());
+    let mut ready_by_sender = HashMap::with_capacity(accounts.addresses.len());
     let mut ineligible = BTreeSet::new();
-    let initial_view = ProposalExecutionView {
-        base: parent.state.clone(),
-        base_accounts: Arc::clone(&parent_accounts),
-        changes: Arc::clone(&changes),
-    };
-    for sender in &candidate_senders {
+    for sender in &accounts.addresses {
         refresh_ready_candidate(
             *sender,
-            &initial_view,
+            &accounts.view,
             by_id,
             (config, height),
             index,
@@ -652,11 +638,6 @@ fn execute_proposal_candidates(
             .collect::<Result<Vec<_>, _>>()?;
         let mut affected_senders = BTreeSet::new();
         for wave in dependency_waves(&cohort) {
-            let view = ProposalExecutionView {
-                base: parent.state.clone(),
-                base_accounts: Arc::clone(&parent_accounts),
-                changes: Arc::clone(&changes),
-            };
             let mut selected_indexes = Vec::new();
             for index in wave {
                 if body.len() + selected_indexes.len() == count_limit {
@@ -669,7 +650,11 @@ fn execute_proposal_candidates(
                 affected_senders.insert(candidate.sender());
                 // Earlier conflicting waves may have changed this account.
                 // Nonces and newly funded senders are refreshed after the cohort.
-                if !is_currently_executable(&view, candidate)? {
+                if !is_currently_executable(
+                    &accounts.view,
+                    candidate,
+                    accounts.view.try_account(candidate.sender())?,
+                )? {
                     continue;
                 }
                 let proposed = body_bytes.checked_add(candidate.canonical_len());
@@ -684,16 +669,27 @@ fn execute_proposal_candidates(
                 selected_indexes.push(index);
             }
             if !selected_indexes.is_empty() {
-                let executed_wave = execute_wave(pool, view, &cohort, &selected_indexes)?;
-                for (index, executed, updates) in executed_wave {
-                    let candidate = &cohort[index];
+                accounts.include(
+                    selected_indexes
+                        .iter()
+                        .filter_map(|&index| {
+                            let candidate = &cohort[index];
+                            let recipient = candidate.transaction().unsigned.recipient;
+                            (recipient != candidate.sender()).then_some(recipient)
+                        })
+                        .collect(),
+                )?;
+                let executed_wave =
+                    execute_wave(pool, accounts.view.clone(), &cohort, &selected_indexes)?;
+                for (candidate_index, executed, updates) in executed_wave {
+                    let candidate = &cohort[candidate_index];
                     let recipient = candidate.transaction().unsigned.recipient;
-                    Arc::make_mut(&mut changes).extend(updates);
+                    accounts.apply(updates);
                     transaction_ids.push(candidate.tx_id());
                     transactions.push(executed);
                     body.push(candidate.transaction().clone());
                     selected.push(Arc::clone(candidate));
-                    if parent_accounts.contains_key(&recipient) {
+                    if index.contains_key(&recipient) {
                         affected_senders.insert(recipient);
                     }
                 }
@@ -705,15 +701,10 @@ fn execute_proposal_candidates(
         if body.len() == count_limit {
             break;
         }
-        let updated_view = ProposalExecutionView {
-            base: parent.state.clone(),
-            base_accounts: Arc::clone(&parent_accounts),
-            changes: Arc::clone(&changes),
-        };
         for sender in affected_senders {
             refresh_ready_candidate(
                 sender,
-                &updated_view,
+                &accounts.view,
                 by_id,
                 (config, height),
                 index,
@@ -726,6 +717,7 @@ fn execute_proposal_candidates(
     if body.is_empty() && !allow_empty {
         return Err(ExecutionError::NoExecutableTransactions);
     }
+    let changes = accounts.updates();
     let account_updates = changes
         .iter()
         .map(|(address, state)| ChangedAccount {
@@ -833,32 +825,9 @@ impl StateView for StateOverlay<'_> {
     }
 }
 
-// Proposals inspect a pending window but execute only its ready frontier, so
-// capture senders once and read other recipients only when they are needed.
-#[derive(Clone, Debug)]
-struct ProposalExecutionView {
-    base: StateSnapshot,
-    base_accounts: Arc<HashMap<Address32, AccountState>>,
-    changes: Arc<BTreeMap<Address32, AccountState>>,
-}
-
-impl StateView for ProposalExecutionView {
-    fn account(&self, address: Address32) -> AccountState {
-        self.try_account(address)
-            .expect("local execution state storage failed")
-    }
-
-    fn try_account(&self, address: Address32) -> Result<AccountState, state_tree::StateError> {
-        self.changes
-            .get(&address)
-            .or_else(|| self.base_accounts.get(&address))
-            .copied()
-            .map_or_else(|| self.base.try_account(address), Ok)
-    }
-}
-
 #[derive(Clone, Debug)]
 struct IndexedExecutionView {
+    base: StateSnapshot,
     indexes: Arc<HashMap<Address32, usize>>,
     accounts: Arc<Vec<AccountState>>,
 }
@@ -887,8 +856,34 @@ impl ExecutionAccounts {
         Ok(Self {
             changed: vec![false; addresses.len()],
             addresses,
-            view: IndexedExecutionView { indexes, accounts },
+            view: IndexedExecutionView {
+                base: parent.clone(),
+                indexes,
+                accounts,
+            },
         })
+    }
+
+    // Proposals add only selected recipients, rather than loading the ready window.
+    fn include(&mut self, mut addresses: Vec<Address32>) -> Result<(), ExecutionError> {
+        addresses.retain(|address| !self.view.indexes.contains_key(address));
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        addresses.sort_unstable();
+        addresses.dedup();
+        let states = self.view.base.try_accounts(&addresses)?;
+        let indexes =
+            Arc::get_mut(&mut self.view.indexes).expect("execution wave released its account view");
+        let accounts = Arc::get_mut(&mut self.view.accounts)
+            .expect("execution wave released its account view");
+        for (address, state) in addresses.into_iter().zip(states) {
+            indexes.insert(address, accounts.len());
+            self.addresses.push(address);
+            accounts.push(state);
+            self.changed.push(false);
+        }
+        Ok(())
     }
 
     fn apply(&mut self, updates: AccountDelta) {
@@ -914,12 +909,21 @@ impl ExecutionAccounts {
 
 impl StateView for IndexedExecutionView {
     fn account(&self, address: Address32) -> AccountState {
-        self.accounts[self.indexes[&address]]
+        self.try_account(address)
+            .expect("local execution state storage failed")
+    }
+
+    fn try_account(&self, address: Address32) -> Result<AccountState, state_tree::StateError> {
+        self.indexes.get(&address).map_or_else(
+            || self.base.try_account(address),
+            |index| Ok(self.accounts[*index]),
+        )
     }
 }
 
 fn dependency_waves(transactions: &[Arc<VerifiedTransaction>]) -> Vec<Vec<usize>> {
-    let mut last_wave = BTreeMap::<Address32, usize>::new();
+    // Body order determines the waves; this index is never iterated.
+    let mut last_wave = HashMap::<Address32, usize>::new();
     let mut waves = Vec::<Vec<usize>>::new();
     for (index, transaction) in transactions.iter().enumerate() {
         let wave = transaction
@@ -1216,7 +1220,8 @@ fn refresh_ready_candidate(
     if let Some(previous) = ready_by_sender.remove(&sender) {
         ready.remove(&previous);
     }
-    let nonce = state.try_account(sender)?.next_nonce;
+    let sender_account = state.try_account(sender)?;
+    let nonce = sender_account.next_nonce;
     let Some(alternatives) = index.get(&sender) else {
         return Ok(());
     };
@@ -1227,7 +1232,7 @@ fn refresh_ready_candidate(
             && value.tx_id() == *tx_id
             && value.sender() == sender
             && proposal_candidate_valid(value, context)?
-            && is_currently_executable(state, value)?
+            && is_currently_executable(state, value, sender_account)?
         {
             candidate = Some(*tx_id);
             break;
@@ -1255,9 +1260,9 @@ fn proposal_candidate_valid(
 fn is_currently_executable(
     state: &impl StateView,
     candidate: &VerifiedTransaction,
+    sender: AccountState,
 ) -> Result<bool, ExecutionError> {
     let unsigned = &candidate.transaction().unsigned;
-    let sender = state.try_account(candidate.sender())?;
     if sender.next_nonce != unsigned.nonce || sender.balance.0 < unsigned.amount.0 {
         return Ok(false);
     }

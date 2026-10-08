@@ -6,6 +6,7 @@
 //! defaults to 0 (use 3 to retain three already executed ancestor blocks).
 //! `PROPOSAL_COST_BACKED_DIR` enables the disposable SQLite state index in an
 //! existing directory. This is not a full Default-mode node benchmark.
+//! `PROPOSAL_COST_CACHE_NODES` defaults to the runtime's 32768-node cache.
 //! `PROPOSAL_COST_RING` sends to the next account instead of self when set.
 
 use std::{collections::BTreeMap, error::Error, fmt::Write as _, time::Instant};
@@ -91,7 +92,9 @@ fn probe(
     if let Some(directory) = std::env::var_os("PROPOSAL_COST_BACKED_DIR") {
         parent.state = parent.state.backed_by(state_tree::StateStorage::temporary(
             std::path::Path::new(&directory),
-            8192,
+            std::env::var("PROPOSAL_COST_CACHE_NODES")
+                .unwrap_or_else(|_| "32768".into())
+                .parse()?,
             256 * 1024 * 1024,
         )?)?;
     }
