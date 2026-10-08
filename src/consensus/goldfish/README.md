@@ -35,7 +35,11 @@ completion, and rejected admission preserves its ownership for retry.
 The last scheduled phase is retained across sleep, so waking before its boundary
 reuses the host timer and late callbacks cannot schedule that phase again.
 
-Full proposal views are self-contained, canonically ordered and signed. Large
+Full proposal views are self-contained, canonically ordered and signed. Proposal
+views share one immutable allocation across candidate snapshots and forwarding;
+the Borsh view encoding remains the canonical sequence. Proposal fork choice
+reads the eligible buffered tree and votes directly without rebuilding a temporary
+protocol state or rehashing its historical blocks. Large
 views use bounded `PROPOSAL_PART` frames. The proposer signs the block,
 piece count and canonical view hash; this commitment is verified before assembly.
 A forwarding peer cannot allocate assemblies with invented signature/count pairs.

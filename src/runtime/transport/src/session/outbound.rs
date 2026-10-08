@@ -8,6 +8,21 @@ use super::{
 };
 use crate::multiplex::{MESSAGE_QUANTUM, OutboundFragments, WriteCompletion};
 
+#[derive(Debug)]
+pub(crate) struct QueuedBody {
+    pub(crate) body: SessionBody,
+    pub(crate) content: Option<std::sync::Arc<std::sync::OnceLock<prost::bytes::Bytes>>>,
+}
+
+impl From<SessionBody> for QueuedBody {
+    fn from(body: SessionBody) -> Self {
+        Self {
+            body,
+            content: None,
+        }
+    }
+}
+
 /// Creates independently bounded priority, synchronization, and bulk lanes.
 ///
 /// # Errors
@@ -54,9 +69,9 @@ pub fn peer_outbound_queue(
 /// transaction-data lanes.
 #[derive(Clone, Debug)]
 pub struct PeerOutboundSender {
-    priority_sender: Sender<SessionBody>,
-    sync_sender: Sender<SessionBody>,
-    bulk_sender: Sender<SessionBody>,
+    priority_sender: Sender<QueuedBody>,
+    sync_sender: Sender<QueuedBody>,
+    bulk_sender: Sender<QueuedBody>,
     handshake: EstablishedHandshake,
     frame_limits: FrameLimits,
 }
@@ -66,13 +81,13 @@ pub struct PeerOutboundSender {
 /// cannot create sequence gaps or reorder an already-numbered stream.
 #[derive(Debug)]
 pub struct PeerOutboundReceiver {
-    priority_receiver: Receiver<SessionBody>,
-    sync_receiver: Receiver<SessionBody>,
-    bulk_receiver: Receiver<SessionBody>,
+    priority_receiver: Receiver<QueuedBody>,
+    sync_receiver: Receiver<QueuedBody>,
+    bulk_receiver: Receiver<QueuedBody>,
     handshake: EstablishedHandshake,
     pub(super) next_sequence: u64,
     schedule_cursor: usize,
-    pending: [Option<SessionBody>; 3],
+    pending: [Option<QueuedBody>; 3],
     byte_deficit: [usize; 3],
     fragments: [Option<OutboundFragments>; 3],
     encoders: [crate::delta::Encoder; 3],
@@ -129,7 +144,7 @@ impl PeerOutboundSender {
     pub(crate) async fn reserve_protocol(
         &self,
         large: bool,
-    ) -> Result<mpsc::Permit<'_, SessionBody>, TransportError> {
+    ) -> Result<mpsc::Permit<'_, QueuedBody>, TransportError> {
         (if large {
             &self.sync_sender
         } else {
@@ -175,7 +190,7 @@ impl PeerOutboundSender {
         }
         // The receiver can still close immediately after this check, just as
         // it can close immediately after an ordinary successful enqueue.
-        permit.send(body);
+        permit.send(body.into());
         Ok(())
     }
 
@@ -200,7 +215,7 @@ impl PeerOutboundSender {
         if self.sync_sender.is_closed() {
             return Err(TransportError::QueueClosed);
         }
-        permit.send(body);
+        permit.send(body.into());
         Ok(())
     }
 
@@ -213,7 +228,7 @@ impl PeerOutboundSender {
     pub fn try_send(&self, body: SessionBody) -> Result<(), TransportError> {
         self.validate_body(&body)?;
         self.sender(outbound_lane(&body))
-            .try_send(body)
+            .try_send(body.into())
             .map_err(|error| match error {
                 TrySendError::Full(_) => TransportError::QueueFull,
                 TrySendError::Closed(_) => TransportError::QueueClosed,
@@ -229,12 +244,12 @@ impl PeerOutboundSender {
     pub async fn send(&self, body: SessionBody) -> Result<(), TransportError> {
         self.validate_body(&body)?;
         self.sender(outbound_lane(&body))
-            .send(body)
+            .send(body.into())
             .await
             .map_err(|_| TransportError::QueueClosed)
     }
 
-    fn sender(&self, lane: OutboundLane) -> &Sender<SessionBody> {
+    fn sender(&self, lane: OutboundLane) -> &Sender<QueuedBody> {
         match lane {
             OutboundLane::Priority => &self.priority_sender,
             OutboundLane::Sync => &self.sync_sender,
@@ -330,7 +345,7 @@ impl PeerOutboundReceiver {
         }
     }
 
-    fn receiver(&mut self, lane: OutboundLane) -> &mut Receiver<SessionBody> {
+    fn receiver(&mut self, lane: OutboundLane) -> &mut Receiver<QueuedBody> {
         match lane {
             OutboundLane::Priority => &mut self.priority_receiver,
             OutboundLane::Sync => &mut self.sync_receiver,
@@ -354,7 +369,7 @@ impl PeerOutboundReceiver {
             if self.pending[index].is_none()
                 && let Some(fragments) = &mut self.fragments[index]
             {
-                self.pending[index] = Some(fragments.next(index));
+                self.pending[index] = Some(fragments.next(index).into());
             }
         }
     }
@@ -366,18 +381,20 @@ impl PeerOutboundReceiver {
                 let Some(body) = self.pending[index].as_ref() else {
                     continue;
                 };
-                let encoded_bytes = self.pending_frame_bytes(index, body);
+                let encoded_bytes = self.pending_frame_bytes(index, &body.body);
                 if encoded_bytes <= self.byte_deficit[index] {
                     // Prepare only the selected lane. A ready vote/ACK must not
                     // wait for serialization or compression in another lane.
-                    if self.fragments[index].is_none() && body.encoded_len() > MESSAGE_QUANTUM {
+                    if self.fragments[index].is_none() && body.body.encoded_len() > MESSAGE_QUANTUM
+                    {
                         let body = self.pending[index].take().expect("selected body");
                         let mut fragments = OutboundFragments::with_encoder(
-                            body,
+                            body.body,
+                            body.content,
                             self.frame_limits,
                             &mut self.encoders[index],
                         )?;
-                        self.pending[index] = Some(fragments.next(index));
+                        self.pending[index] = Some(fragments.next(index).into());
                         self.fragments[index] = Some(fragments);
                         continue 'select;
                     }
@@ -397,9 +414,9 @@ impl PeerOutboundReceiver {
                             .take()
                             .and_then(|fragment| fragment.completion),
                         Some(_) => None,
-                        None => WriteCompletion::for_body(&body),
+                        None => WriteCompletion::for_body(&body.body),
                     };
-                    return Ok(body);
+                    return Ok(body.body);
                 }
             }
 
@@ -429,7 +446,7 @@ impl PeerOutboundReceiver {
             .enumerate()
             .filter_map(|(index, lane)| {
                 let body = self.pending[index].as_ref()?;
-                let encoded_bytes = self.pending_frame_bytes(index, body);
+                let encoded_bytes = self.pending_frame_bytes(index, &body.body);
                 let missing = encoded_bytes.saturating_sub(self.byte_deficit[index]);
                 Some(missing.div_ceil(lane.quantum()).max(1))
             })

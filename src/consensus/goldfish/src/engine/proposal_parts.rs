@@ -435,7 +435,8 @@ fn assemble(
             .values()
             .flat_map(|(pieces, _)| pieces)
             .map(|piece| piece.as_ref().clone())
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
     };
     if Authentication::view_hash(&proposal.view).map_err(input)? != assembly.view_hash {
         remove_assembly(assemblies, pool, key)?;

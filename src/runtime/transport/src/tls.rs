@@ -493,10 +493,24 @@ impl AuthenticatedFrameWriter {
         phase: ConnectionPhase,
         limits: FrameLimits,
     ) -> Result<(), TransportError> {
+        self.send_connection_frames(std::slice::from_ref(frame), phase, limits)
+            .await
+    }
+
+    pub(crate) async fn send_connection_frames(
+        &mut self,
+        frames: &[ConnectionFrame],
+        phase: ConnectionPhase,
+        limits: FrameLimits,
+    ) -> Result<(), TransportError> {
         if limits.max_frame_bytes > self.max_frame_bytes {
             return Err(TransportError::Limit("adapter/frame limit mismatch"));
         }
-        encode_prefixed_frame(frame, phase, limits, &mut self.frame_buffer)?;
+        self.frame_buffer.clear();
+        for frame in frames {
+            let length = validated_frame_len(frame, phase, limits)?;
+            append_prefixed_frame(frame, length, &mut self.frame_buffer)?;
+        }
         self.writer.write_all(&self.frame_buffer).await?;
         self.writer.flush().await?;
         Ok(())
@@ -510,9 +524,17 @@ fn encode_prefixed_frame(
     buffer: &mut Vec<u8>,
 ) -> Result<(), TransportError> {
     let length = validated_frame_len(frame, phase, limits)?;
-    let prefix = u32::try_from(length).map_err(|_| TransportError::Limit("mTLS frame bytes"))?;
     buffer.clear();
-    buffer.reserve_exact(length.saturating_add(4));
+    append_prefixed_frame(frame, length, buffer)
+}
+
+fn append_prefixed_frame(
+    frame: &ConnectionFrame,
+    length: usize,
+    buffer: &mut Vec<u8>,
+) -> Result<(), TransportError> {
+    let prefix = u32::try_from(length).map_err(|_| TransportError::Limit("mTLS frame bytes"))?;
+    buffer.reserve(length.saturating_add(4));
     buffer.extend_from_slice(&prefix.to_be_bytes());
     frame
         .encode(buffer)

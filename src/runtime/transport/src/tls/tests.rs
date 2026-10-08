@@ -218,6 +218,16 @@ async fn localhost_mtls_authenticates_both_leaves_and_exchanges_bounded_frames()
                 .unwrap(),
             expected_wire_frame
         );
+        for _ in 0..2 {
+            assert_eq!(
+                transport
+                    .recv_connection_frame(ConnectionPhase::Handshaking, limits)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                expected_wire_frame
+            );
+        }
         transport.send_frame_bytes(b"world").await.unwrap();
     });
 
@@ -241,7 +251,37 @@ async fn localhost_mtls_authenticates_both_leaves_and_exchanges_bounded_frames()
         .send_connection_frame(&wire_frame, ConnectionPhase::Handshaking, limits)
         .await
         .unwrap();
-    assert_eq!(client.recv_frame_bytes().await.unwrap().unwrap(), b"world");
+    let (mut reader, mut writer) = client.into_split();
+    let mut rejected = wire_frame.clone();
+    if let Some(wire::ConnectionBody::Handshake(handshake)) = &mut rejected.body {
+        handshake.core_borsh = vec![99];
+    }
+    assert!(
+        writer
+            .send_connection_frames(
+                &[rejected, ConnectionFrame { body: None }],
+                ConnectionPhase::Handshaking,
+                limits,
+            )
+            .await
+            .is_err(),
+        "validate the entire batch before writing its first prefix"
+    );
+    writer
+        .send_connection_frames(
+            &[wire_frame.clone(), wire_frame],
+            ConnectionPhase::Handshaking,
+            limits,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_frame_bytes(&mut reader.reader, limits.max_frame_bytes)
+            .await
+            .unwrap()
+            .unwrap(),
+        b"world"
+    );
     server.await.unwrap();
 }
 

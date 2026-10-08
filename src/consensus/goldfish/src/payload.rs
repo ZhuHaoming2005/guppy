@@ -1,4 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
+use std::sync::Arc;
 use types::{BlockValue, Hash32, NodeId};
 
 pub const PROPOSE: u16 = 1;
@@ -46,7 +47,7 @@ impl Piece {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Proposal {
     pub block: Block,
-    pub view: Vec<Piece>,
+    pub view: Arc<[Piece]>,
     pub signature: crypto::ThresholdSignature,
 }
 

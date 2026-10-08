@@ -116,6 +116,69 @@ fn canonical_send_shares_wire_buffers_and_rejects_invalid_candidates() {
     assert!(weak.upgrade().is_none());
 }
 
+#[tokio::test]
+async fn broadcast_content_encoding_is_shared_and_sidecar_variants_are_isolated() {
+    let fixture = fixture();
+    let mut core = protocol_core(&fixture, AuthKind::Ed25519);
+    core.payload_hash = crypto::payload_hash(b"proposal").unwrap();
+    let plain = canonical_send(&core, b"proposal".to_vec(), &TestCodec).unwrap();
+    let send = plain.clone().with_sidecar(ProtocolContentSidecar {
+        object_ref: ActionObjectRef {
+            object_kind: ActionObjectKind::RegularBlock,
+            object_id: Hash32([0x11; 32]),
+        },
+        canonical_bytes: Arc::from(vec![7; 48 * 1024]),
+    });
+    let content = send.shared_frame_content().unwrap();
+    assert!(content.get().is_none());
+    let mut pointer = None;
+    for _ in 0..2 {
+        let (auth, mut session, sender, mut receiver) = sessions(&fixture);
+        let permit = sender.reserve_protocol(true).await.unwrap();
+        let body = auth.protocol_body(&send).unwrap();
+        sender.validate_protocol(&body).unwrap();
+        permit.send(crate::session::QueuedBody {
+            body,
+            content: send.shared_frame_content(),
+        });
+        let mut delivered = 0;
+        while let Some(frame) = receiver.try_recv().unwrap() {
+            if let Some(InboundEvent::Protocol(message)) =
+                session.accept_inbound(frame, &TestCodec).unwrap()
+            {
+                assert_eq!(message.message.core, core);
+                assert_eq!(
+                    message.sidecar.unwrap().canonical_bytes,
+                    send.sidecar().unwrap().canonical_bytes
+                );
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, 1);
+        let current = content
+            .get()
+            .expect("selected lane encoded content")
+            .as_ptr();
+        if let Some(previous) = pointer {
+            assert_eq!(previous, current);
+        }
+        pointer = Some(current);
+    }
+    assert!(plain.shared_frame_content().unwrap().get().is_none());
+    let removed = send.clone().without_sidecar();
+    assert!(!Arc::ptr_eq(
+        &content,
+        &removed.shared_frame_content().unwrap()
+    ));
+    let pairwise = canonical_send(
+        &protocol_core(&fixture, AuthKind::PairwiseHmacSha256),
+        b"payload".to_vec(),
+        &TestCodec,
+    )
+    .unwrap();
+    assert!(pairwise.shared_frame_content().is_none());
+}
+
 fn canonical_send(
     core: &ProtocolMessageCore,
     payload: Vec<u8>,

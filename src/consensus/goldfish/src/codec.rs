@@ -48,7 +48,7 @@ fn proposal_sizes() -> Result<(usize, usize, usize), CodecError> {
             pi: [0; 96],
             signature: [0; 96],
         },
-        view: Vec::new(),
+        view: Arc::from([]),
         signature: [0; 96],
     };
     let piece = Piece::Block(proposal.block.clone());

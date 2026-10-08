@@ -562,7 +562,7 @@ impl Protocol {
     fn payload_blocks(payload: &Payload) -> impl Iterator<Item = &Block> {
         let (block, view) = match payload {
             Payload::Block(b) => (Some(b), None),
-            Payload::Propose(p) => (Some(&p.block), Some(&p.view)),
+            Payload::Propose(p) => (Some(&p.block), Some(p.view.as_ref())),
             Payload::Vote(_) => (None, None),
         };
         block
@@ -1134,7 +1134,7 @@ impl Protocol {
     fn merge_proposal(&mut self, p: &Proposal) -> Result<(), EngineError> {
         self.tree
             .insert(Authentication::block_id(&p.block).map_err(input)?);
-        for piece in &p.view {
+        for piece in p.view.iter() {
             match piece {
                 Piece::Block(b) => {
                     self.tree
@@ -1164,24 +1164,17 @@ impl Protocol {
                     return Ok(());
                 }
                 let view = self.merged_view(slot);
-                let mut temporary = self.clone();
-                temporary.tree = CandidateSet::from(vec![self.genesis]);
-                temporary.votes.clear();
-                for piece in &view {
-                    match piece {
-                        Piece::Block(b) => {
-                            temporary
-                                .tree
-                                .insert(Authentication::block_id(b).map_err(input)?);
-                        }
-                        Piece::Vote(v) => {
-                            temporary
-                                .votes
-                                .insert_discard((v.slot, v.sender, v.target), v.clone());
-                        }
-                    }
-                }
-                let parent = temporary.ghost(slot - 1);
+                let parent = self.ghost_in(
+                    self.buffered_blocks
+                        .iter()
+                        .filter(|id| self.blocks.get(id).is_some_and(|block| block.slot < slot)),
+                    self.buffer_votes
+                        .range(
+                            (slot - 1, NodeId(0), Hash32::ZERO)
+                                ..=(slot - 1, NodeId(u32::MAX), Hash32([255; 32])),
+                        )
+                        .map(|(_, vote)| vote),
+                );
                 self.build = Some((slot, parent, view.into()));
                 out.push(Effect::Build {
                     slot,
@@ -1372,8 +1365,12 @@ impl Protocol {
             .map(|(_, vote)| vote)
     }
     fn subtree_support(&self, slot: u64) -> BTreeMap<Hash32, usize> {
+        self.support_for(self.slot_votes(slot))
+    }
+
+    fn support_for<'a>(&self, votes: impl Iterator<Item = &'a Vote>) -> BTreeMap<Hash32, usize> {
         let mut pending = BTreeMap::<(u64, Hash32), BTreeSet<NodeId>>::new();
-        for vote in self.slot_votes(slot) {
+        for vote in votes {
             let height = self.value(vote.target).map_or(0, |value| value.height);
             pending
                 .entry((height, vote.target))
@@ -1404,9 +1401,17 @@ impl Protocol {
     // All Block fields have fixed, infallible Borsh encodings.
     #[allow(clippy::missing_panics_doc)]
     pub fn ghost(&self, slot: u64) -> Hash32 {
-        let support = self.subtree_support(slot);
+        self.ghost_in(self.tree.iter(), self.slot_votes(slot))
+    }
+
+    fn ghost_in<'a>(
+        &self,
+        tree: impl Iterator<Item = &'a Hash32>,
+        votes: impl Iterator<Item = &'a Vote>,
+    ) -> Hash32 {
+        let support = self.support_for(votes);
         let mut children = BTreeMap::<Hash32, (usize, &Block, Option<Vec<u8>>, Hash32)>::new();
-        for id in &self.tree {
+        for id in tree {
             let Some(b) = self.blocks.get(id) else {
                 continue;
             };

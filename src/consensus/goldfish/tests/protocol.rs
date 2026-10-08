@@ -413,9 +413,9 @@ fn proposals_require_their_own_complete_historical_tree() {
             .is_err()
     );
     let mut forged = p.clone();
-    forged.view.reverse();
+    std::sync::Arc::make_mut(&mut forged.view).reverse();
     assert!(net.auth.verify_payload(&Payload::Propose(forged)).is_err());
-    let mut view = p.view.clone();
+    let mut view = p.view.to_vec();
     view.push(Piece::Block(p.block.clone()));
     assert!(
         net.auth

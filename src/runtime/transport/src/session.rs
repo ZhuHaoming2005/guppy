@@ -3,6 +3,7 @@
 mod established;
 mod outbound;
 
+pub(crate) use outbound::QueuedBody;
 pub use outbound::{
     PeerOutboundReceiver, PeerOutboundSender, control_body, peer_outbound_queue,
     transaction_batch_body, transaction_result_batch_body,
@@ -138,6 +139,7 @@ pub struct CanonicalProtocolSend {
     sidecar_policy: consensus_api::SidecarPolicy,
     priority: bool,
     ed25519_tag: Arc<std::sync::OnceLock<Vec<u8>>>,
+    frame_content: Arc<std::sync::OnceLock<prost::bytes::Bytes>>,
 }
 
 impl CanonicalProtocolSend {
@@ -169,20 +171,32 @@ impl CanonicalProtocolSend {
             sidecar_policy,
             priority,
             ed25519_tag: Arc::new(std::sync::OnceLock::new()),
+            frame_content: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
     /// Attaches one `RegularBlock` sidecar that rides with this SEND.
     #[must_use]
     pub fn with_sidecar(mut self, sidecar: ProtocolContentSidecar) -> Self {
+        self.frame_content = Arc::new(std::sync::OnceLock::new());
         self.sidecar = Some(sidecar);
         self
     }
 
     #[must_use]
     pub fn without_sidecar(mut self) -> Self {
-        self.sidecar = None;
+        if self.sidecar.take().is_some() {
+            self.frame_content = Arc::new(std::sync::OnceLock::new());
+        }
         self
+    }
+
+    pub(crate) fn shared_frame_content(
+        &self,
+    ) -> Option<Arc<std::sync::OnceLock<prost::bytes::Bytes>>> {
+        // A pairwise MAC is recipient-specific. Only common Ed25519 bodies
+        // share this encoding; session sequences and delta histories stay local.
+        (self.core.auth_kind == AuthKind::Ed25519).then(|| Arc::clone(&self.frame_content))
     }
 
     #[must_use]

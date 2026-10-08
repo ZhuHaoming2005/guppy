@@ -311,7 +311,7 @@ impl Authentication {
         let signature = key.sign(digest.as_bytes());
         let proposal = Proposal {
             block,
-            view,
+            view: view.into(),
             signature,
         };
         self.verify_proposal_digest(&proposal, digest)?;
@@ -430,7 +430,7 @@ impl Authentication {
                     borsh::to_vec(&(crate::PROTOCOL_ID, self.domain)).map_err(bad)?;
                 let prefix_len = previous.len();
                 let mut bytes = previous.clone();
-                for piece in &p.view {
+                for piece in p.view.iter() {
                     bytes.truncate(prefix_len);
                     piece.serialize(&mut bytes).map_err(bad)?;
                     if previous >= bytes || piece.slot() >= p.block.slot {
@@ -476,7 +476,7 @@ impl Authentication {
                         return Err(bad("invalid Goldfish proposal ancestry"));
                     }
                 }
-                for piece in &p.view {
+                for piece in p.view.iter() {
                     if let Piece::Vote(v) = piece
                         && reference(v.target).is_none_or(|(_, slot)| slot > v.slot)
                     {
@@ -543,7 +543,18 @@ mod tests {
                 "slot {slot} repeated historical pairings: {pairings}"
             );
             if slot == 40 {
-                let mut reordered = proposal.view.clone();
+                assert!(Arc::ptr_eq(&proposal.view, &proposal.clone().view));
+                assert_eq!(
+                    borsh::to_vec(&proposal).unwrap(),
+                    borsh::to_vec(&(
+                        proposal.block.clone(),
+                        proposal.view.to_vec(),
+                        proposal.signature
+                    ))
+                    .unwrap(),
+                    "shared views must retain the canonical Vec wire encoding"
+                );
+                let mut reordered = proposal.view.to_vec();
                 reordered.reverse();
                 reordered.push(reordered[0].clone());
                 let signed = auth
@@ -554,7 +565,7 @@ mod tests {
                     borsh::to_vec(&proposal).unwrap()
                 );
                 let mut forged = proposal.clone();
-                let Piece::Block(old) = &mut forged.view[0] else {
+                let Piece::Block(old) = &mut Arc::make_mut(&mut forged.view)[0] else {
                     unreachable!()
                 };
                 old.signature[0] ^= 1;
@@ -656,12 +667,12 @@ mod tests {
         for corrupt_signature in [false, true] {
             let mut forged = p.clone();
             if corrupt_signature {
-                let Piece::Block(block) = &mut forged.view[0] else {
+                let Piece::Block(block) = &mut Arc::make_mut(&mut forged.view)[0] else {
                     unreachable!()
                 };
                 block.signature[0] ^= 1;
             } else {
-                forged.view.remove(0);
+                forged.view = forged.view[1..].into();
             }
             let count = u32::try_from(forged.view.len()).unwrap();
             let hash = Authentication::view_hash(&forged.view).unwrap();

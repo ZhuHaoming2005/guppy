@@ -553,7 +553,10 @@ impl RemotePeerSender {
             &self.protocol_writes
         };
         tracker.try_enqueue(|| {
-            permit.send(body);
+            permit.send(crate::session::QueuedBody {
+                body,
+                content: send.shared_frame_content(),
+            });
             Ok(())
         })
     }
@@ -1092,6 +1095,8 @@ async fn write_peer_frames(
     cancelled: Arc<AtomicBool>,
 ) -> Result<(), TransportError> {
     let mut draining = false;
+    let mut frames = Vec::with_capacity(16);
+    let mut completions = Vec::with_capacity(16);
     loop {
         let frame = if draining {
             receiver.recv().await?
@@ -1118,13 +1123,35 @@ async fn write_peer_frames(
         if cancelled.load(Ordering::Acquire) {
             return Err(TransportError::QueueClosed);
         }
-        let completion = receiver.take_write_completion();
-        let deadline = receiver.write_deadline().unwrap_or_else(|| {
+        completions.extend(receiver.take_write_completion());
+        let mut deadline = receiver.write_deadline().unwrap_or_else(|| {
             tokio::time::Instant::now() + frame_write_timeout(frame.encoded_len())
         });
+        let mut bytes = frame.encoded_len();
+        let mut priority = priority_frame(&frame);
+        frames.push(frame);
+        // Never wait to form a batch. A ready priority frame ends it, and an
+        // initial priority frame is flushed immediately on its own.
+        while !priority && frames.len() < 16 && bytes < 64 * 1024 {
+            let frame = match receiver.try_recv() {
+                Ok(Some(frame)) => frame,
+                Ok(None) | Err(TransportError::QueueClosed) => break,
+                Err(error) => return Err(error),
+            };
+            priority = priority_frame(&frame);
+            bytes += frame.encoded_len();
+            deadline = deadline.min(receiver.write_deadline().unwrap_or_else(|| {
+                tokio::time::Instant::now() + frame_write_timeout(frame.encoded_len())
+            }));
+            completions.extend(receiver.take_write_completion());
+            frames.push(frame);
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(TransportError::QueueClosed);
+        }
         tokio::time::timeout_at(
             deadline,
-            writer.send_connection_frame(&frame, ConnectionPhase::Established, frame_limits),
+            writer.send_connection_frames(&frames, ConnectionPhase::Established, frame_limits),
         )
         .await
         .map_err(|_| {
@@ -1133,7 +1160,7 @@ async fn write_peer_frames(
                 "established peer frame write timed out",
             ))
         })??;
-        if let Some(completion) = completion {
+        for completion in completions.drain(..) {
             use crate::multiplex::WriteCompletion;
             let index = match completion {
                 WriteCompletion::Protocol => 0,
@@ -1143,6 +1170,17 @@ async fn write_peer_frames(
             };
             trackers[index].complete_next()?;
         }
+        frames.clear();
+    }
+}
+
+fn priority_frame(frame: &wire::ConnectionFrame) -> bool {
+    match &frame.body {
+        Some(wire::ConnectionBody::Session(session)) => session
+            .body
+            .as_ref()
+            .is_some_and(|body| crate::multiplex::lane(body) == 0),
+        _ => true,
     }
 }
 

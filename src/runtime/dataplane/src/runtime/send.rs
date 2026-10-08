@@ -55,27 +55,8 @@ pub(super) async fn send_loop(
     let (worker_shutdown, _) = tokio::sync::watch::channel(false);
     let mut reservation_blocked = BTreeSet::new();
     let mut source_open = true;
-    let mut pending: Option<(SendPeerTask, bool)> = None;
     let result = async {
         loop {
-            if let Some((task, control)) = pending.take() {
-                if queue.can_accept(task.recipient, control) {
-                    let codec = factory.verifier_bundle();
-                    if prepared.as_ref().is_none_or(|send| !send.canonical.shares_bytes(&task.message_core_borsh, &task.payload_borsh)) {
-                        prepared = Some(PreparedSend {
-                            canonical: context.local_auth.prepare(
-                                Arc::clone(&task.message_core_borsh),
-                                Arc::clone(&task.payload_borsh),
-                                codec.codec(),
-                            )?,
-                            with_sidecar: Arc::new(tokio::sync::OnceCell::new()),
-                        });
-                    }
-                    queue.push(task.recipient, (task, prepared.as_ref().expect("prepared send").clone()), control);
-                } else {
-                    pending = Some((task, control));
-                }
-            }
             while let Some((peer, (task, send), control)) =
                 queue.pop_ready(context.local_node_id, &reservation_blocked)
             {
@@ -128,7 +109,7 @@ pub(super) async fn send_loop(
                     )
                 });
             }
-            if !source_open && queue.is_empty() && pending.is_none() {
+            if !source_open && queue.is_empty() {
                 return Ok(());
             }
             tokio::select! {
@@ -143,7 +124,7 @@ pub(super) async fn send_loop(
                     result?;
                     reservation_blocked.remove(&(peer, control));
                 }
-                task = receiver.recv(), if source_open && pending.is_none() => {
+                task = receiver.recv(), if source_open && queue.has_capacity() => {
                     let Some(task) = task else { source_open = false; continue; };
                     let codec = factory.verifier_bundle();
                     let core: types::ProtocolMessageCore = types::strict_decode(
@@ -153,18 +134,26 @@ pub(super) async fn send_loop(
                         || core.consensus_position.position_kind == types::ConsensusPositionKind::Control
                         || codec.codec().is_priority_payload(core.payload_kind);
                     if !queue.can_accept(task.recipient, control) {
-                        // A slow peer must not park the shared lane ahead of
-                        // other peers' votes. Its engine retains this message.
-                        if queue.has_capacity() {
-                            context.host.complete_with_backpressure(ActionCompletion::SendPeer {
-                                ticket: task.context.ticket,
-                                outcome: TransportOutcome::new(TRANSPORT_RETRYABLE_FAILURE)
-                                    .map_err(|_| anyhow!("invalid transport outcome"))?,
-                            }).await?;
-                            continue;
-                        }
+                        // Keep a disconnected peer within its resident share. The
+                        // exact engine outbox retains this SEND for bounded retry.
+                        context.host.complete_with_backpressure(ActionCompletion::SendPeer {
+                            ticket: task.context.ticket,
+                            outcome: TransportOutcome::new(TRANSPORT_RETRYABLE_FAILURE)
+                                .map_err(|_| anyhow!("invalid transport outcome"))?,
+                        }).await?;
+                        continue;
                     }
-                    pending = Some((task, control));
+                    if prepared.as_ref().is_none_or(|send| !send.canonical.shares_bytes(&task.message_core_borsh, &task.payload_borsh)) {
+                        prepared = Some(PreparedSend {
+                            canonical: context.local_auth.prepare(
+                                Arc::clone(&task.message_core_borsh),
+                                Arc::clone(&task.payload_borsh),
+                                codec.codec(),
+                            )?,
+                            with_sidecar: Arc::new(tokio::sync::OnceCell::new()),
+                        });
+                    }
+                    queue.push(task.recipient, (task, prepared.as_ref().expect("prepared send").clone()), control);
                 }
             }
         }
@@ -609,6 +598,44 @@ fn is_content_collision(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{BTreeSet, ContentInsertError, NodeId, PeerSendQueue, send_resident_capacity};
+
+    #[test]
+    fn disconnected_peer_cannot_exhaust_healthy_peers_or_control_capacity() {
+        let mut queue = PeerSendQueue::new(336, 21, 128, 21);
+        let slow = NodeId(1);
+        let healthy = NodeId(2);
+        let local = NodeId(9);
+        let blocked = BTreeSet::new();
+        for item in 0..12 {
+            queue.push(slow, item, false);
+            assert_eq!(queue.pop_ready(local, &blocked), Some((slow, item, false)));
+        }
+        // Never complete the failed peer's active bulk SENDs. Sustained input
+        // beyond the entire global capacity must still leave other peers live.
+        for item in 0..1000 {
+            assert!(!queue.can_accept(slow, false));
+            assert!(queue.can_accept(healthy, false));
+            queue.push(healthy, item, false);
+            assert!(queue.can_accept(slow, true));
+            queue.push(slow, item, true);
+            assert_eq!(queue.pop_ready(local, &blocked), Some((slow, item, true)));
+            queue.complete(slow, true);
+            assert_eq!(
+                queue.pop_ready(local, &blocked),
+                Some((healthy, item, false))
+            );
+            queue.complete(healthy, false);
+            assert_eq!(queue.resident, 12);
+        }
+        for item in 0..4 {
+            queue.push(slow, item, true);
+            assert_eq!(queue.pop_ready(local, &blocked), Some((slow, item, true)));
+        }
+        assert!(!queue.can_accept(slow, true));
+        assert!(queue.can_accept(healthy, true));
+        assert!(queue.has_capacity());
+        assert_eq!(queue.peer_resident(slow), 16);
+    }
 
     #[test]
     fn sidecar_pushes_are_bounded_and_scoped_to_peer_and_generation() {

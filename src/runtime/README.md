@@ -62,14 +62,21 @@ Large bodies can reference identical byte ranges in the preceding eight fragment
 bodies of the same session direction and lane. Each dictionary retains at most
 `min(2 * max_frame_bytes, 16 MiB)`; reconnect clears it. Delta output is bounded by
 the frame limit, reconstructed exactly, and subjected to ordinary canonical,
-membership, hash and signature checks. Bounded sampling skips the full delta scan
+membership, hash and signature checks. The bounded index adds only each newly
+retained body; references to evicted dictionary IDs cannot produce COPY commands.
+Bounded sampling probes the retained bodies' index grids even when frame sizes
+change, and skips the full delta scan
 when cold bodies have no sampled match. Index fingerprints include body bytes
 so repeated kind/slot prefixes do not collapse distinct historical records. Only the selected lane prepares its large
 body. This removes repeated attachments/history without a cache-miss round trip
 or changes to protocol forwarding.
 
-Broadcast recipients share canonical core/payload allocations and one asynchronous
-sidecar lookup. Codec metadata reserves SEND capacity and independent FIFO write
+Broadcast recipients share canonical core/payload allocations, one asynchronous
+sidecar lookup and lazily encoded Ed25519 FrameContent. Pairwise authenticated
+bodies retain per-recipient encoding. Writers combine already-ready data frames
+in batches of at most 16 frames (stopping at 64 KiB), without a batching timer;
+priority frames end a batch and exact write receipts complete only after flush.
+Codec metadata reserves SEND capacity and independent FIFO write
 turns for Guppy VOTE/READY and Goldfish VOTE; consensus coordinates are unchanged.
 Guppy and Goldfish publish protocol evidence without eagerly attaching application
 blocks. Validation first reuses locally built candidates and cached public data.
@@ -79,10 +86,12 @@ releases that lock, and bounded caches may evict only optional data. Content lea
 parent checks and full block execution remain mandatory.
 
 Global SEND pressure retains the exact action until capacity becomes available;
-worker completion continues while admission waits. An isolated full peer queue
-returns retry feedback so it cannot block other peers on the shared lane. Control headroom uses at most
+worker completion continues while admission waits. Each peer's resident bound
+includes waiting and active SENDs. Peer saturation returns correlated retryable
+feedback so a disconnected peer cannot consume other peers' resident shares.
+Control headroom uses at most
 one quarter of each peer's resident/active slots. Guppy and Goldfish retain sends
-rejected remotely and retry with bounded exponential backoff, preserving message
+rejected locally or remotely and retry with bounded exponential backoff, preserving message
 identity and the live engine through sleep.
 
 Established-session authentication and codec work run on blocking workers behind

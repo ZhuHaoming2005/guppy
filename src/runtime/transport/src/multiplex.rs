@@ -59,6 +59,7 @@ pub(crate) struct OutboundFragments {
 impl OutboundFragments {
     pub(crate) fn with_encoder(
         body: SessionBody,
+        content: Option<std::sync::Arc<std::sync::OnceLock<Bytes>>>,
         limits: FrameLimits,
         encoder: &mut crate::delta::Encoder,
     ) -> Result<Self, TransportError> {
@@ -71,7 +72,11 @@ impl OutboundFragments {
         if chunk_bytes == 0 {
             return Err(TransportError::Limit("fragment frame capacity"));
         }
-        let bytes = Bytes::from(FrameContent { body: Some(body) }.encode_to_vec());
+        let encode = || Bytes::from(FrameContent { body: Some(body) }.encode_to_vec());
+        let bytes = match content {
+            Some(content) => content.get_or_init(encode).clone(),
+            None => encode(),
+        };
         if bytes.len() > limits.max_frame_bytes || bytes.len() > u32::MAX as usize {
             return Err(TransportError::Limit("fragment body bytes"));
         }
@@ -245,6 +250,7 @@ mod tests {
             let mut outgoing = std::array::from_fn::<_, 3, _>(|index| {
                 OutboundFragments::with_encoder(
                     bodies[index].clone(),
+                    None,
                     limits(),
                     &mut encoders[index],
                 )
