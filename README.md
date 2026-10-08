@@ -48,6 +48,13 @@ Select `goldfish` for the other protocol; benchmark `--protocol all` runs both.
 Use each script's `--help` for committee sizes, timing, output and workload options.
 Benchmark `--resume <output>` requires matching arguments, effective batch sizes,
 Genesis limits and node binary hash; incomplete configuration records are rejected.
+For a single-AZ AWS experiment with five validators and a separate controller,
+see the [AWS experiment workflow](docs/experiments/aws.md). The controller reuses
+the same load and measurement code. `experiment` builds before creating the
+fleet, deploys, submits a controller systemd job, collects a packed archive and
+requests EC2 termination on success. Failed or detached experiments retain the fleet.
+`run --detach`, `status` and `collect` support reconnecting without rerunning
+cases; these separately managed runs require explicit EC2 termination.
 `--force` replaces an existing demo run directory. Keep experiment outputs separate
 from ledger data you need to preserve. Process cleanup uses Windows process handles,
 Linux pidfds, or macOS 15+ libproc audit-token signaling.
