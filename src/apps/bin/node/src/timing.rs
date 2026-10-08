@@ -563,21 +563,37 @@ mod tests {
     #[test]
     fn wall_monotonic_drift_bound_is_inclusive_in_both_directions() {
         let directory = tempfile::tempdir().expect("tempdir");
+        let mut contract = contract();
+        contract.max_clock_error_ms = 5;
+        contract.clock_guard_ms = 5;
+        contract.max_network_delay_ms = 10;
+        contract.max_local_path_delay_ms = 10;
         let gate =
-            AbsoluteTimingGate::load(&write_report(&directory, &fresh_report()), contract(), 100)
+            AbsoluteTimingGate::load(&write_report(&directory, &fresh_report()), contract, 100)
                 .expect("gate");
+        let mut report = fresh_report();
+        report.timer_resolution_ms = 4;
+        report.measurement_uncertainty_ms = 1;
+        gate.validate_report_at(&report, report.observed_unix_ms)
+            .expect("inclusive combined guard bound");
+        report.measurement_uncertainty_ms = 2;
+        assert!(
+            gate.validate_report_at(&report, report.observed_unix_ms)
+                .is_err()
+        );
         let monotonic = gate.boot_monotonic + Duration::from_secs(1);
         let expected_wall = gate.boot_wall + Duration::from_secs(1);
         for wall in [
-            expected_wall + Duration::from_millis(3),
-            expected_wall - Duration::from_millis(3),
+            expected_wall + Duration::from_nanos(1_032_322),
+            expected_wall + Duration::from_millis(5),
+            expected_wall - Duration::from_millis(5),
         ] {
             gate.validate_wall_monotonic_at(wall, monotonic)
                 .expect("inclusive bound");
         }
         for (wall, direction) in [
-            (expected_wall + Duration::from_millis(4), "ahead"),
-            (expected_wall - Duration::from_millis(4), "behind"),
+            (expected_wall + Duration::from_millis(6), "ahead"),
+            (expected_wall - Duration::from_millis(6), "behind"),
         ] {
             let error = gate
                 .validate_wall_monotonic_at(wall, monotonic)
@@ -585,8 +601,8 @@ mod tests {
             let message = error.to_string();
             for field in [
                 format!("direction={direction}"),
-                "drift_ns=4000000".to_owned(),
-                "bound_ms=3".to_owned(),
+                "drift_ns=6000000".to_owned(),
+                "bound_ms=5".to_owned(),
                 "elapsed_ns=1000000000".to_owned(),
             ] {
                 assert!(message.contains(&field), "{message}");

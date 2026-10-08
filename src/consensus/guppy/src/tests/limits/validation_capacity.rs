@@ -145,7 +145,7 @@ async fn exercise_capacity() {
         .unwrap(),
         CompletionDisposition::Retired
     );
-    for at in [1101, 1201, 1254] {
+    for at in [1101, 1201, 1266] {
         now.store(at, Ordering::Relaxed);
         host.submit_local_shared(Arc::new(event(EngineEventBody::TransactionAvailable {
             tx_id: TxId([1; 32]),
@@ -216,20 +216,20 @@ fn deferred_validation_rolls_back_and_preserves_the_block_for_a_fresh_authorizat
         engine.active_work_authorizations(),
         [] as [consensus_api::WorkAuthorization; 0]
     );
-    for at in [1101, 1201, 1255] {
+    for at in [1101, 1201, 1267] {
         tick(&mut *engine, at);
     }
     let new = engine.active_work_authorizations()[0].clone();
     assert_ne!(old.authorization_digest, new.authorization_digest);
     engine
-        .on_event_with_timing(completion(2, &old), timing(1256), &mut |_, _| true)
+        .on_event_with_timing(completion(2, &old), timing(1268), &mut |_, _| true)
         .unwrap();
     assert_eq!(
         engine.active_work_authorizations(),
         std::slice::from_ref(&new)
     );
     let completed = engine
-        .on_event_with_timing(completion(1, &new), timing(1257), &mut |_, _| true)
+        .on_event_with_timing(completion(1, &new), timing(1269), &mut |_, _| true)
         .unwrap()
         .unwrap();
     assert!(super::proposal_parts::frames(&completed).iter().any(

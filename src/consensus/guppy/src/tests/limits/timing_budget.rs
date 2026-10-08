@@ -5,7 +5,7 @@ use super::*;
 fn declared_message_budget_reserves_dispatch_clock_and_guard_allowances() {
     let (context, _) = fixture();
     let mut params: Params = context.manifest.protocol_config.decode_params().unwrap();
-    for delta in 0..9 {
+    for delta in 0..45 {
         params.delta_ms = delta;
         assert!(params.validate_for(4, 1, 1).is_err());
         assert!(
@@ -15,13 +15,15 @@ fn declared_message_budget_reserves_dispatch_clock_and_guard_allowances() {
             .is_err()
         );
     }
-    for delta in [9, 10, 99, 100, 101, 500] {
+    for delta in [45, 46, 99, 100, 101, 500] {
         params.delta_ms = delta;
         params.validate_for(4, 1, 1).unwrap();
         let contract = crate::params::derive_absolute_scheduler_contract(
             &ProtocolConfig::from_params(&params).unwrap(),
         )
         .unwrap();
+        assert_eq!(contract.max_clock_error_ms, 5);
+        assert_eq!(contract.clock_guard_ms, 5);
         let clock_allowance = 2 * contract.max_clock_error_ms + contract.clock_guard_ms;
         let publication_delay = params.proposal_send_at(1).unwrap() - params.boundary(1).unwrap();
         assert_eq!(publication_delay, clock_allowance);
@@ -128,7 +130,7 @@ fn expired_timer_does_not_replay_old_slots_and_rejected_admission_preserves_sche
 #[test]
 fn publication_guard_covers_wake_continuing_slots_and_parts_under_clock_skew() {
     for (slot, maximum) in [(1, 1 << 20), (2, 1 << 20), (4, 589)] {
-        for clock_difference in [2, 3] {
+        for clock_difference in [10, 15] {
             let (mut source, bundle, keys) = setup(maximum);
             let mut dest = receiver(&bundle, &keys);
             for engine in [&mut *source, &mut *dest] {
@@ -171,7 +173,7 @@ fn publication_guard_covers_wake_continuing_slots_and_parts_under_clock_skew() {
                 proposals(&built).is_empty(),
                 "no proposal may escape at slot entry"
             );
-            let release_at = boundary + 3;
+            let release_at = boundary + 15;
             assert!(built.action_intents.iter().any(|i| matches!(i,
                 EngineActionIntent::Direct { body: CanonicalActionBody::Timer {
                     timer: types::TimerOperation::Schedule {timer_kind: 2, deadline_kind: types::DeadlineKind::Absolute, deadline_value_ms, ..}
@@ -196,8 +198,8 @@ fn publication_guard_covers_wake_continuing_slots_and_parts_under_clock_skew() {
                 .unwrap();
             let published = proposals(&released);
             assert_eq!(published.len(), if slot == 4 { 3 } else { 1 });
-            // Fast sender +1 ms, slow receiver -1 ms; also exercise the
-            // additional 1 ms guard. Zero propagation is the earliest arrival.
+            // Fast sender +5 ms, slow receiver -5 ms; also exercise the
+            // additional 5 ms guard. Zero propagation is the earliest arrival.
             let arrival = release_at - clock_difference;
             assert!(arrival >= boundary);
             let mut target = None;
@@ -214,7 +216,7 @@ fn publication_guard_covers_wake_continuing_slots_and_parts_under_clock_skew() {
                 }
             }
             if slot.is_multiple_of(2) {
-                tick(&mut *dest, boundary + 4);
+                tick(&mut *dest, arrival + 1);
                 let voted = tick(&mut *dest, bundle.codec.params.deadline(slot).unwrap() + 1);
                 assert!(
                     sent(&voted).iter().any(|p| matches!(p,
@@ -255,7 +257,7 @@ fn full_declared_delay_proposal_remains_eligible_at_the_deadline() {
             contract.max_network_delay_ms,
             contract.max_local_path_delay_ms
         ),
-        (47, 47)
+        (35, 35)
     );
     let value = BlockValue {
         block_id: BlockId([51; 32]),
@@ -264,7 +266,7 @@ fn full_declared_delay_proposal_remains_eligible_at_the_deadline() {
     };
     let built = apply(&mut *source, proposal_ready(value.clone()), 1201);
     assert_eq!(proposals(&built), [] as [wire_payload::WirePayload; 0]);
-    let publication = 1203;
+    let publication = 1215;
     let proposal = proposals(&tick(&mut *source, publication)).pop().unwrap();
     let WirePayload::Propose(p) = &proposal else {
         panic!("complete proposal expected")

@@ -143,19 +143,19 @@ Runtime clock reads stay outside the engine.
 Absolute timers use the existing validated boot clock mapping. Missing timing
 reports suspend this same engine; a valid report resumes at a future odd slot.
 
-Complete proposals and their partitions wait until 3 ms after the local slot
-boundary before publication, including on wake. This covers two 1 ms endpoint
-clock errors and a 1 ms guard, preventing an honest fast sender's proposal from
+Complete proposals and their partitions wait until 15 ms after the local slot
+boundary before publication, including on wake. This covers two 5 ms endpoint
+clock errors and a 5 ms guard, preventing an honest fast sender's proposal from
 arriving before a slow receiver's slot begins. An absolute continuation timer
 releases queued proposals at that boundary; block processing can proceed earlier.
 The protocol's arrival window remains unchanged.
 
-The operational timing contract reserves 6 ms from delta: the 3 ms publication
-delay (which also covers closing the slot-entry millisecond), plus two 1 ms
-endpoint clock errors and a 1 ms guard for arrival. It splits the remaining
+The operational timing contract reserves 30 ms from delta: the 15 ms publication
+delay (which also covers closing the slot-entry millisecond), plus two 5 ms
+endpoint clock errors and a 5 ms guard for arrival. It splits the remaining
 budget between network delay and local processing (rounding the local share up).
 The publication wait does not consume that processing budget. Delta must be at
-least 9 ms to satisfy the shared timing gate's consistency checks.
+least 45 ms to satisfy the shared timing gate's consistency checks.
 These are deployment declarations checked by that
 gate. They do not measure cross-node synchronization or establish the paper's
 ideal shared-clock assumption. A backwards observed clock fails closed.
@@ -191,13 +191,13 @@ node identity. Human genesis selects protocol 7 and these protocol-owned fields:
 All nodes use the same origin, delta and genesis. Their node configurations need
 the normal `[absolute_timing]` report and monitor interval, just as other absolute
 scheduler protocols do. At delta=1000, the report must declare network/local-path
-bounds no larger than 497 ms, clock error no larger than 1 ms, and uncertainty
-plus timer resolution no larger than 1 ms. Refresh its observation and expiry.
+bounds no larger than 485 ms, clock error no larger than 5 ms, and uncertainty
+plus timer resolution no larger than 5 ms. Refresh its observation and expiry.
 The protocol-owned `experiment.json` supplies the common demo and performance
 scripts with a four-node `f=1, s=1` preset, delta=1000 ms, depth=64, origin=1,
 Q=3 identity key setup, and a fresh timing declaration. It declares 100 ms
-network/local processing bounds and 1 ms clock error/resolution. These are local
-experiment assumptions, not measured guarantees. Performance committees use
+network/local processing bounds and 5 ms clock error with 1 ms timer resolution.
+These are local experiment assumptions, not measured guarantees. Performance committees use
 `n=2f+s+1`; a larger `--committee-size` uses its actual n when provisioning Q.
 
 ```text

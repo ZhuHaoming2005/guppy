@@ -30,7 +30,7 @@ def hosts():
 
 def report():
     return {"observed_unix_ms": time.time_ns() // 1_000_000, "valid_for_ms": 86400000,
-            "max_clock_error_ms": 1, "measurement_uncertainty_ms": 0, "timer_resolution_ms": 1,
+            "max_clock_error_ms": 5, "measurement_uncertainty_ms": 0, "timer_resolution_ms": 1,
             "max_network_delay_ms": 100, "max_local_path_delay_ms": 100}
 
 

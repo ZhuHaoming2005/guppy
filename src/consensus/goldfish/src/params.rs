@@ -3,8 +3,8 @@ use types::ValidationError;
 
 pub const SCALE: u32 = 1_000_000;
 
-const MAX_CLOCK_ERROR_MS: u64 = 1;
-const CLOCK_GUARD_MS: u64 = 1;
+const MAX_CLOCK_ERROR_MS: u64 = 5;
+const CLOCK_GUARD_MS: u64 = 5;
 const CLOCK_ALLOWANCE_MS: u64 = 2 * MAX_CLOCK_ERROR_MS + CLOCK_GUARD_MS;
 pub(crate) const CLOSED_MILLISECOND_MS: u64 = 1;
 

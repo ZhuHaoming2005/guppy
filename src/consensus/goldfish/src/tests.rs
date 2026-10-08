@@ -25,7 +25,7 @@ fn broadcast_reuses_core_and_payload_across_all_recipients() {
             parent_block_id: bundle.codec.genesis_block,
             height: 1,
         }),
-        1403,
+        1415,
     );
     let sends = transition
         .action_intents
@@ -386,13 +386,13 @@ fn wake_dependency_backlog_retries_keep_oldest_order_and_rejected_turns() {
         },
         1000,
     ));
-    for now in [1000, 1204] {
-        if now == 1204 {
+    for now in [1000, 1216] {
+        if now == 1216 {
             for at in [1101, 1201] {
                 tick(&mut *engine, at);
             }
         }
-        let rejected = if now == 1204 {
+        let rejected = if now == 1216 {
             let mut rejected = None;
             let result = engine
                 .on_event_with_timing(
@@ -1409,7 +1409,7 @@ fn host_sleep_dreamy_deadline_and_admission_preserve_the_contract() {
         parent_block_id: bundle.codec.genesis_block,
         height: 1,
     };
-    let t = apply(&mut *engine, proposal_ready(value), 1403);
+    let t = apply(&mut *engine, proposal_ready(value), 1415);
     assert!(
         frames(&t)
             .iter()
@@ -1474,7 +1474,7 @@ fn fork_choice_builds_outside_confirmed_prefix_without_replacing_its_parent() {
         parent_block_id: bundle.codec.genesis_block,
         height: 1,
     };
-    let output = apply(&mut *engine, proposal_ready(value), 1403);
+    let output = apply(&mut *engine, proposal_ready(value), 1415);
     let proposed = frames(&output)
         .into_iter()
         .find_map(|p| match p {
@@ -1731,7 +1731,7 @@ fn partitions_are_bounded_isolate_forwarders_and_authenticate_the_whole_view() {
             } if *block_id == child.value.block_id)) { assert!(complete.replace(t).is_none()); }
         }
         let t = complete.expect("all retried valid fragments complete the untruncated cold view");
-        let t = validate(&mut *engine, &t, &child.value, 1403);
+        let t = validate(&mut *engine, &t, &child.value, 1415);
         assert!(
             frames(&t)
                 .iter()
@@ -1761,14 +1761,14 @@ fn partitions_are_bounded_isolate_forwarders_and_authenticate_the_whole_view() {
                 message_id: Some(id),
                 outcome: 3,
             },
-            1404,
+            1416,
         );
         assert!(
             frames(&feedback).is_empty(),
             "a SEND worker must retire without needing capacity in its own full lane"
         );
         let mut retried = false;
-        for now in 1405..1420 {
+        for now in 1417..1432 {
             let output = tick(&mut *engine, now);
             retried |= output.action_intents.iter().any(|intent|matches!(intent,
             EngineActionIntent::Direct {body:CanonicalActionBody::SendPeer {recipient:peer,message_id,..},..}
@@ -1865,8 +1865,8 @@ fn stale_and_unavailable_validation_completions_do_not_admit_a_block() {
     );
     tick(&mut *engine, 1101);
     tick(&mut *engine, 1201);
-    let retry = tick(&mut *engine, 1207);
-    validate(&mut *engine, &retry, &b.value, 1208);
+    let retry = tick(&mut *engine, 1219);
+    validate(&mut *engine, &retry, &b.value, 1220);
     assert!(
         engine
             .public_protocol_object(BLOCK, Authentication::block_id(&b).unwrap())
@@ -2263,7 +2263,7 @@ fn send_retries_reuse_bytes_and_back_off_without_blocking_new_sends() {
             parent_block_id: bundle.codec.genesis_block,
             height: 1,
         }),
-        1403,
+        1415,
     );
     let (recipient, id, mut previous) = initial
         .action_intents
@@ -2298,7 +2298,7 @@ fn send_retries_reuse_bytes_and_back_off_without_blocking_new_sends() {
     );
     let start = std::time::Instant::now();
     let mut attempts = 0;
-    let mut now = 1404;
+    let mut now = 1416;
     let mut previous_delay = 0;
     let mut bytes = 0;
     loop {

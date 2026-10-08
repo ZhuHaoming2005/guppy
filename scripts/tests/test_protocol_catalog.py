@@ -61,7 +61,7 @@ class CatalogTests(unittest.TestCase):
         with patch.object(setup.time, "time", return_value=123.5):
             report = setup.protocol_timing_report(definition)
         self.assertEqual(report["observed_unix_ms"], 123500)
-        self.assertEqual(report["max_clock_error_ms"], 1)
+        self.assertEqual(report["max_clock_error_ms"], 5)
         self.assertEqual(report["max_network_delay_ms"], 100)
         self.assertEqual(report["max_local_path_delay_ms"], 100)
 

@@ -90,7 +90,7 @@ fn equivocating_votes_produce_complete_bounded_proposal_parts_without_stopping()
                 parent_block_id: genesis,
                 height: 1,
             },
-            1003,
+            1015,
         )
         .block;
         tick(&mut *engine, 1101);
@@ -102,7 +102,7 @@ fn equivocating_votes_produce_complete_bounded_proposal_parts_without_stopping()
                 parent_block_id: b1.value.block_id,
                 height: 2,
             },
-            1203,
+            1215,
         )
         .block;
         tick(&mut *engine, 1301);
@@ -152,7 +152,7 @@ fn equivocating_votes_produce_complete_bounded_proposal_parts_without_stopping()
                 parent_block_id: b2.value.block_id,
                 height: 3,
             },
-            1403,
+            1415,
         )
         .block;
         tick(&mut *engine, 1501);
@@ -168,7 +168,7 @@ fn equivocating_votes_produce_complete_bounded_proposal_parts_without_stopping()
         );
         let total = 5 + usize::from(extra_blocks);
         let mut collected = BTreeMap::new();
-        for now in 1603..1620 {
+        for now in 1615..1632 {
             let batch = frames(&t);
             assert!(
                 batch.len() <= 8,

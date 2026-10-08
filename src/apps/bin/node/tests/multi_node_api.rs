@@ -319,7 +319,7 @@ async fn retained_sleep_cluster(protocol: u16, n: usize, f: usize, paused_consol
     // Unoptimized cryptographic verification must also fit the declared wake
     // processing budget, including the retained multi-peer inbox.
     let delta_ms = if paused_console { 500 } else { 1500 };
-    let path_budget_ms = (delta_ms - 6) / 2;
+    let path_budget_ms = (delta_ms - 30) / 2;
     let root = tempfile::tempdir().unwrap();
     let tls = generate_localhost_mtls_pki(n).unwrap();
     let signing = Ed25519KeyPair::from_seed([0x59; 32]).unwrap();

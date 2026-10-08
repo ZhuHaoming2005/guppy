@@ -578,7 +578,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 self.assertNotIn("development", config)
                 self.assertEqual(config["absolute_timing"]["report"], "../timing.json")
                 timing = json.loads((root / "timing.json").read_text())
-                self.assertEqual(timing["max_clock_error_ms"], 1)
+                self.assertEqual(timing["max_clock_error_ms"], 5)
 
     def test_block_window_discards_polling_overshoot_including_same_timestamp(self) -> None:
         start = self.snapshot(100, sequence=10)

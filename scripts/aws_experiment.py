@@ -420,7 +420,7 @@ sudo install -m 644 /dev/stdin /etc/chrony/sources.d/guppy.sources <<'EOF'
 server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4
 EOF
 sudo systemctl restart chrony
-chronyc waitsync 60 0.001
+chronyc waitsync 60 0.005
 """, timeout=900)
     # 依赖安装和时钟同步成功后，上传该机器角色对应的归档。
     ssh.upload(host, archive, root)

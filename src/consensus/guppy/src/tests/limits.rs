@@ -285,7 +285,7 @@ fn minimum_payload_capacity_emits_all_committee_votes_in_slot_four() {
             parent_block_id: bundle.codec.genesis_block,
             height: 1,
         },
-        1003,
+        1015,
     )
     .block;
     tick(&mut *engine, 1101);
@@ -297,7 +297,7 @@ fn minimum_payload_capacity_emits_all_committee_votes_in_slot_four() {
             parent_block_id: b1.value.block_id,
             height: 2,
         },
-        1203,
+        1215,
     )
     .block;
     tick(&mut *engine, 1301);
@@ -317,7 +317,7 @@ fn minimum_payload_capacity_emits_all_committee_votes_in_slot_four() {
             parent_block_id: b2.value.block_id,
             height: 3,
         },
-        1403,
+        1415,
     )
     .block;
     tick(&mut *engine, 1501);
@@ -329,7 +329,7 @@ fn minimum_payload_capacity_emits_all_committee_votes_in_slot_four() {
             parent_block_id: b3.value.block_id,
             height: 4,
         },
-        1603,
+        1615,
     );
     assert_eq!(proposal.evidence.len(), 4);
     assert_eq!(
@@ -389,7 +389,7 @@ fn pending_fetch(
 fn delayed_fetch_response_keeps_authorization_and_resumes_waiting_vote() {
     // The original 25 ms retry invalidated both responses. The second response
     // arrives in the last allowed millisecond, after another callback there.
-    for response_at in [1040, 1203] {
+    for response_at in [1040, 1215] {
         let (mut engine, bundle, keys) = setup(1 << 20);
         let block = bundle
             .codec
@@ -483,7 +483,7 @@ fn unavailable_fetch_rotates_after_response_window_and_renews_full_budget() {
     let (mut engine, bundle, keys) = setup(1 << 20);
     let target = Hash32([88; 32]);
     let (mut authorization, mut recipient) = pending_fetch(&mut *engine, &bundle, &keys, target);
-    for (deadline, retry_at) in [(1101, 1204), (1301, 1408)] {
+    for (deadline, retry_at) in [(1101, 1216), (1301, 1432)] {
         tick(&mut *engine, deadline);
         tick(&mut *engine, retry_at - 1);
         assert!(engine.active_work_authorizations().contains(&authorization));

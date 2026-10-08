@@ -171,9 +171,10 @@ python scripts/performance_benchmark.py --protocol goldfish
 ```
 
 Nodes need the shared absolute timing monitor and the same origin. The adapter
-reserves 6 ms of delta for publication/clock allowances, divides the remainder
-between network and local processing, and requires delta >= 9 ms. Proposal
-publication waits 3 ms after its boundary. Reports declare timing bounds;
+reserves 30 ms of delta for publication/clock allowances, divides the remainder
+between network and local processing, and requires delta >= 45 ms. Proposal
+publication waits 15 ms after its boundary, covering two 5 ms endpoint clock
+errors and a 5 ms combined uncertainty/resolution guard. Reports declare timing bounds;
 they do not establish synchronization or measure actual network latency.
 
 Performance `latency` runs from the proposal slot's nominal start to the

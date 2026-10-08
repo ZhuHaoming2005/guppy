@@ -20,7 +20,7 @@ fn finalized_prefix() -> (
                 parent_block_id: parent,
                 height: slot,
             },
-            boundary + 3,
+            boundary + 15,
         )
         .block;
         parent = block.value.block_id;
@@ -97,7 +97,7 @@ fn missing_even_round_builds_on_genesis_and_late_votes_restore_progress() {
             work_request_id: WorkRequestId([1; 32]),
             source_action_id: ActionId([1; 32]),
         },
-        1803,
+        1815,
     );
     assert!(
         transition.action_intents.iter().any(|intent| matches!(
@@ -192,7 +192,7 @@ fn missing_even_round_builds_on_genesis_and_late_votes_restore_progress() {
             parent_block_id: block.value.block_id,
             height: block.value.height + 1,
         },
-        2003,
+        2015,
     );
     assert_eq!(built.block.parent, target);
     tick(&mut *engine, 2101);
@@ -225,7 +225,7 @@ fn post_finalization_genesis_build_publishes_the_requested_parent() {
             parent_block_id: bundle.codec.genesis_block,
             height: 1,
         },
-        1803,
+        1815,
     );
     assert_eq!(built.block.parent, Hash32(bundle.codec.genesis_block.0));
     bundle

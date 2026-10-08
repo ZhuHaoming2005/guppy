@@ -389,6 +389,17 @@ fn lotteries_bind_tag_identity_slot_domain_and_exact_integer_thresholds() {
 }
 
 #[test]
+fn timing_parameters_reserve_five_millisecond_clock_and_guard_bounds() {
+    let mut params = Network::new(4, 1, 64).params;
+    for delta in 0..45 {
+        params.delta_ms = delta;
+        assert!(params.validate_for(4, 1, 0).is_err());
+    }
+    params.delta_ms = 45;
+    params.validate_for(4, 1, 0).unwrap();
+}
+
+#[test]
 fn either_sampled_lottery_requires_the_joint_pseudocode_budget() {
     let mut params = Network::new(4, 1, 64).params;
     params.delta_ms = 2000;

@@ -426,8 +426,8 @@ fn wake_dependency_backlog_and_retries_are_bounded_without_losing_targets() {
             &mut |_, _| true,
         )
         .unwrap();
-    for now in [1000, 1204] {
-        if now == 1204 {
+    for now in [1000, 1216] {
+        if now == 1216 {
             for at in [1101, 1201] {
                 engine
                     .on_event_with_timing(
@@ -440,7 +440,7 @@ fn wake_dependency_backlog_and_retries_are_bounded_without_losing_targets() {
                     .unwrap();
             }
         }
-        let rejected = if now == 1204 {
+        let rejected = if now == 1216 {
             let mut rejected = None;
             let result = engine
                 .on_event_with_timing(

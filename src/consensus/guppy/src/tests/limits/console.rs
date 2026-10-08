@@ -125,12 +125,12 @@ fn console_reports_only_admitted_messages_and_completed_wake_entry() {
     });
     assert!(
         engine
-            .on_event_with_timing(completion, timing(1003), &mut |_, _| false)
+            .on_event_with_timing(completion, timing(1015), &mut |_, _| false)
             .unwrap()
             .is_none()
     );
     assert_eq!(capture.text(), "");
-    build(&mut *engine, value, 1003);
+    build(&mut *engine, value, 1015);
     assert_eq!(
         capture
             .text()
@@ -158,7 +158,7 @@ fn console_reports_only_admitted_messages_and_completed_wake_entry() {
             parent_block_id: BlockId([11; 32]),
             height: 2,
         },
-        1203,
+        1215,
     );
     capture.clear();
     tick(&mut *engine, 1301);
