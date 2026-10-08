@@ -382,7 +382,9 @@ impl StateSnapshot {
                 .copied()
                 .zip(0..addresses.len())
                 .collect::<Vec<_>>();
-            queries.sort_unstable_by_key(|(address, _)| *address);
+            if !addresses.is_sorted() {
+                queries.sort_unstable_by_key(|(address, _)| *address);
+            }
             read_accounts(root, &queries, &mut result, self.inner.storage.as_ref())?;
         }
         Ok(result)

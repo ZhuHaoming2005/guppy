@@ -64,6 +64,15 @@ fn batched_reads_match_scalar_reads_for_sparse_backed_and_retained_trees() {
             .map(|address| snapshot.try_account(*address).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(snapshot.try_accounts(&queries).unwrap(), expected);
+        let mut sorted_queries = queries.clone();
+        sorted_queries.sort_unstable();
+        assert_eq!(
+            snapshot.try_accounts(&sorted_queries).unwrap(),
+            sorted_queries
+                .iter()
+                .map(|address| snapshot.try_account(*address).unwrap())
+                .collect::<Vec<_>>()
+        );
         for query in &queries {
             assert_eq!(
                 snapshot.try_accounts(&[*query]).unwrap(),
