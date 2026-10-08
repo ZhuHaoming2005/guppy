@@ -132,8 +132,8 @@ pub struct Protocol {
     ready: CandidateMap<(u64, NodeId, Option<Hash32>), Ready>,
     eligible: CandidateMap<u64, CandidateMap<Arc<[u8]>, Proposal>>,
     waiting_blocks: CandidateMap<Hash32, WaitingBlock>,
-    waiting_messages: CandidateVec<WaitingMessage>,
-    sleeping_messages: CandidateVec<WaitingMessage>,
+    waiting_messages: CandidateMap<Hash32, WaitingMessage>,
+    sleeping_messages: CandidateMap<Hash32, WaitingMessage>,
     sleeping_validations: CandidateVec<(Hash32, bool)>,
     forwarded_blocks: CandidateSet<Hash32>,
     forwarded_votes: CandidateSet<(u64, NodeId, Hash32)>,
@@ -189,8 +189,8 @@ impl Protocol {
             ready: CandidateMap::new(),
             eligible: CandidateMap::new(),
             waiting_blocks: CandidateMap::new(),
-            waiting_messages: CandidateVec::new(),
-            sleeping_messages: CandidateVec::new(),
+            waiting_messages: CandidateMap::new(),
+            sleeping_messages: CandidateMap::new(),
             sleeping_validations: CandidateVec::new(),
             forwarded_blocks: CandidateSet::new(),
             forwarded_votes: CandidateSet::new(),
@@ -252,7 +252,7 @@ impl Protocol {
             .values()
             .map(|b| b.block.parent)
             .collect::<BTreeSet<_>>();
-        for message in &self.waiting_messages {
+        for message in self.waiting_messages.values() {
             match &message.payload {
                 Payload::Vote(v) => {
                     missing.insert(v.target);
@@ -361,7 +361,7 @@ impl Protocol {
                     self.resume(out)?;
                     self.finish_turn(out)?;
                 } else {
-                    self.sleeping_messages.push(message);
+                    Self::queue_message(&mut self.sleeping_messages, message)?;
                 }
             }
             Event::Validated { block, valid } => {
@@ -474,12 +474,12 @@ impl Protocol {
         });
         let even = self.slot - self.slot % 2;
         self.even_votes.retain(|(q, _, _), _| *q == even);
-        for message in std::mem::take(&mut self.sleeping_messages) {
+        for (id, message) in &std::mem::take(&mut self.sleeping_messages) {
             // A malformed peer message terminates only its own reception handler.
             if message.arrival_ms <= self.boundary(slot)? {
-                self.receive(message, out)?;
+                self.receive(message.clone(), out)?;
             } else {
-                self.sleeping_messages.push(message);
+                self.sleeping_messages.insert_discard(*id, message.clone());
             }
         }
         for (id, valid) in std::mem::take(&mut self.sleeping_validations) {
@@ -515,8 +515,8 @@ impl Protocol {
         }
         // Later arrivals cannot change this timed turn's READY denominator,
         // winner or parent. Resume them only after its protocol actions.
-        for message in std::mem::take(&mut self.sleeping_messages) {
-            self.receive(message, out)?;
+        for message in std::mem::take(&mut self.sleeping_messages).values() {
+            self.receive(message.clone(), out)?;
         }
         self.resume(out)
     }
@@ -658,6 +658,17 @@ impl Protocol {
         self.resume(out)
     }
 
+    fn queue_message(
+        queue: &mut CandidateMap<Hash32, WaitingMessage>,
+        message: WaitingMessage,
+    ) -> Result<(), EngineError> {
+        let id = crypto::hash_borsh("GUPPY_MESSAGE", &message.payload).map_err(input)?;
+        let arrival = message.arrival_ms;
+        let queued = queue.entry(id).or_insert(message);
+        queued.arrival_ms = queued.arrival_ms.min(arrival);
+        Ok(())
+    }
+
     fn receive(
         &mut self,
         message: WaitingMessage,
@@ -708,10 +719,10 @@ impl Protocol {
                         .deadline(slot)
                         .is_some_and(|d| message.arrival_ms <= d)
                 {
-                    self.waiting_messages.push(message);
+                    Self::queue_message(&mut self.waiting_messages, message)?;
                 }
             }
-            Payload::Vote(_) => self.waiting_messages.push(message),
+            Payload::Vote(_) => Self::queue_message(&mut self.waiting_messages, message)?,
         }
         self.request_validations(out);
         Ok(())
@@ -761,7 +772,7 @@ impl Protocol {
     }
 
     fn resume(&mut self, out: &mut Vec<Effect>) -> Result<(), EngineError> {
-        for message in std::mem::take(&mut self.waiting_messages) {
+        for (message_id, message) in &std::mem::take(&mut self.waiting_messages) {
             match &message.payload {
                 Payload::Propose(proposal) => {
                     let id = Authentication::block_id(&proposal.block).map_err(input)?;
@@ -774,7 +785,8 @@ impl Protocol {
                             .iter()
                             .any(|v| self.value(v.target).is_none())
                     {
-                        self.waiting_messages.push(message);
+                        self.waiting_messages
+                            .insert_discard(*message_id, message.clone());
                         continue;
                     }
                     if proposal.evidence.iter().all(|v| self.valid_vote(v)) {
@@ -787,7 +799,8 @@ impl Protocol {
                 }
                 Payload::Vote(vote) => {
                     if self.value(vote.target).is_none() {
-                        self.waiting_messages.push(message);
+                        self.waiting_messages
+                            .insert_discard(*message_id, message.clone());
                         continue;
                     }
                     if !self.valid_vote(vote) {

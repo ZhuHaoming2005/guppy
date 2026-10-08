@@ -21,11 +21,13 @@ fn rejected_send_retries_exact_message_and_ack_retires_it() {
     let (mut engine, bundle, keys) = setup(4096);
     wake(engine.as_mut());
     tick(engine.as_mut(), 1000);
-    let sent = apply(
+    let received = apply(
         engine.as_mut(),
         peer_vote(&bundle, &keys, 2, 1, Hash32(bundle.codec.genesis_block.0)),
         1050,
     );
+    assert_eq!(sent(&received), [] as [Payload; 0]);
+    let sent = tick(engine.as_mut(), 1050);
     let original = sent
         .action_intents
         .iter()
@@ -81,11 +83,13 @@ fn broadcast_reuses_core_and_payload_across_all_recipients() {
     let (mut engine, bundle, keys) = setup(4096);
     wake(engine.as_mut());
     tick(engine.as_mut(), 1000);
-    let transition = apply(
+    let received = apply(
         engine.as_mut(),
         peer_vote(&bundle, &keys, 2, 1, Hash32(bundle.codec.genesis_block.0)),
         1050,
     );
+    assert_eq!(sent(&received), [] as [Payload; 0]);
+    let transition = tick(engine.as_mut(), 1050);
     let sends = transition
         .action_intents
         .iter()
@@ -183,7 +187,11 @@ fn peer_vote(
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn peer_payload(bundle: &VerifierBundle, payload: WirePayload, member: u8) -> EngineEventBody {
+pub(super) fn peer_payload(
+    bundle: &VerifierBundle,
+    payload: WirePayload,
+    member: u8,
+) -> EngineEventBody {
     let codec = bundle.codec();
     let sender = NodeId(u32::from(member));
     let bytes = borsh::to_vec(&payload).unwrap();

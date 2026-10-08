@@ -1,6 +1,365 @@
 use super::*;
 use types::BlockId;
 
+fn fixture() -> (
+    Protocol,
+    Arc<Authentication>,
+    Vec<crypto::ThresholdSecretShare>,
+) {
+    let (context, keys) = crate::tests::fixture();
+    let bundle = crate::VerifierBundle::new(context).unwrap();
+    let codec = bundle.codec();
+    let p = Protocol::new(
+        codec.params.clone(),
+        codec.authentication.clone(),
+        keys[0].clone(),
+        NodeId(1),
+        1,
+        Hash32(codec.genesis_block.0),
+        BlockValue {
+            block_id: codec.genesis_block,
+            parent_block_id: codec.genesis_block,
+            height: 0,
+        },
+    )
+    .unwrap();
+    (p, codec.authentication.clone(), keys)
+}
+
+#[test]
+fn suspended_replays_preserve_earliest_arrival_and_distinct_equivocations() {
+    let (mut p, auth, keys) = fixture();
+    let blocks = [61, 62].map(|marker| {
+        auth.sign_block(
+            &keys[1],
+            NodeId(2),
+            1,
+            p.genesis,
+            BlockValue {
+                block_id: BlockId([marker; 32]),
+                parent_block_id: p.genesis_value.block_id,
+                height: 1,
+            },
+        )
+        .unwrap()
+    });
+    let votes = blocks.clone().map(|block| {
+        auth.sign_vote(
+            &keys[1],
+            NodeId(2),
+            1,
+            Authentication::block_id(&block).unwrap(),
+        )
+        .unwrap()
+    });
+    for vote in &votes {
+        for arrival in [800, 700].into_iter().cycle().take(64) {
+            p.apply(
+                900,
+                Event::Receive {
+                    payload: Payload::Vote(vote.clone()),
+                    arrival_ms: arrival,
+                },
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(p.sleeping_messages.len(), 2);
+    assert!(
+        p.sleeping_messages
+            .values()
+            .all(|message| message.arrival_ms == 700)
+    );
+    let rejected = p
+        .apply_with_admission(
+            900,
+            Event::Receive {
+                payload: Payload::Vote(votes[0].clone()),
+                arrival_ms: 600,
+            },
+            &mut |_| false,
+        )
+        .unwrap();
+    assert!(rejected.is_none());
+    assert!(
+        p.sleeping_messages
+            .values()
+            .all(|message| message.arrival_ms == 700)
+    );
+    p.apply(
+        1000,
+        Event::Wake {
+            slot: 1,
+            ingress_complete: true,
+        },
+    )
+    .unwrap();
+    assert!(p.sleeping_messages.is_empty());
+    for vote in &votes {
+        for _ in 0..64 {
+            p.apply(
+                1001,
+                Event::Receive {
+                    payload: Payload::Vote(vote.clone()),
+                    arrival_ms: 1001,
+                },
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(p.waiting_messages.len(), 2);
+    assert!(
+        p.waiting_messages
+            .values()
+            .all(|message| message.arrival_ms == 700)
+    );
+    for (block, vote) in blocks.into_iter().zip(&votes) {
+        let id = Authentication::block_id(&block).unwrap();
+        p.apply(
+            1001,
+            Event::Receive {
+                payload: Payload::Block(block),
+                arrival_ms: 1001,
+            },
+        )
+        .unwrap();
+        let effects = p
+            .apply(
+                1001,
+                Event::Validated {
+                    block: id,
+                    valid: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::Broadcast(Payload::Vote(v)) if v == vote))
+                .count(),
+            1
+        );
+    }
+    assert!(p.waiting_messages.is_empty());
+    assert_eq!(
+        p.votes.len(),
+        2,
+        "distinct conflicting statements must remain"
+    );
+    assert_eq!(
+        p.ghost(1),
+        p.genesis,
+        "equivocating sender contributes no support"
+    );
+}
+
+#[test]
+fn suspended_replays_preserve_payload_kinds_and_proposal_evidence() {
+    let (mut p, auth, keys) = fixture();
+    let block = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            4,
+            p.genesis,
+            BlockValue {
+                block_id: BlockId([63; 32]),
+                parent_block_id: p.genesis_value.block_id,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let vote = auth.sign_vote(&keys[1], NodeId(2), 2, p.genesis).unwrap();
+    let ready_block = auth
+        .sign_block(&keys[1], NodeId(2), 3, p.genesis, block.value.clone())
+        .unwrap();
+    let payloads = [
+        Payload::Block(block.clone()),
+        Payload::Propose(
+            auth.sign_proposal(&keys[1], block.clone(), Vec::new())
+                .unwrap(),
+        ),
+        Payload::Propose(
+            auth.sign_proposal(&keys[1], block.clone(), vec![vote.clone()])
+                .unwrap(),
+        ),
+        Payload::Ready(auth.sign_ready(&keys[1], NodeId(2), 3, None).unwrap()),
+        Payload::Ready(
+            auth.sign_ready(&keys[1], NodeId(2), 3, Some(ready_block))
+                .unwrap(),
+        ),
+        Payload::Vote(vote),
+    ];
+    for payload in payloads {
+        for _ in 0..64 {
+            p.apply(
+                900,
+                Event::Receive {
+                    payload: payload.clone(),
+                    arrival_ms: 800,
+                },
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(p.sleeping_messages.len(), 6);
+}
+
+#[test]
+fn cutoff_and_sleep_transfers_merge_replays_without_losing_arrival() {
+    let (mut p, auth, keys) = fixture();
+    let vote = auth
+        .sign_vote(&keys[1], NodeId(2), 1, Hash32([64; 32]))
+        .unwrap();
+    p.apply(
+        1000,
+        Event::Wake {
+            slot: 1,
+            ingress_complete: false,
+        },
+    )
+    .unwrap();
+    for arrival in [1001, 1000].into_iter().cycle().take(64) {
+        p.apply(
+            1001,
+            Event::Receive {
+                payload: Payload::Vote(vote.clone()),
+                arrival_ms: arrival,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(p.sleeping_messages.len(), 1);
+    assert_eq!(p.waiting_messages.len(), 1);
+    p.apply(1001, Event::IngressDrained).unwrap();
+    assert!(p.sleeping_messages.is_empty());
+    assert_eq!(p.waiting_messages.len(), 1);
+    assert_eq!(p.waiting_messages.values().next().unwrap().arrival_ms, 1000);
+    p.apply(1001, Event::Sleep).unwrap();
+    for _ in 0..64 {
+        p.apply(
+            1001,
+            Event::Receive {
+                payload: Payload::Vote(vote.clone()),
+                arrival_ms: 999,
+            },
+        )
+        .unwrap();
+    }
+    p.apply(
+        1400,
+        Event::Wake {
+            slot: 3,
+            ingress_complete: true,
+        },
+    )
+    .unwrap();
+    assert!(p.sleeping_messages.is_empty());
+    assert_eq!(p.waiting_messages.len(), 1);
+    assert_eq!(p.waiting_messages.values().next().unwrap().arrival_ms, 999);
+}
+
+#[test]
+fn proposal_replays_merge_while_distinct_evidence_resumes_independently() {
+    let (mut p, auth, keys) = fixture();
+    let block = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            4,
+            p.genesis,
+            BlockValue {
+                block_id: BlockId([66; 32]),
+                parent_block_id: p.genesis_value.block_id,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let target = auth
+        .sign_block(
+            &keys[2],
+            NodeId(3),
+            2,
+            p.genesis,
+            BlockValue {
+                block_id: BlockId([67; 32]),
+                parent_block_id: p.genesis_value.block_id,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let target_id = Authentication::block_id(&target).unwrap();
+    let vote = auth.sign_vote(&keys[1], NodeId(2), 2, target_id).unwrap();
+    let proposals = [
+        auth.sign_proposal(&keys[1], block.clone(), Vec::new())
+            .unwrap(),
+        auth.sign_proposal(&keys[1], block.clone(), vec![vote])
+            .unwrap(),
+    ];
+    p.apply(
+        1400,
+        Event::Wake {
+            slot: 3,
+            ingress_complete: true,
+        },
+    )
+    .unwrap();
+    p.apply(
+        1600,
+        Event::Slot {
+            slot: 4,
+            ingress_complete: true,
+        },
+    )
+    .unwrap();
+    for proposal in proposals {
+        for arrival in [1601, 1600].into_iter().cycle().take(64) {
+            p.apply(
+                1601,
+                Event::Receive {
+                    payload: Payload::Propose(proposal.clone()),
+                    arrival_ms: arrival,
+                },
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(p.waiting_messages.len(), 2);
+    assert!(
+        p.waiting_messages
+            .values()
+            .all(|message| message.arrival_ms == 1600)
+    );
+    p.apply(
+        1601,
+        Event::Validated {
+            block: Authentication::block_id(&block).unwrap(),
+            valid: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(p.eligible[&4].len(), 1);
+    assert_eq!(p.waiting_messages.len(), 1);
+    p.apply(
+        1602,
+        Event::Receive {
+            payload: Payload::Block(target),
+            arrival_ms: 1602,
+        },
+    )
+    .unwrap();
+    p.apply(
+        1602,
+        Event::Validated {
+            block: target_id,
+            valid: true,
+        },
+    )
+    .unwrap();
+    assert!(p.waiting_messages.is_empty());
+    assert_eq!(p.eligible[&4].len(), 2);
+}
+
 #[test]
 fn shared_ancestry_and_finalization_suffix_keep_equivocation_and_fork_checks() {
     let (context, keys) = crate::tests::fixture();

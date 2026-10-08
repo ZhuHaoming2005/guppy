@@ -244,6 +244,7 @@ impl RegisteredConsensusIngress {
             message_id: authenticated_id,
             message,
             sidecar,
+            relay_payload: _,
         } = authenticated;
         let ProtocolMessage {
             message_id,

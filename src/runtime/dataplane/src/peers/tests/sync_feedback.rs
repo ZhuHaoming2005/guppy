@@ -195,7 +195,7 @@ async fn saturated_sync_feedback_keeps_the_authenticated_session_alive() {
             .unwrap()
             .into(),
         Arc::from(b"payload".as_slice()),
-        &TestCodec,
+        &TEST_CODEC,
         4096,
     )
     .unwrap();

@@ -150,8 +150,10 @@ impl ProtocolFactory for Factory {
             deliveries: CandidateVec::new(),
             serial: 0,
             outbox: CandidateVec::new(),
+            vote_outbox: CandidateVec::new(),
             sends: CandidateMap::new(),
             send_retries: CandidateMap::new(),
+            vote_send_retries: CandidateMap::new(),
             prefer_send_retry: false,
             continuation_timer: None,
             proposal_assemblies: CandidateMap::new(),
@@ -179,6 +181,7 @@ struct Fetch {
 struct PendingSend {
     intent: EngineActionIntent,
     failures: u32,
+    priority: bool,
 }
 
 /// Goldfish host adapter. Protocol sleep preserves the live object; process crash
@@ -209,8 +212,10 @@ pub struct Engine {
     deliveries: CandidateVec<Block>,
     serial: u64,
     outbox: CandidateVec<Outbound>,
+    vote_outbox: CandidateVec<Outbound>,
     sends: CandidateMap<(NodeId, types::MessageId), PendingSend>,
     send_retries: CandidateMap<(u64, NodeId, types::MessageId), PendingSend>,
+    vote_send_retries: CandidateMap<(u64, NodeId, types::MessageId), PendingSend>,
     prefer_send_retry: bool,
     continuation_timer: Option<(u64, u64)>,
     proposal_assemblies: CandidateMap<(NodeId, Hash32), ProposalAssembly>,
@@ -260,7 +265,12 @@ impl Engine {
         for effect in effects {
             match effect {
                 Effect::Broadcast(payload) => {
-                    self.outbox.push(Outbound::Broadcast(Arc::new(payload)));
+                    let queue = if matches!(&payload, Payload::Vote(_)) {
+                        &mut self.vote_outbox
+                    } else {
+                        &mut self.outbox
+                    };
+                    queue.push(Outbound::Broadcast(Arc::new(payload)));
                 }
                 Effect::Build {
                     slot,
@@ -400,8 +410,12 @@ impl Engine {
                 let retry_at = now
                     .checked_add(delay)
                     .ok_or(EngineError::Arithmetic("Goldfish send retry time"))?;
-                self.send_retries
-                    .insert_discard((retry_at, *recipient, *id), send);
+                let retries = if send.priority {
+                    &mut self.vote_send_retries
+                } else {
+                    &mut self.send_retries
+                };
+                retries.insert_discard((retry_at, *recipient, *id), send);
                 self.schedule_continuation(retry_at, &mut transition)?;
             }
             return Ok(transition);
@@ -650,17 +664,36 @@ impl Engine {
         // Local work is queued separately; a continuation publishes pending sends.
         let mut published = 0;
         while publish && published < 8 {
-            let fresh_ready = self.outbox_deadline(now)?.is_some_and(|at| at <= now);
-            let retry = self
-                .send_retries
-                .keys()
-                .next()
-                .copied()
-                .filter(|(at, ..)| *at <= now);
+            let regular_fresh_ready = self.outbox_deadline(now)?.is_some_and(|at| at <= now);
+            let regular_ready = regular_fresh_ready
+                || self
+                    .send_retries
+                    .keys()
+                    .next()
+                    .is_some_and(|(at, ..)| *at <= now);
+            let vote_ready = !self.vote_outbox.is_empty()
+                || self
+                    .vote_send_retries
+                    .keys()
+                    .next()
+                    .is_some_and(|(at, ..)| *at <= now);
+            // Reserve two publications for ordinary evidence when both classes are backlogged.
+            let priority = vote_ready && (published < 6 || !regular_ready);
+            let (outbox, retries) = if priority {
+                (&mut self.vote_outbox, &mut self.vote_send_retries)
+            } else {
+                (&mut self.outbox, &mut self.send_retries)
+            };
+            let fresh_ready = if priority {
+                !outbox.is_empty()
+            } else {
+                regular_fresh_ready
+            };
+            let retry = retries.keys().next().copied().filter(|(at, ..)| *at <= now);
             if let Some(key @ (_, recipient, message_id)) = retry
                 && (self.prefer_send_retry || !fresh_ready)
             {
-                let send = self.send_retries.remove(&key).expect("due send retry");
+                let send = retries.remove(&key).expect("due send retry");
                 transition.action_intents.push(send.intent.clone());
                 self.sends.insert_discard((recipient, message_id), send);
                 self.prefer_send_retry = false;
@@ -672,7 +705,7 @@ impl Engine {
             }
             self.prefer_send_retry = true;
             published += 1;
-            let outbound = self.outbox.remove(0);
+            let outbound = outbox.remove(0);
             let payload = match outbound {
                 Outbound::Broadcast(payload) => Arc::unwrap_or_clone(payload),
                 Outbound::Proposal {
@@ -699,6 +732,8 @@ impl Engine {
             .outbox_deadline(now)?
             .into_iter()
             .chain(self.send_retries.keys().next().map(|(at, ..)| *at))
+            .chain(self.vote_send_retries.keys().next().map(|(at, ..)| *at))
+            .chain((!self.vote_outbox.is_empty()).then_some(now))
             .chain(self.protocol.ingress_pending().then_some(now))
             .min();
         if let Some(at) = next {
@@ -864,6 +899,7 @@ impl Engine {
                 PendingSend {
                     intent: intent.clone(),
                     failures: 0,
+                    priority: matches!(payload, WirePayload::Vote(_)),
                 },
             );
             transition.action_intents.push(intent);
@@ -1279,8 +1315,10 @@ fn test_engine(bundle: &VerifierBundle, key: crypto::ThresholdSecretShare) -> En
         deliveries: CandidateVec::new(),
         serial: 0,
         outbox: CandidateVec::new(),
+        vote_outbox: CandidateVec::new(),
         sends: CandidateMap::new(),
         send_retries: CandidateMap::new(),
+        vote_send_retries: CandidateMap::new(),
         prefer_send_retry: false,
         continuation_timer: None,
         proposal_assemblies: CandidateMap::new(),
@@ -1311,6 +1349,139 @@ fn runtime_rebind_updates_diagnostics_only_after_validation() {
 }
 
 #[test]
+fn votes_bypass_evidence_backlog_without_starvation_or_early_proposals() {
+    let (_, bundle, keys) = crate::tests::setup(4096);
+    let mut engine = test_engine(&bundle, keys[0].clone());
+    engine.protocol.apply(900, Event::Wake).unwrap();
+    let auth = bundle.codec.authentication();
+    let root = bundle.codec.genesis_block;
+    for index in 0..4_u8 {
+        let block = auth
+            .sign_block(
+                &keys[0],
+                NodeId(1),
+                1,
+                Hash32(root.0),
+                BlockValue {
+                    block_id: BlockId([40 + index; 32]),
+                    parent_block_id: root,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        engine
+            .outbox
+            .push(Outbound::Broadcast(Arc::new(Payload::Block(block))));
+    }
+    for slot in 1..=12 {
+        let vote = auth
+            .sign_vote(&keys[0], NodeId(1), slot, Hash32(root.0))
+            .unwrap();
+        engine
+            .vote_outbox
+            .push(Outbound::Broadcast(Arc::new(Payload::Vote(vote))));
+    }
+    let mut transition = EngineTransition::empty();
+    engine.drain_outbox(1400, true, &mut transition).unwrap();
+    let kinds = |transition: &EngineTransition| {
+        transition
+            .action_intents
+            .iter()
+            .filter_map(|intent| {
+                if let EngineActionIntent::Direct {
+                    body:
+                        CanonicalActionBody::SendPeer {
+                            message_core_borsh, ..
+                        },
+                    ..
+                } = intent
+                {
+                    Some(
+                        types::strict_decode::<ProtocolMessageCore>(
+                            message_core_borsh,
+                            message_core_borsh.len(),
+                        )
+                        .unwrap()
+                        .payload_kind,
+                    )
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        kinds(&transition),
+        [vec![crate::VOTE; 18], vec![crate::BLOCK; 6]].concat()
+    );
+    assert_eq!((engine.vote_outbox.len(), engine.outbox.len()), (6, 2));
+
+    let (&(recipient, id), _) = engine.sends.iter().find(|(_, send)| send.priority).unwrap();
+    let feedback = EngineEvent {
+        lifecycle_generation: 1,
+        body: EngineEventBody::TransportFeedback {
+            source_action_id: types::ActionId([1; 32]),
+            recipient,
+            message_id: Some(id),
+            outcome: 3,
+        },
+    };
+    let timing = EngineEventTiming {
+        received_unix_ms: 1399,
+        observed_unix_ms: 1399,
+        ingress_closed_through_unix_ms: Some(1398),
+    };
+    assert!(
+        engine
+            .on_event_with_timing(feedback.clone(), timing, &mut |_, _| false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(engine.vote_send_retries.is_empty());
+    assert!(engine.sends.contains_key(&(recipient, id)));
+    engine
+        .on_event_with_timing(feedback, timing, &mut |_, _| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(engine.vote_send_retries.len(), 1);
+    assert!(!engine.sends.contains_key(&(recipient, id)));
+
+    engine.outbox.clear();
+    let block = auth
+        .sign_block(
+            &keys[0],
+            NodeId(1),
+            2,
+            Hash32(root.0),
+            BlockValue {
+                block_id: BlockId([70; 32]),
+                parent_block_id: root,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let proposal = auth.sign_proposal(&keys[0], block, Vec::new()).unwrap();
+    engine
+        .outbox
+        .push(Outbound::Broadcast(Arc::new(Payload::Propose(proposal))));
+    let (&(recipient, id), retry) = engine
+        .sends
+        .iter()
+        .find(|(_, send)| !send.priority)
+        .unwrap();
+    engine
+        .send_retries
+        .insert_discard((1400, recipient, id), retry.clone());
+    let mut transition = EngineTransition::empty();
+    engine.drain_outbox(1400, true, &mut transition).unwrap();
+    assert!(!kinds(&transition).contains(&crate::PROPOSE));
+    assert!(kinds(&transition).contains(&crate::VOTE));
+    assert_eq!(engine.outbox.len(), 1);
+    assert!(engine.send_retries.is_empty());
+    assert!(engine.vote_send_retries.is_empty());
+}
+
+#[test]
 fn deferred_send_backlog_stays_shared_and_due_retries_share_the_publication_budget() {
     let (_, bundle, keys) = crate::tests::setup(4096);
     let mut engine = test_engine(&bundle, keys[0].clone());
@@ -1332,6 +1503,7 @@ fn deferred_send_backlog_stays_shared_and_due_retries_share_the_publication_budg
                     },
                 },
                 failures: 7,
+                priority: false,
             },
         );
     }

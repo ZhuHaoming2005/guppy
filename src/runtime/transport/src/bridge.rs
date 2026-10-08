@@ -1,7 +1,7 @@
 //! Minimal established-peer router over the authenticated mTLS adapter.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     io::{Error as IoError, ErrorKind},
     sync::{
         Arc, Mutex,
@@ -302,10 +302,39 @@ pub struct RemotePeerSender {
     transaction_batch_limits: TransactionBatchLimits,
     sync_authenticator: SyncAuthenticator,
     ready: Arc<AtomicBool>,
+    received_payloads: Arc<Mutex<ReceivedPayloads>>,
     protocol_writes: Arc<FrameWriteTracker>,
     protocol_data_writes: Arc<FrameWriteTracker>,
     candidate_writes: Arc<FrameWriteTracker>,
     sync_writes: Arc<FrameWriteTracker>,
+}
+
+struct ReceivedPayloads {
+    hashes: BTreeSet<Hash32>,
+    order: VecDeque<Hash32>,
+    capacity: usize,
+}
+
+impl ReceivedPayloads {
+    fn new(capacity: usize) -> Self {
+        Self {
+            hashes: BTreeSet::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn insert(&mut self, hash: Hash32) {
+        if self.hashes.contains(&hash) {
+            return;
+        }
+        if self.order.len() == self.capacity {
+            self.hashes
+                .remove(&self.order.pop_front().expect("received payload FIFO"));
+        }
+        self.hashes.insert(hash);
+        self.order.push_back(hash);
+    }
 }
 
 /// Session-bound proof that one queued frame reached the authenticated stream
@@ -499,6 +528,18 @@ impl core::fmt::Debug for RemotePeerSender {
 }
 
 impl RemotePeerSender {
+    /// The authenticated peer supplied these exact relayable bytes in this session.
+    /// Sidecars remain deliverable even when the peer already owns the payload.
+    #[must_use]
+    pub fn knows_relay_payload(&self, send: &CanonicalProtocolSend) -> bool {
+        self.is_ready()
+            && !self.protocol_writes.closed.load(Ordering::Acquire)
+            && send.relay_payload_hash().is_some_and(|hash| {
+                self.received_payloads
+                    .lock()
+                    .is_ok_and(|received| received.hashes.contains(&hash))
+            })
+    }
     /// Remote committee identity for routing and completion correlation.
     #[must_use]
     pub const fn remote_node_id(&self) -> NodeId {
@@ -794,6 +835,9 @@ pub fn spawn_peer_session(
     let protocol_data_writes = Arc::new(FrameWriteTracker::new());
     let candidate_writes = Arc::new(FrameWriteTracker::new());
     let sync_writes = Arc::new(FrameWriteTracker::new());
+    let received_payloads = Arc::new(Mutex::new(ReceivedPayloads::new(
+        config.max_pending_protocol_sends_per_peer.saturating_mul(4),
+    )));
     let sender = RemotePeerSender {
         remote_node_id,
         session_id,
@@ -808,6 +852,7 @@ pub fn spawn_peer_session(
         transaction_batch_limits: config.transaction_batch_limits,
         sync_authenticator,
         ready: Arc::clone(&ready),
+        received_payloads: Arc::clone(&received_payloads),
         protocol_writes: Arc::clone(&protocol_writes),
         protocol_data_writes: Arc::clone(&protocol_data_writes),
         candidate_writes: Arc::clone(&candidate_writes),
@@ -877,6 +922,12 @@ pub fn spawn_peer_session(
                     return Err(TransportError::Domain("protocol dispatch event"));
                 };
                 let message_id = Hash32(protocol.message_id.0);
+                // Receipt proves peer ownership before host admission can publish a relay.
+                if protocol.relay_payload
+                    && let Ok(mut received) = received_payloads.lock()
+                {
+                    received.insert(protocol.message.core.payload_hash);
+                }
                 let admitted = if let Some(registration) = registration {
                     let InboundEvent::Protocol(protocol) = event else {
                         unreachable!()
@@ -1211,6 +1262,20 @@ pub(crate) fn frame_write_timeout(encoded_bytes: usize) -> Duration {
 #[cfg(test)]
 mod frame_write_tracker_tests {
     use super::*;
+
+    #[test]
+    fn received_payloads_are_bounded_and_new_sessions_forget_them() {
+        let mut received = ReceivedPayloads::new(2);
+        let first = Hash32([1; 32]);
+        received.insert(first);
+        received.insert(first);
+        received.insert(Hash32([2; 32]));
+        assert_eq!(received.order.len(), 2);
+        received.insert(Hash32([3; 32]));
+        assert!(!received.hashes.contains(&first));
+        assert_eq!(received.hashes.len(), 2);
+        assert!(ReceivedPayloads::new(2).hashes.is_empty());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn completion_wakes_only_its_receipt_until_session_close() {

@@ -117,6 +117,8 @@ pub struct AuthenticatedProtocol {
     pub message: ProtocolMessage,
     /// Optional proposal-block sidecar verified after session authentication.
     pub sidecar: Option<ProtocolContentSidecar>,
+    /// Codec-authorized forwarding can omit a return of this same payload.
+    pub relay_payload: bool,
 }
 
 /// Host/transport proposal-block sidecar bound to one authenticated SEND.
@@ -138,6 +140,7 @@ pub struct CanonicalProtocolSend {
     sidecar: Option<ProtocolContentSidecar>,
     sidecar_policy: consensus_api::SidecarPolicy,
     priority: bool,
+    relay_payload: bool,
     ed25519_tag: Arc<std::sync::OnceLock<Vec<u8>>>,
     frame_content: Arc<std::sync::OnceLock<prost::bytes::Bytes>>,
 }
@@ -158,6 +161,7 @@ impl CanonicalProtocolSend {
         validate_protocol_payload(&core, &payload, false, codec)?;
         let message_id = message_id_from_canonical_core_bytes(&core_bytes)?;
         let sidecar_policy = codec.sidecar_policy(&core, &payload)?;
+        let relay_payload = core.recipient.is_none() && codec.is_relay_payload(core.payload_kind);
         let priority = matches!(
             core.consensus_position.position_kind,
             ConsensusPositionKind::Control
@@ -170,6 +174,7 @@ impl CanonicalProtocolSend {
             sidecar: None,
             sidecar_policy,
             priority,
+            relay_payload,
             ed25519_tag: Arc::new(std::sync::OnceLock::new()),
             frame_content: Arc::new(std::sync::OnceLock::new()),
         })
@@ -231,6 +236,12 @@ impl CanonicalProtocolSend {
     #[must_use]
     pub const fn is_priority(&self) -> bool {
         self.priority
+    }
+
+    /// A sidecar remains necessary even when the peer already owns the statement.
+    #[must_use]
+    pub fn relay_payload_hash(&self) -> Option<Hash32> {
+        (self.relay_payload && self.sidecar.is_none()).then_some(self.core.payload_hash)
     }
 
     /// Pointer identity is sufficient because the checked bytes are immutable.
@@ -533,6 +544,8 @@ impl SessionAuthenticator {
             });
         Ok(AuthenticatedProtocol {
             message_id: computed,
+            relay_payload: message.core.recipient.is_none()
+                && codec.is_relay_payload(message.core.payload_kind),
             message,
             sidecar,
         })
@@ -852,6 +865,7 @@ impl LocalProtocolAuthenticator {
             message_id: computed,
             message,
             sidecar: send.sidecar.clone(),
+            relay_payload: send.relay_payload,
         })
     }
 }

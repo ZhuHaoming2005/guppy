@@ -124,7 +124,7 @@ class DemoPreparationTests(unittest.TestCase):
             self.assertEqual(keys.call_args.args[2].name, "guppy")
             genesis = json.loads((root / "genesis.json").read_text())
             self.assertEqual(genesis["manifest"]["protocol_id"], 7)
-            self.assertEqual(genesis["manifest"]["protocol_params"]["delta_ms"], "1000")
+            self.assertEqual(genesis["manifest"]["protocol_params"]["delta_ms"], "2000")
             self.assertEqual(json.loads((root / "timing.json").read_text())["max_clock_error_ms"], 5)
             for node in range(1, 5):
                 config = tomllib.loads((root / f"node-{node}" / "node.toml").read_text())

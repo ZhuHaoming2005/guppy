@@ -91,6 +91,16 @@ impl ProtocolFactory for Factory {
         runtime: EngineRuntimeContext,
         bootstrap: EngineBootstrap,
     ) -> Result<Box<dyn ConsensusEngine>, FactoryError> {
+        Ok(Box::new(self.create_engine(runtime, bootstrap)?))
+    }
+}
+
+impl Factory {
+    fn create_engine(
+        &self,
+        runtime: EngineRuntimeContext,
+        bootstrap: EngineBootstrap,
+    ) -> Result<Engine, FactoryError> {
         self.validate_local_identity()?;
         runtime.validate().map_err(config)?;
         bootstrap.validate().map_err(config)?;
@@ -150,9 +160,12 @@ impl ProtocolFactory for Factory {
             deliveries: CandidateVec::new(),
             serial: 0,
             outbox: CandidateVec::new(),
+            control_outbox: CandidateVec::new(),
             sends: CandidateMap::new(),
             send_retries: CandidateMap::new(),
+            control_send_retries: CandidateMap::new(),
             prefer_send_retry: false,
+            continuation_timer: None,
             proposal_assemblies: CandidateMap::new(),
             fetch_timer: None,
             now: 0,
@@ -160,7 +173,7 @@ impl ProtocolFactory for Factory {
             console_events: Vec::new(),
         };
         engine.rebind_runtime(runtime).map_err(config)?;
-        Ok(Box::new(engine))
+        Ok(engine)
     }
 }
 
@@ -198,9 +211,12 @@ pub struct Engine {
     deliveries: CandidateVec<Block>,
     serial: u64,
     outbox: CandidateVec<Outbound>,
-    sends: CandidateMap<(NodeId, Hash32), (EngineActionIntent, u8)>,
-    send_retries: CandidateMap<(u64, NodeId, Hash32), (EngineActionIntent, u8)>,
+    control_outbox: CandidateVec<Outbound>,
+    sends: CandidateMap<(NodeId, Hash32), PendingSend>,
+    send_retries: CandidateMap<(u64, NodeId, Hash32), PendingSend>,
+    control_send_retries: CandidateMap<(u64, NodeId, Hash32), PendingSend>,
     prefer_send_retry: bool,
+    continuation_timer: Option<(u64, u64)>,
     proposal_assemblies: CandidateMap<Hash32, ProposalAssembly>,
     fetch_timer: Option<u64>,
     now: u64,
@@ -209,13 +225,38 @@ pub struct Engine {
     console_events: Vec<ConsoleEvent>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingSend {
+    intent: EngineActionIntent,
+    failures: u8,
+    priority: bool,
+}
+
 impl Engine {
     fn apply_protocol(&mut self, now: u64, event: Event) -> Result<(), EngineError> {
         let before = ProtocolStatus::of(&self.protocol);
         let effects = self.protocol.apply_candidate(now, event)?;
         self.record_protocol_step(before, &effects);
         for effect in effects {
-            self.outbox.push(Outbound::Effect(Arc::new(effect)));
+            match effect {
+                Effect::Broadcast(payload) => {
+                    let outbox = if matches!(&payload, Payload::Vote(_) | Payload::Ready(_)) {
+                        &mut self.control_outbox
+                    } else {
+                        &mut self.outbox
+                    };
+                    outbox.push(Outbound::Broadcast(Arc::new(payload)));
+                }
+                Effect::Build {
+                    slot,
+                    parent,
+                    parent_value,
+                } => {
+                    self.waiting_build = Some((slot, parent, parent_value));
+                }
+                Effect::ValidateBlock { id, block } => self.queued_validations.push((id, block)),
+                Effect::Finalize { block, .. } => self.deliveries.push_back(block),
+            }
         }
         Ok(())
     }
@@ -389,33 +430,45 @@ impl Engine {
         } = &event.body
         {
             let mut transition = EngineTransition::empty();
-            if let Some((intent, failures)) = self.sends.remove(&(*recipient, Hash32(id.0)))
+            if let Some(mut send) = self.sends.remove(&(*recipient, Hash32(id.0)))
                 && *outcome == 3
             {
-                let delay = (1_u64 << failures.min(7)).min(100);
+                let delay = (1_u64 << send.failures.min(7)).min(100);
                 let at = now
                     .checked_add(delay)
                     .ok_or(EngineError::Arithmetic("Guppy send retry"))?;
-                self.send_retries.insert_discard(
-                    (at, *recipient, Hash32(id.0)),
-                    (intent, failures.saturating_add(1)),
-                );
-                self.serial = self
-                    .serial
-                    .checked_add(1)
-                    .ok_or(EngineError::Arithmetic("Guppy send retry timer"))?;
-                transition
-                    .action_intents
-                    .push(EngineActionIntent::absolute_timer(2, self.serial, at));
+                send.failures = send.failures.saturating_add(1);
+                let retries = if send.priority {
+                    &mut self.control_send_retries
+                } else {
+                    &mut self.send_retries
+                };
+                retries.insert_discard((at, *recipient, Hash32(id.0)), send);
+                self.schedule_continuation(at, &mut transition)?;
             }
             return Ok(transition);
+        }
+        if let EngineEventBody::TimerFired {
+            timer_kind: 2,
+            timer_scope_borsh,
+            ..
+        } = &event.body
+        {
+            if self
+                .continuation_timer
+                .is_none_or(|(serial, _)| timer_scope_borsh.as_slice() != serial.to_le_bytes())
+            {
+                return Ok(EngineTransition::empty());
+            }
+            self.continuation_timer = None;
         }
         self.proposal_assemblies
             .retain(|_, assembly| assembly.deadline >= now);
         // The current input is not processed yet, even if a synthetic caller
         // supplies a closed prefix covering it. Host timing also keeps other
         // queued/retrying ingress visible until their dispatch has finished.
-        let before_event_closed = if matches!(event.body, EngineEventBody::PeerMessage { .. }) {
+        let ingress = matches!(event.body, EngineEventBody::PeerMessage { .. });
+        let before_event_closed = if ingress {
             timing
                 .ingress_closed_through_unix_ms
                 .zip(timing.received_unix_ms.checked_sub(1))
@@ -593,7 +646,7 @@ impl Engine {
             _ => {}
         }
         self.advance(now, timing.ingress_closed_through_unix_ms)?;
-        self.drain_effects(now, &mut transition)?;
+        self.drain_effects(now, !ingress, &mut transition)?;
         self.drive_validations(now, &mut transition)?;
         self.drive_build(now, &mut transition)?;
         self.drive_delivery(&mut transition)?;
@@ -632,6 +685,7 @@ impl Engine {
     fn drain_effects(
         &mut self,
         now: u64,
+        publish: bool,
         transition: &mut EngineTransition,
     ) -> Result<(), EngineError> {
         if !self.protocol.awake() {
@@ -639,83 +693,92 @@ impl Engine {
         }
         // This bounds host publication, never the number of protocol messages or
         // the retained chain. Unpublished effects remain in order for later turns.
-        let mut continuation_at = None;
-        for _ in 0..8 {
-            let retry = self
-                .send_retries
-                .keys()
-                .next()
-                .copied()
-                .filter(|(at, ..)| *at <= now);
+        // Ingress commits without SEND capacity; one continuation publishes its effects.
+        let mut published = 0;
+        while publish && published < 8 {
+            let regular_fresh_ready = self.outbox_deadline(now)?.is_some_and(|at| at <= now);
+            let regular_ready = regular_fresh_ready
+                || self
+                    .send_retries
+                    .keys()
+                    .next()
+                    .is_some_and(|(at, ..)| *at <= now);
+            let control_ready = !self.control_outbox.is_empty()
+                || self
+                    .control_send_retries
+                    .keys()
+                    .next()
+                    .is_some_and(|(at, ..)| *at <= now);
+            let priority = control_ready && (published < 6 || !regular_ready);
+            let (outbox, retries) = if priority {
+                (&mut self.control_outbox, &mut self.control_send_retries)
+            } else {
+                (&mut self.outbox, &mut self.send_retries)
+            };
+            let fresh_ready = if priority {
+                !outbox.is_empty()
+            } else {
+                regular_fresh_ready
+            };
+            let retry = retries.keys().next().copied().filter(|(at, ..)| *at <= now);
             if let Some(key @ (_, recipient, id)) = retry
-                && (self.prefer_send_retry || self.outbox.is_empty())
+                && (self.prefer_send_retry || !fresh_ready)
             {
-                let (intent, failures) = self.send_retries.remove(&key).expect("due SEND retry");
-                transition.action_intents.push(intent.clone());
-                self.sends
-                    .insert_discard((recipient, id), (intent, failures));
+                let send = retries.remove(&key).expect("due SEND retry");
+                transition.action_intents.push(send.intent.clone());
+                self.sends.insert_discard((recipient, id), send);
                 self.prefer_send_retry = false;
+                published += 1;
                 continue;
             }
             self.prefer_send_retry = true;
-            if self.outbox.is_empty() {
+            if !fresh_ready {
                 break;
             }
-            let outbound = self.outbox.remove(0);
-            if let Some(slot) = outbound.proposal_slot() {
-                let at = self
-                    .codec
-                    .params
-                    .proposal_send_at(slot)
-                    .ok_or(EngineError::Arithmetic("Guppy proposal publication"))?;
-                // A fast sender must not publish before a slow receiver's slot
-                // begins. Keep full proposals and all their partitions behind
-                // the same gate, including proposals built at wake boundaries.
-                if now < at {
-                    self.outbox.insert(0, outbound);
-                    continuation_at = Some(at);
-                    break;
-                }
-            }
-            let effect = match outbound {
-                Outbound::Effect(effect) => Arc::unwrap_or_clone(effect),
+            published += 1;
+            let outbound = outbox.remove(0);
+            let payload = match outbound {
+                Outbound::Broadcast(payload) => Arc::unwrap_or_clone(payload),
                 Outbound::Proposal { proposal, offset } => {
                     self.broadcast_proposal_part(proposal, offset, transition)?;
                     continue;
                 }
             };
-            match effect {
-                Effect::Broadcast(Payload::Propose(proposal))
+            match payload {
+                Payload::Propose(proposal)
                     if proposal.evidence.len() > self.codec.proposal_vote_capacity =>
                 {
                     self.broadcast_proposal_part(Arc::new(proposal), 0, transition)?;
                 }
-                Effect::Broadcast(payload) => self.broadcast(&payload.into(), transition)?,
-                Effect::Build {
-                    slot,
-                    parent,
-                    parent_value,
-                } => {
-                    self.waiting_build = Some((slot, parent, parent_value));
-                }
-                Effect::ValidateBlock { id, block } => {
-                    self.queued_validations.push((id, block));
-                }
-                Effect::Finalize { block, .. } => self.deliveries.push_back(block),
+                payload => self.broadcast(&payload.into(), transition)?,
             }
         }
-        let retry_at = self.send_retries.keys().next().map(|(at, ..)| *at);
-        if !self.outbox.is_empty() || self.protocol.ingress_pending() || retry_at.is_some() {
-            let at = if let Some(at) = continuation_at {
-                at
-            } else {
-                retry_at
-                    .filter(|_| self.outbox.is_empty() && !self.protocol.ingress_pending())
-                    .unwrap_or(
-                        now.checked_add(1)
-                            .ok_or(EngineError::Arithmetic("Guppy continuation deadline"))?,
-                    )
-            };
+        let next = self
+            .outbox_deadline(now)?
+            .into_iter()
+            .chain(self.send_retries.keys().next().map(|(at, ..)| *at))
+            .chain(self.control_send_retries.keys().next().map(|(at, ..)| *at))
+            .chain((!self.control_outbox.is_empty()).then_some(now))
+            .chain(self.protocol.ingress_pending().then_some(now))
+            .min();
+        if let Some(at) = next {
+            let at = at.max(
+                now.checked_add(1)
+                    .ok_or(EngineError::Arithmetic("Guppy continuation deadline"))?,
+            );
+            self.schedule_continuation(at, transition)?;
+        }
+        Ok(())
+    }
+    fn schedule_continuation(
+        &mut self,
+        at: u64,
+        transition: &mut EngineTransition,
+    ) -> Result<(), EngineError> {
+        if self
+            .continuation_timer
+            .is_none_or(|(_, deadline)| at < deadline)
+        {
             self.serial = self
                 .serial
                 .checked_add(1)
@@ -723,8 +786,23 @@ impl Engine {
             transition
                 .action_intents
                 .push(EngineActionIntent::absolute_timer(2, self.serial, at));
+            self.continuation_timer = Some((self.serial, at));
         }
         Ok(())
+    }
+    fn outbox_deadline(&self, now: u64) -> Result<Option<u64>, EngineError> {
+        self.outbox
+            .get(0)
+            .map(|outbound| {
+                // Full proposals and all partitions keep the same publication gate.
+                outbound.proposal_slot().map_or(Ok(now), |slot| {
+                    self.codec
+                        .params
+                        .proposal_send_at(slot)
+                        .ok_or(EngineError::Arithmetic("Guppy proposal publication"))
+                })
+            })
+            .transpose()
     }
     fn drive_validations(
         &mut self,
@@ -833,8 +911,14 @@ impl Engine {
                     auth_kind: AuthKind::Ed25519 as u8,
                 },
             };
-            self.sends
-                .insert_discard((recipient, Hash32(id.0)), (intent.clone(), 0));
+            self.sends.insert_discard(
+                (recipient, Hash32(id.0)),
+                PendingSend {
+                    intent: intent.clone(),
+                    failures: 0,
+                    priority: matches!(payload, WirePayload::Vote(_) | WirePayload::Ready(_)),
+                },
+            );
             transition.action_intents.push(intent);
         }
         if let Some(id) = broadcast_id {
@@ -1276,5 +1360,318 @@ impl ConsensusEngine for Engine {
         self.protocol.debug_diagnostics = runtime.inspect_full_state;
         self.runtime = runtime;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn control_messages_bypass_backlog_and_retries_keep_their_class() {
+    let (context, keys) = crate::tests::fixture();
+    let mut factory = Factory::new(NodeId(1), context).unwrap();
+    factory.bind_threshold_share(keys[0].clone()).unwrap();
+    let mut engine = factory
+        .create_engine(
+            crate::tests::runtime(),
+            crate::tests::bootstrap(&factory.bundle),
+        )
+        .unwrap();
+    engine
+        .protocol
+        .apply(
+            1000,
+            Event::Wake {
+                slot: 1,
+                ingress_complete: true,
+            },
+        )
+        .unwrap();
+    let root = engine.codec.genesis_block;
+    for marker in 1..=4 {
+        let block = engine
+            .codec
+            .authentication
+            .sign_block(
+                &keys[0],
+                NodeId(1),
+                2,
+                Hash32(root.0),
+                BlockValue {
+                    block_id: BlockId([marker; 32]),
+                    parent_block_id: root,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        engine
+            .outbox
+            .push(Outbound::Broadcast(Arc::new(Payload::Block(block))));
+    }
+    for slot in 1..=12 {
+        let vote = engine
+            .codec
+            .authentication
+            .sign_vote(&keys[0], NodeId(1), slot, Hash32(root.0))
+            .unwrap();
+        engine
+            .control_outbox
+            .push(Outbound::Broadcast(Arc::new(Payload::Vote(vote))));
+    }
+    let mut transition = EngineTransition::empty();
+    engine.drain_effects(1100, true, &mut transition).unwrap();
+    let kinds = transition
+        .action_intents
+        .iter()
+        .filter_map(|intent| {
+            if let EngineActionIntent::Direct {
+                body:
+                    CanonicalActionBody::SendPeer {
+                        message_core_borsh, ..
+                    },
+                ..
+            } = intent
+            {
+                Some(
+                    types::strict_decode::<ProtocolMessageCore>(
+                        message_core_borsh,
+                        message_core_borsh.len(),
+                    )
+                    .unwrap()
+                    .payload_kind,
+                )
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [vec![crate::VOTE; 18], vec![crate::BLOCK; 6]].concat()
+    );
+    assert_eq!((engine.control_outbox.len(), engine.outbox.len()), (6, 2));
+    let (&(recipient, id), _) = engine.sends.iter().find(|(_, send)| send.priority).unwrap();
+    let feedback = EngineEvent {
+        lifecycle_generation: 1,
+        body: EngineEventBody::TransportFeedback {
+            source_action_id: types::ActionId([1; 32]),
+            recipient,
+            message_id: Some(types::MessageId(id.0)),
+            outcome: 3,
+        },
+    };
+    let timing = EngineEventTiming {
+        received_unix_ms: 1100,
+        observed_unix_ms: 1100,
+        ingress_closed_through_unix_ms: Some(1100),
+    };
+    assert!(
+        engine
+            .on_event_with_timing(feedback.clone(), timing, &mut |_, _| false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(engine.control_send_retries.is_empty());
+    assert!(engine.sends.contains_key(&(recipient, id)));
+    engine
+        .on_event_with_timing(feedback, timing, &mut |_, _| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(engine.control_send_retries.len(), 1);
+    engine.protocol.apply(1100, Event::Sleep).unwrap();
+    let mut asleep = EngineTransition::empty();
+    engine.drain_effects(1101, true, &mut asleep).unwrap();
+    assert_eq!(asleep.action_intents, [] as [EngineActionIntent; 0]);
+    assert_eq!(engine.control_send_retries.len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn continuation_survives_sleep_and_shares_exact_send_retries() {
+    for fires_asleep in [false, true] {
+        let (context, keys) = crate::tests::fixture();
+        let mut factory = Factory::new(NodeId(1), context).unwrap();
+        factory.bind_threshold_share(keys[0].clone()).unwrap();
+        let mut engine = factory
+            .create_engine(
+                crate::tests::runtime(),
+                crate::tests::bootstrap(&factory.bundle),
+            )
+            .unwrap();
+        engine
+            .protocol
+            .apply(
+                1000,
+                Event::Wake {
+                    slot: 1,
+                    ingress_complete: true,
+                },
+            )
+            .unwrap();
+        for slot in 1..=16 {
+            let vote = engine
+                .codec
+                .authentication
+                .sign_vote(
+                    &keys[0],
+                    NodeId(1),
+                    slot,
+                    Hash32(engine.codec.genesis_block.0),
+                )
+                .unwrap();
+            engine
+                .control_outbox
+                .push(Outbound::Broadcast(Arc::new(Payload::Vote(vote))));
+        }
+        let timer_event = |serial: u64| EngineEvent {
+            lifecycle_generation: 1,
+            body: EngineEventBody::TimerFired {
+                timer_token: types::TimerToken([3; 32]),
+                source_action_id: types::ActionId([3; 32]),
+                timer_kind: 2,
+                timer_scope_borsh: serial.to_le_bytes().to_vec(),
+            },
+        };
+        let timing = |now| EngineEventTiming {
+            received_unix_ms: now,
+            observed_unix_ms: now,
+            ingress_closed_through_unix_ms: Some(now),
+        };
+        let mut deferred = EngineTransition::empty();
+        engine.drain_effects(1000, false, &mut deferred).unwrap();
+        let pending = engine.continuation_timer.unwrap();
+        engine.protocol.apply(1000, Event::Sleep).unwrap();
+        assert_eq!(engine.continuation_timer, Some(pending));
+        if fires_asleep {
+            let asleep = engine
+                .on_event_with_timing(timer_event(pending.0), timing(1001), &mut |_, _| true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(asleep.action_intents, [] as [EngineActionIntent; 0]);
+            assert!(engine.continuation_timer.is_none());
+        }
+        assert_eq!(engine.control_outbox.len(), 16);
+        engine
+            .protocol
+            .apply(
+                1400,
+                Event::Wake {
+                    slot: 3,
+                    ingress_complete: true,
+                },
+            )
+            .unwrap();
+        let mut woke = EngineTransition::empty();
+        engine.drain_effects(1400, false, &mut woke).unwrap();
+        assert_eq!(woke.action_intents.len(), usize::from(fires_asleep));
+        let current = engine.continuation_timer.unwrap();
+        assert!(
+            engine
+                .on_event_with_timing(timer_event(current.0), timing(1401), &mut |_, _| false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(engine.continuation_timer, Some(current));
+        assert_eq!(engine.control_outbox.len(), 16);
+        engine
+            .on_event_with_timing(timer_event(current.0), timing(1401), &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        let next = engine.continuation_timer.unwrap();
+        assert_eq!(next.1, 1402);
+        let (&(recipient, id), send) = engine.sends.iter().next().unwrap();
+        let original = send.intent.clone();
+        let feedback = EngineEvent {
+            lifecycle_generation: 1,
+            body: EngineEventBody::TransportFeedback {
+                source_action_id: types::ActionId([4; 32]),
+                recipient,
+                message_id: Some(types::MessageId(id.0)),
+                outcome: 3,
+            },
+        };
+        assert!(
+            engine
+                .on_event_with_timing(feedback.clone(), timing(1401), &mut |_, _| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.control_send_retries.is_empty());
+        let accepted = engine
+            .on_event_with_timing(feedback, timing(1401), &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            accepted.action_intents.is_empty(),
+            "retry shares the owned continuation"
+        );
+        assert_eq!(engine.control_send_retries.len(), 1);
+        assert_eq!(engine.continuation_timer, Some(next));
+        let stale = engine
+            .on_event_with_timing(timer_event(current.0), timing(1401), &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale.action_intents, [] as [EngineActionIntent; 0]);
+        assert_eq!(engine.continuation_timer, Some(next));
+        let retry = engine
+            .on_event_with_timing(timer_event(next.0), timing(1402), &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        assert!(retry.action_intents.contains(&original));
+        assert!(engine.control_send_retries.is_empty());
+        let last = engine.continuation_timer.unwrap();
+        engine
+            .on_event_with_timing(timer_event(last.0), timing(1403), &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        assert!(engine.control_outbox.is_empty());
+        assert!(engine.continuation_timer.is_none());
+        engine.sends.get_mut(&(recipient, id)).unwrap().failures = 6;
+        let delayed_feedback = EngineEvent {
+            lifecycle_generation: 1,
+            body: EngineEventBody::TransportFeedback {
+                source_action_id: types::ActionId([5; 32]),
+                recipient,
+                message_id: Some(types::MessageId(id.0)),
+                outcome: 3,
+            },
+        };
+        engine
+            .on_event_with_timing(delayed_feedback, timing(1403), &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        let delayed = engine.continuation_timer.unwrap();
+        assert_eq!(delayed.1, 1467);
+        let fresh = engine
+            .codec
+            .authentication
+            .sign_vote(&keys[1], NodeId(2), 3, Hash32(engine.codec.genesis_block.0))
+            .unwrap();
+        engine
+            .apply_protocol(
+                1404,
+                Event::Receive {
+                    payload: Payload::Vote(fresh),
+                    arrival_ms: 1404,
+                },
+            )
+            .unwrap();
+        let mut preempted = EngineTransition::empty();
+        engine.drain_effects(1404, false, &mut preempted).unwrap();
+        let earlier = engine.continuation_timer.unwrap();
+        assert_eq!(earlier.1, 1405);
+        assert_ne!(earlier.0, delayed.0);
+        assert_eq!(preempted.action_intents.len(), 1);
+        let stale = engine
+            .on_event_with_timing(timer_event(delayed.0), timing(1467), &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale.action_intents, [] as [EngineActionIntent; 0]);
+        assert_eq!(engine.continuation_timer, Some(earlier));
+        let resumed = engine
+            .on_event_with_timing(timer_event(earlier.0), timing(1467), &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        assert!(resumed.action_intents.contains(&original));
+        assert!(engine.control_send_retries.is_empty());
+        assert!(engine.continuation_timer.is_none());
     }
 }

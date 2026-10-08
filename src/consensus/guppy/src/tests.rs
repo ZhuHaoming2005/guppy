@@ -10,6 +10,90 @@ use types::{
 };
 
 mod limits;
+use limits::peer_payload;
+
+#[test]
+fn forwarded_payloads_share_validation_without_reusing_envelope_authority() {
+    let (context, keys) = fixture();
+    let bundle = VerifierBundle::new(context).unwrap();
+    let codec = &bundle.codec;
+    let root = codec.genesis_block;
+    let block = codec
+        .authentication
+        .sign_block(
+            &keys[0],
+            NodeId(1),
+            2,
+            Hash32(root.0),
+            BlockValue {
+                block_id: types::BlockId([88; 32]),
+                parent_block_id: root,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let vote = codec
+        .authentication
+        .sign_vote(&keys[0], NodeId(1), 1, Hash32(root.0))
+        .unwrap();
+    let message = |payload: WirePayload, forwarder: u8| {
+        let bytes = borsh::to_vec(&payload).unwrap();
+        let core = types::ProtocolMessageCore {
+            chain_id: codec.domain().chain_id,
+            genesis_hash: codec.domain().genesis_hash,
+            protocol_id: PROTOCOL_ID,
+            epoch: codec.domain().epoch,
+            membership_hash: codec.domain().membership_hash,
+            consensus_position: types::ConsensusPosition {
+                position_kind: types::ConsensusPositionKind::Slot,
+                instance: 0,
+                index: payload.slot(),
+            },
+            sender: NodeId(u32::from(forwarder)),
+            recipient: None,
+            payload_kind: payload.kind(),
+            auth_kind: types::AuthKind::Ed25519,
+            payload_hash: crypto::payload_hash(&bytes).unwrap(),
+        };
+        let id = crypto::message_id(&core).unwrap();
+        types::ProtocolMessage {
+            message_id: id,
+            core,
+            payload_borsh: bytes.into(),
+            auth_tag: crypto::Ed25519KeyPair::from_seed([forwarder; 32])
+                .unwrap()
+                .sign(id.as_bytes())
+                .0
+                .to_vec(),
+        }
+    };
+    for payload in [WirePayload::Block(block.clone()), WirePayload::Vote(vote)] {
+        assert!(codec.is_relay_payload(payload.kind()));
+        let first = codec
+            .authenticate_message(&message(payload.clone(), 2), None)
+            .unwrap();
+        let mut forwarded = message(payload, 3);
+        let second = codec.authenticate_message(&forwarded, None).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        forwarded.auth_tag[0] ^= 1;
+        assert!(codec.authenticate_message(&forwarded, None).is_err());
+    }
+    let proposal = codec
+        .authentication
+        .sign_proposal(&keys[0], block, Vec::new())
+        .unwrap();
+    assert!(!codec.is_relay_payload(PROPOSE));
+    assert!(!codec.is_relay_payload(READY));
+    assert!(!codec.is_relay_payload(PROPOSAL_PART));
+    codec
+        .authenticate_message(&message(WirePayload::Propose(proposal.clone()), 1), None)
+        .unwrap();
+    assert!(
+        codec
+            .authenticate_message(&message(WirePayload::Propose(proposal), 2), None)
+            .is_err()
+    );
+}
 
 pub(super) fn fixture() -> (GenesisContext, Vec<crypto::ThresholdSecretShare>) {
     let (public, keys) = crypto::generate_threshold_keys(4, 3).unwrap();
@@ -72,7 +156,7 @@ pub(super) fn fixture() -> (GenesisContext, Vec<crypto::ThresholdSecretShare>) {
         crypto::protocol_manifest_hash(&context.manifest).unwrap();
     (context, keys)
 }
-fn runtime() -> EngineRuntimeContext {
+pub(super) fn runtime() -> EngineRuntimeContext {
     EngineRuntimeContext::new(
         BootId([77; 32]),
         Some(AbsoluteScheduleObservation {
@@ -85,7 +169,7 @@ fn runtime() -> EngineRuntimeContext {
         }),
     )
 }
-fn bootstrap(bundle: &VerifierBundle) -> EngineBootstrap {
+pub(super) fn bootstrap(bundle: &VerifierBundle) -> EngineBootstrap {
     EngineBootstrap {
         lifecycle_generation: 1,
         genesis_context: Some(bundle.genesis_context().clone()),
@@ -110,6 +194,223 @@ fn timing(now: u64) -> EngineEventTiming {
         received_unix_ms: now,
         observed_unix_ms: now,
         ingress_closed_through_unix_ms: Some(now),
+    }
+}
+
+fn continuations(transition: &consensus_api::EngineTransition) -> Vec<EngineEventBody> {
+    transition
+        .action_intents
+        .iter()
+        .filter_map(|intent| match intent {
+            consensus_api::EngineActionIntent::Direct {
+                body:
+                    types::CanonicalActionBody::Timer {
+                        timer:
+                            types::TimerOperation::Schedule {
+                                timer_kind: 2,
+                                timer_scope_borsh,
+                                ..
+                            },
+                    },
+                ..
+            } => Some(EngineEventBody::TimerFired {
+                timer_token: types::TimerToken([3; 32]),
+                source_action_id: types::ActionId([3; 32]),
+                timer_kind: 2,
+                timer_scope_borsh: timer_scope_borsh.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn ingress_commits_without_send_capacity_and_coalesces_publication() {
+    let (context, keys) = fixture();
+    let bundle = VerifierBundle::new(context).unwrap();
+    let votes = (1..=16)
+        .map(|slot| {
+            bundle
+                .codec
+                .authentication
+                .sign_vote(
+                    &keys[2],
+                    NodeId(3),
+                    slot,
+                    Hash32(bundle.codec.genesis_block.0),
+                )
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let sends = |transition: &consensus_api::EngineTransition| {
+        transition
+            .action_intents
+            .iter()
+            .filter_map(|intent| match intent {
+                consensus_api::EngineActionIntent::Direct {
+                    body:
+                        types::CanonicalActionBody::SendPeer {
+                            recipient,
+                            message_id,
+                            ..
+                        },
+                    ..
+                } => Some((*recipient, *message_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for local in [1_u8, 2] {
+        let mut factory =
+            Factory::new(NodeId(u32::from(local)), bundle.genesis_context().clone()).unwrap();
+        factory
+            .bind_threshold_share(keys[usize::from(local - 1)].clone())
+            .unwrap();
+        let mut engine = factory.create(runtime(), bootstrap(&bundle)).unwrap();
+        for (body, now) in [
+            (
+                EngineEventBody::Lifecycle {
+                    lifecycle_kind: 2,
+                    recovery_session_id: None,
+                },
+                800,
+            ),
+            (
+                EngineEventBody::TransactionAvailable {
+                    tx_id: types::TxId([1; 32]),
+                },
+                1000,
+            ),
+        ] {
+            engine
+                .on_event_with_timing(event(body), timing(now), &mut |_, _| true)
+                .unwrap()
+                .unwrap();
+        }
+        let first = event(peer_payload(
+            &bundle,
+            WirePayload::Vote(votes[0].clone()),
+            3,
+        ));
+        let mut rejected = Vec::new();
+        assert!(
+            engine
+                .on_event_with_timing(first.clone(), timing(1001), &mut |transition, _| {
+                    assert_eq!(sends(transition), [] as [(NodeId, Hash32); 0]);
+                    rejected = continuations(transition);
+                    false
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(rejected.len(), 1);
+        let mut timers = Vec::new();
+        for vote in &votes {
+            for member in [3, 4] {
+                let transition = engine
+                    .on_event_with_timing(
+                        event(peer_payload(
+                            &bundle,
+                            WirePayload::Vote(vote.clone()),
+                            member,
+                        )),
+                        timing(1001),
+                        &mut |transition, _| sends(transition).is_empty(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                timers.extend(continuations(&transition));
+                assert_eq!(sends(&transition), [] as [(NodeId, Hash32); 0]);
+            }
+        }
+        assert_eq!(
+            timers, rejected,
+            "one admitted timer, including rollback and forwarded copies"
+        );
+        let timer = timers.remove(0);
+        for _ in 0..3 {
+            assert!(
+                engine
+                    .on_event_with_timing(
+                        event(timer.clone()),
+                        timing(1002),
+                        &mut |transition, _| sends(transition).is_empty(),
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut output = engine
+            .on_event_with_timing(event(timer.clone()), timing(1002), &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sends(&output).len(), 24);
+        let mut published = sends(&output);
+        let stale = engine
+            .on_event_with_timing(event(timer), timing(1002), &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            stale.action_intents.is_empty(),
+            "stale timer cannot release current ownership"
+        );
+        let mut now = 1002;
+        loop {
+            let next = continuations(&output);
+            if next.is_empty() {
+                break;
+            }
+            assert_eq!(next.len(), 1);
+            now += 1;
+            output = engine
+                .on_event_with_timing(event(next[0].clone()), timing(now), &mut |_, _| true)
+                .unwrap()
+                .unwrap();
+            published.extend(sends(&output));
+        }
+        assert_eq!(published.len(), 16 * 3);
+        assert_eq!(
+            published
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            published.len()
+        );
+        let block = bundle
+            .codec
+            .authentication
+            .sign_block(
+                &keys[2],
+                NodeId(3),
+                1,
+                Hash32(bundle.codec.genesis_block.0),
+                BlockValue {
+                    block_id: types::BlockId([65; 32]),
+                    parent_block_id: bundle.codec.genesis_block,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let validation = engine
+            .on_event_with_timing(
+                event(peer_payload(&bundle, WirePayload::Block(block), 3)),
+                timing(now),
+                &mut |transition, _| sends(transition).is_empty(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            validation.action_intents.iter().any(|intent| matches!(
+                intent,
+                consensus_api::EngineActionIntent::Direct {
+                    body: types::CanonicalActionBody::LocalWork {
+                        work: types::LocalWorkBody::ValidateBlock { .. }
+                    },
+                    ..
+                }
+            )),
+            "block validation must not wait behind deferred SEND"
+        );
     }
 }
 

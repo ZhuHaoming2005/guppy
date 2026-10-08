@@ -138,8 +138,10 @@ fn missing_even_round_builds_on_genesis_and_late_votes_restore_progress() {
             peer_vote(&bundle, &keys, member, 4, target),
             1820 + u64::from(member),
         );
+        assert_eq!(sent(&received), [] as [Payload; 0]);
+        let forwarded = tick(&mut *engine, 1820 + u64::from(member));
         assert!(
-            sent(&received)
+            sent(&forwarded)
                 .iter()
                 .any(|p| matches!(p, Payload::Vote(v) if v.slot == 4)),
             "late vote is processed and forwarded"

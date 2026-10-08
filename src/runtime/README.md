@@ -78,6 +78,11 @@ in batches of at most 16 frames (stopping at 64 KiB), without a batching timer;
 priority frames end a batch and exact write receipts complete only after flush.
 Codec metadata reserves SEND capacity and independent FIFO write
 turns for Guppy VOTE/READY and Goldfish VOTE; consensus coordinates are unchanged.
+When a codec declares a payload relayable, the peer pipeline omits an exact
+echo to a peer that already supplied its authenticated payload in that session.
+A per-session FIFO retains at most four times the resident SEND bound in hashes,
+is cleared on reconnect, and never suppresses a send carrying a sidecar. Skipped
+echoes retire their own SEND and FIFO reservation without fabricating a wire ACK.
 Guppy and Goldfish publish protocol evidence without eagerly attaching application
 blocks. Validation first reuses locally built candidates and cached public data.
 Missing application blocks use verified SYNC; concurrent validations of the same
@@ -109,7 +114,7 @@ a semaphore wait and blocking-worker handoff for every chunk. The final fragment
 still performs full decoding and authentication on the bounded worker path.
 
 Debug diagnostics report cumulative protocol SEND action attempts, logical
-payload/body bytes, local capacity waits and remote admission retries once per second. These are
+payload/body bytes, omitted echo counts/bytes, local capacity waits and remote admission retries once per second. These are
 pre-framing counters, not NIC byte measurements or reconnect retransmission counts.
 Goldfish reports per-slot support, confirmation heads, ancestry rejection reasons and
 missed phase deadlines without changing fork choice. Default and Performance

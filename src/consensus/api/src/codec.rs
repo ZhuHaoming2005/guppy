@@ -49,6 +49,13 @@ pub trait ProtocolCodec: Send + Sync {
         false
     }
 
+    /// A previously received identical payload already delivers this statement,
+    /// irrespective of its authenticated forwarding envelope. Opt-in only;
+    /// host/transport must preserve sidecars and clear knowledge on reconnect.
+    fn is_relay_payload(&self, _kind: u16) -> bool {
+        false
+    }
+
     /// Nominal start of a locally authored proposal's scheduled round, for
     /// performance measurement only. The host maps it through its boot clock.
     /// Return None when proposal latency starts at SEND dispatch instead.

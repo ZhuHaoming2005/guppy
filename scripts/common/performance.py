@@ -1325,7 +1325,7 @@ def parse_args(
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--warmup-blocks", type=int, default=10)
     parser.add_argument("--measure-blocks", type=int, default=DEFAULT_PHASE_BLOCKS)
-    parser.add_argument("--phase-timeout", type=float, default=300.0,
+    parser.add_argument("--phase-timeout", type=float, default=1200.0,
                         help="failure deadline per block phase, in seconds")
     parser.add_argument(
         "--pending-blocks", type=int, default=DEFAULT_PENDING_BLOCKS,

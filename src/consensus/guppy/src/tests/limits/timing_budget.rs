@@ -133,20 +133,28 @@ fn publication_guard_covers_wake_continuing_slots_and_parts_under_clock_skew() {
         for clock_difference in [10, 15] {
             let (mut source, bundle, keys) = setup(maximum);
             let mut dest = receiver(&bundle, &keys);
+            let mut scheduled = Vec::new();
             for engine in [&mut *source, &mut *dest] {
                 wake(engine);
             }
             for previous in 1..slot {
                 let entry =
                     bundle.codec.params.boundary(previous).unwrap() + u64::from(previous != 1);
-                for engine in [&mut *source, &mut *dest] {
-                    tick(engine, entry);
+                for (engine, is_source) in [(&mut *source, true), (&mut *dest, false)] {
+                    let entered = tick(engine, entry);
+                    if is_source {
+                        scheduled.extend(entered.action_intents);
+                    }
                     cancel_build(engine, entry);
-                    tick(engine, bundle.codec.params.deadline(previous).unwrap() + 1);
+                    let deadline =
+                        tick(engine, bundle.codec.params.deadline(previous).unwrap() + 1);
+                    if is_source {
+                        scheduled.extend(deadline.action_intents);
+                    }
                 }
                 if previous == 2 {
                     for member in 2..=4 {
-                        apply(
+                        let received = apply(
                             &mut *source,
                             peer_vote(
                                 &bundle,
@@ -157,12 +165,13 @@ fn publication_guard_covers_wake_continuing_slots_and_parts_under_clock_skew() {
                             ),
                             1301,
                         );
+                        scheduled.extend(received.action_intents);
                     }
                 }
             }
             let boundary = bundle.codec.params.boundary(slot).unwrap();
             let entry = boundary + u64::from(slot != 1);
-            tick(&mut *source, entry);
+            scheduled.extend(tick(&mut *source, entry).action_intents);
             let value = BlockValue {
                 block_id: BlockId([51; 32]),
                 parent_block_id: bundle.codec.genesis_block,
@@ -174,10 +183,11 @@ fn publication_guard_covers_wake_continuing_slots_and_parts_under_clock_skew() {
                 "no proposal may escape at slot entry"
             );
             let release_at = boundary + 15;
-            assert!(built.action_intents.iter().any(|i| matches!(i,
+            // No continuation callback has fired; an earlier owned timer also wakes publication.
+            assert!(scheduled.iter().chain(&built.action_intents).any(|i| matches!(i,
                 EngineActionIntent::Direct { body: CanonicalActionBody::Timer {
                     timer: types::TimerOperation::Schedule {timer_kind: 2, deadline_kind: types::DeadlineKind::Absolute, deadline_value_ms, ..}
-                }, ..} if *deadline_value_ms == release_at
+                }, ..} if *deadline_value_ms <= release_at
             )));
             assert_eq!(
                 proposals(&tick(&mut *source, release_at - 1)),

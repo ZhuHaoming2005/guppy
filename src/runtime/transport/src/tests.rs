@@ -24,6 +24,149 @@ use crate::test_support::{TestMtlsPki, generate_localhost_mtls_pki};
 use super::*;
 
 struct TestCodec;
+struct RelayCodec;
+
+impl ProtocolCodec for RelayCodec {
+    fn extract_object_refs(
+        &self,
+        kind: u16,
+        bytes: &[u8],
+    ) -> Result<Vec<ActionObjectRef>, CodecError> {
+        TestCodec.extract_object_refs(kind, bytes)
+    }
+    fn validate_message_projection(
+        &self,
+        core: &ProtocolMessageCore,
+        bytes: &[u8],
+    ) -> Result<(), CodecError> {
+        TestCodec.validate_message_projection(core, bytes)
+    }
+    fn payload_descriptors(&self) -> &[PayloadDescriptor] {
+        TestCodec.payload_descriptors()
+    }
+    fn native_proof_descriptors(&self) -> &[NativeProofDescriptor] {
+        TestCodec.native_proof_descriptors()
+    }
+    fn is_relay_payload(&self, kind: u16) -> bool {
+        kind == 1
+    }
+    fn strict_decode_and_reencode_payload(
+        &self,
+        kind: u16,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, CodecError> {
+        TestCodec.strict_decode_and_reencode_payload(kind, bytes)
+    }
+    fn strict_decode_and_reencode_proof(
+        &self,
+        kind: u16,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, CodecError> {
+        TestCodec.strict_decode_and_reencode_proof(kind, bytes)
+    }
+    fn extract_native_proof_signers(
+        &self,
+        kind: u16,
+        bytes: &[u8],
+    ) -> Result<Vec<NodeId>, CodecError> {
+        TestCodec.extract_native_proof_signers(kind, bytes)
+    }
+}
+
+#[tokio::test]
+async fn relay_ownership_requires_authenticated_receipt_and_is_scoped_to_session() {
+    let fixture = fixture();
+    for _ in 0..2 {
+        let (dial, accept) = established_transports(&fixture).await;
+        let mut handles = Vec::new();
+        let mut receivers = Vec::new();
+        for ((transport, handshake), local, remote, signing, agreement) in [
+            (
+                dial,
+                NodeId(1),
+                NodeId(2),
+                &fixture.signing_a,
+                &fixture.agreement_a,
+            ),
+            (
+                accept,
+                NodeId(2),
+                NodeId(1),
+                &fixture.signing_b,
+                &fixture.agreement_b,
+            ),
+        ] {
+            let (events, receiver) = tokio::sync::mpsc::channel(4);
+            let handle = spawn_peer_session(
+                transport,
+                PeerSessionConfig {
+                    decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                    genesis: Arc::clone(&fixture.genesis),
+                    handshake,
+                    authenticator: SessionAuthenticator::new(
+                        Arc::clone(&fixture.genesis),
+                        local,
+                        remote,
+                        Arc::clone(signing),
+                        agreement,
+                    )
+                    .unwrap(),
+                    codec: Arc::new(RelayCodec),
+                    transaction_batch_limits: TransactionBatchLimits {
+                        max_transactions: 8,
+                        max_transaction_bytes: 32 * 1024,
+                    },
+                    max_frame_bytes: wire::MAX_HANDSHAKE_FRAME_BYTES,
+                    outbound_queue_bound: 4,
+                    max_pending_protocol_sends_per_peer: 4,
+                    startup_ignore: StartupIgnore::default(),
+                },
+                Arc::new(TestPeerIngress { sender: events }),
+            )
+            .unwrap();
+            handle.activate();
+            handles.push(handle);
+            receivers.push(receiver);
+        }
+        let core = protocol_core(&fixture, AuthKind::Ed25519);
+        let send = canonical_send(&core, b"payload".to_vec(), &RelayCodec).unwrap();
+        let mut forwarded_core = core.clone();
+        forwarded_core.sender = NodeId(2);
+        let forwarded = canonical_send(&forwarded_core, b"payload".to_vec(), &RelayCodec).unwrap();
+        assert!(!handles[1].sender().knows_relay_payload(&forwarded));
+        handles[0]
+            .sender()
+            .send_protocol_tracked(&send)
+            .await
+            .unwrap();
+        let (_, event) = tokio::time::timeout(Duration::from_secs(1), receivers[1].recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, InboundEvent::Protocol(_)));
+        assert!(handles[1].sender().knows_relay_payload(&forwarded));
+        assert!(!handles[1].sender().knows_relay_payload(
+            &canonical_send(&forwarded_core, b"payload".to_vec(), &TestCodec).unwrap()
+        ));
+        assert!(
+            !handles[1]
+                .sender()
+                .knows_relay_payload(&forwarded.with_sidecar(ProtocolContentSidecar {
+                    object_ref: ActionObjectRef {
+                        object_kind: ActionObjectKind::RegularBlock,
+                        object_id: Hash32([0x11; 32])
+                    },
+                    canonical_bytes: Arc::from([1; 4]),
+                }))
+        );
+        let old_sender = handles[1].sender();
+        for handle in handles {
+            handle.abort();
+            let _ = handle.wait().await;
+        }
+        assert!(!old_sender.knows_relay_payload(&send));
+    }
+}
 static SIDECAR_PROBE_EXTRACTIONS: AtomicUsize = AtomicUsize::new(0);
 
 #[test]

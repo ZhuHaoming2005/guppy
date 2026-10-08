@@ -1,11 +1,11 @@
 use super::{Engine, input};
-use crate::{Block, Effect, Event, Payload, Proposal, ProposalPart, WirePayload};
+use crate::{Block, Event, Payload, Proposal, ProposalPart, WirePayload};
 use consensus_api::{CandidateMap, EngineError, EngineTransition};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(super) enum Outbound {
-    Effect(Arc<Effect>),
+    Broadcast(Arc<Payload>),
     Proposal {
         proposal: Arc<Proposal>,
         offset: usize,
@@ -15,8 +15,8 @@ pub(super) enum Outbound {
 impl Outbound {
     pub(super) fn proposal_slot(&self) -> Option<u64> {
         match self {
-            Self::Effect(effect) => match effect.as_ref() {
-                Effect::Broadcast(Payload::Propose(proposal)) => Some(proposal.block.slot),
+            Self::Broadcast(payload) => match payload.as_ref() {
+                Payload::Propose(proposal) => Some(proposal.block.slot),
                 _ => None,
             },
             Self::Proposal { proposal, .. } => Some(proposal.block.slot),

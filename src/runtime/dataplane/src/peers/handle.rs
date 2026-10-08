@@ -240,7 +240,9 @@ impl P2pHandle {
         send: &runtime_transport::CanonicalProtocolSend,
     ) -> Result<(), P2pSendError> {
         let reservation = self.reserve_protocol_send(peer, send)?;
-        self.send_reserved_protocol(&reservation, send).await
+        self.send_reserved_protocol(&reservation, send)
+            .await
+            .map(drop)
     }
 
     pub(crate) fn reserve_protocol_send(
@@ -400,11 +402,13 @@ impl P2pHandle {
         }
     }
 
+    /// Returns true after a wire ACK, false when the peer already supplied the
+    /// exact relayable payload in the active session. Both retire the SEND.
     pub(crate) async fn send_reserved_protocol(
         &self,
         reservation: &ProtocolSendReservation,
         send: &runtime_transport::CanonicalProtocolSend,
-    ) -> Result<(), P2pSendError> {
+    ) -> Result<bool, P2pSendError> {
         if !Arc::ptr_eq(&reservation.registry, &self.inner)
             || reservation.acknowledgement.key != (reservation.peer, Hash32(send.message_id().0))
         {
@@ -415,7 +419,7 @@ impl P2pHandle {
         let peer = reservation.peer;
         loop {
             if reservation.is_acknowledged() {
-                return reservation.acknowledgement_result();
+                return reservation.acknowledgement_result().map(|()| true);
             }
             if !self.supervisor_alive() {
                 return Err(P2pSendError::Unavailable(peer));
@@ -429,7 +433,7 @@ impl P2pHandle {
                 Ok(registered) => registered,
                 Err(P2pSendError::Unavailable(_)) => {
                     tokio::select! {
-                        () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
+                        () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result().map(|()| true),
                         () = &mut session_changed => continue,
                         () = &mut supervisor_stopped => {
                             return Err(P2pSendError::Unavailable(peer));
@@ -444,17 +448,21 @@ impl P2pHandle {
                 .bind_registration(registration);
             let write_turn = tokio::select! {
                 turn = reservation.acquire_write_turn(registration) => turn,
-                () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
+                () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result().map(|()| true),
                 () = &mut session_changed => continue,
                 () = &mut supervisor_stopped => {
                     return Err(P2pSendError::Unavailable(peer));
                 }
             };
+            if sender.knows_relay_payload(send) {
+                write_turn.admit();
+                return Ok(false);
+            }
             let queued = tokio::select! {
                 biased;
                 () = reservation.wait_for_acknowledgement() => {
                     drop(write_turn);
-                    return reservation.acknowledgement_result();
+                    return reservation.acknowledgement_result().map(|()| true);
                 }
                 () = &mut supervisor_stopped => {
                     drop(write_turn);
@@ -474,7 +482,7 @@ impl P2pHandle {
                 ) => {
                     drop(write_turn);
                     tokio::select! {
-                        () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
+                        () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result().map(|()| true),
                         () = &mut session_changed => {}
                         () = &mut supervisor_stopped => {
                             return Err(P2pSendError::Unavailable(peer));
@@ -489,7 +497,7 @@ impl P2pHandle {
             };
             let written = tokio::select! {
                 biased;
-                () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
+                () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result().map(|()| true),
                 () = &mut supervisor_stopped => {
                     return Err(P2pSendError::Unavailable(peer));
                 }
@@ -500,7 +508,7 @@ impl P2pHandle {
             ) = written
             {
                 tokio::select! {
-                    () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
+                    () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result().map(|()| true),
                     () = &mut session_changed => {}
                     () = &mut supervisor_stopped => {
                         return Err(P2pSendError::Unavailable(peer));
@@ -513,7 +521,7 @@ impl P2pHandle {
             }
             tokio::select! {
                 biased;
-                () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result(),
+                () = reservation.wait_for_acknowledgement() => return reservation.acknowledgement_result().map(|()| true),
                 () = &mut supervisor_stopped => {
                     return Err(P2pSendError::Unavailable(peer));
                 }

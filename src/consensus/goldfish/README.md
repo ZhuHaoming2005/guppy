@@ -34,6 +34,11 @@ pending sends and ingress polling share one outstanding continuation timer.
 SEND completions release their worker without publishing further sends; retryable
 peer/message pairs use that same timer. Sleep retains it until its matching
 completion, and rejected admission preserves its ownership for retry.
+Votes and their retries have a separate publication queue: when both classes
+remain ready, each eight-publication batch gives six places to votes and two
+to ordinary evidence. Remote SEND admission prioritizes control traffic with
+at most three consecutive selections while ordinary traffic is eligible;
+each class retains FIFO order and proposals retain their publication gate.
 The last scheduled phase is retained across sleep, so waking before its boundary
 reuses the host timer and late callbacks cannot schedule that phase again.
 
@@ -116,6 +121,21 @@ construction instantiates separate BLOCK and VOTE lotteries, binding genesis,
 protocol, member, tag and slot. It is not RFC 9381 or a new cryptographic proof.
 Identity provisioning uses threshold **f+1** so the declared faulty set cannot
 interpolate another member's signing key. There is no threshold finality proof.
+
+Successful payload decoding is shared across forwarders within one immutable
+genesis context. The cache checks kind and exact canonical bytes, retains at most
+`4 * n` entries and `n * max_protocol_payload_bytes` encoded bytes, and evicts
+oldest entries. Envelope signatures, domain and slot projections are still
+checked for each distinct authenticated frame; eviction only adds verification work.
+
+The common peer pipeline skips echoing an identical authenticated relay payload
+back to the peer that supplied it in the same session. All four Goldfish wire
+kinds permit forwarding; sidecars are always delivered. Session knowledge is
+bounded and resets on reconnect. The engine reserves six of eight publication
+turns for votes when ordinary evidence is ready, retaining two for that evidence;
+fresh work and retries alternate within these classes. Proposal gates, complete
+historical views and DREAMY forwarding through Confirm are preserved.
+
 Exact authenticated frames reuse the shared message verification cache. A
 separate bounded cache retains successful whole-proposal verification verdicts,
 and the latest complete view per fixed member retains exact authenticated piece
@@ -145,7 +165,7 @@ Example for `n=5, f=1, s=1` (fast threshold 4, BLS setup threshold 2):
 
 ```json
 {
-  "delta_ms": "1000",
+  "delta_ms": "2000",
   "confirmation_depth": "64",
   "schedule_origin_unix_ms": "1",
   "epsilon_ppm": "100000",
@@ -157,7 +177,7 @@ Example for `n=5, f=1, s=1` (fast threshold 4, BLS setup threshold 2):
 }
 ```
 
-The protocol-owned experiment preset uses `delta_ms=1000`, a minimum committee
+The protocol-owned experiment preset uses `delta_ms=2000` (eight-second slots), a minimum committee
 of `n=3f+s+1`, `min_awake=n-s`, full voter participation and proposer probability
 one (`1000000` ppm). For `n=21,f=1,s=1`, `min_awake=20` and the fast threshold
 remains 17.

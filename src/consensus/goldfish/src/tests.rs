@@ -1950,7 +1950,7 @@ fn verified_frame_reuse_rechecks_changed_envelopes_and_payloads() {
         payload_borsh,
         verified_auth_tag,
         ..
-    } = peer_payload(&bundle, WirePayload::Vote(vote), 3)
+    } = peer_payload(&bundle, WirePayload::Vote(vote.clone()), 3)
     else {
         unreachable!()
     };
@@ -1961,6 +1961,33 @@ fn verified_frame_reuse_rechecks_changed_envelopes_and_payloads() {
         auth_tag: verified_auth_tag,
     };
     let verified = bundle.codec.authenticate_message(&message, None).unwrap();
+    let EngineEventBody::PeerMessage {
+        message_id,
+        core,
+        payload_borsh,
+        verified_auth_tag,
+        ..
+    } = peer_payload(&bundle, WirePayload::Vote(vote), 4)
+    else {
+        unreachable!()
+    };
+    let forwarded = types::ProtocolMessage {
+        message_id,
+        core,
+        payload_borsh,
+        auth_tag: verified_auth_tag,
+    };
+    assert_ne!(message.message_id, forwarded.message_id);
+    let reused = bundle.codec.authenticate_message(&forwarded, None).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&verified.0, &reused.0));
+    let mut forged_forwarder = forwarded;
+    forged_forwarder.auth_tag[0] ^= 1;
+    assert!(
+        bundle
+            .codec
+            .authenticate_message(&forged_forwarder, None)
+            .is_err()
+    );
     assert!(std::sync::Arc::ptr_eq(
         &verified.0,
         &bundle.codec.authenticate_message(&message, None).unwrap().0
@@ -1981,6 +2008,91 @@ fn verified_frame_reuse_rechecks_changed_envelopes_and_payloads() {
         &bundle.codec.authenticate_message(&message, None).unwrap().0
     ));
 }
+#[test]
+fn forwarded_proposal_reuses_history_but_rechecks_signed_projection() {
+    let (_, bundle, keys) = setup(100_000);
+    let auth = bundle.codec.authentication();
+    let root = bundle.codec.genesis_block;
+    let view = (1..=128)
+        .map(|slot| {
+            Piece::Vote(
+                auth.sign_vote(&keys[1], NodeId(2), slot, Hash32(root.0))
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let block = auth
+        .sign_block(
+            &keys[0],
+            NodeId(1),
+            129,
+            Hash32(root.0),
+            BlockValue {
+                block_id: BlockId([75; 32]),
+                parent_block_id: root,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let proposal = auth.sign_proposal(&keys[0], block, view).unwrap();
+    let message = |payload, forwarder| {
+        let EngineEventBody::PeerMessage {
+            message_id,
+            core,
+            payload_borsh,
+            verified_auth_tag,
+            ..
+        } = peer_payload(&bundle, payload, forwarder)
+        else {
+            unreachable!()
+        };
+        types::ProtocolMessage {
+            message_id,
+            core,
+            payload_borsh,
+            auth_tag: verified_auth_tag,
+        }
+    };
+    let first = bundle
+        .codec
+        .authenticate_message(&message(WirePayload::Propose(proposal.clone()), 3), None)
+        .unwrap();
+    let forwarded = message(WirePayload::Propose(proposal.clone()), 4);
+    let second = bundle.codec.authenticate_message(&forwarded, None).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first.0, &second.0));
+    assert_eq!(first.1, second.1);
+    assert!(first.1.is_some());
+    for wrong_domain in [false, true] {
+        let mut forged = forwarded.clone();
+        if wrong_domain {
+            forged.core.genesis_hash.0[0] ^= 1;
+        } else {
+            forged.core.consensus_position.index += 1;
+        }
+        forged.message_id = crypto::message_id(&forged.core).unwrap();
+        forged.auth_tag = crypto::Ed25519KeyPair::from_seed([4; 32])
+            .unwrap()
+            .sign(forged.message_id.as_bytes())
+            .0
+            .to_vec();
+        assert!(bundle.codec.authenticate_message(&forged, None).is_err());
+    }
+    let mut altered = proposal;
+    altered.signature[0] ^= 1;
+    assert!(
+        bundle
+            .codec
+            .authenticate_message(&message(WirePayload::Propose(altered), 4), None)
+            .is_err()
+    );
+    assert!(
+        bundle
+            .codec
+            .decode_payload(crate::VOTE, &forwarded.payload_borsh)
+            .is_err()
+    );
+}
+
 #[test]
 fn rejected_parent_does_not_restart_sync_for_its_descendant() {
     let (mut engine, bundle, keys) = setup(822);

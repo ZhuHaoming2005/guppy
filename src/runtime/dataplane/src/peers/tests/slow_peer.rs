@@ -6,6 +6,7 @@ pub(crate) struct PausedPeer {
     pub(crate) genesis: Arc<GenesisContext>,
     pub(crate) peers: P2pHandle,
     pub(crate) sender: RemotePeerSender,
+    pub(crate) remote_sender: RemotePeerSender,
     pub(crate) received: Arc<AtomicUsize>,
     pub(crate) received_protocol_ids: Arc<Mutex<Vec<Hash32>>>,
     ingress_gate: Option<Arc<IngressGate>>,
@@ -24,6 +25,7 @@ struct PausedPeerOptions {
     debug_startup_ignore: bool,
     ack_target: Option<P2pHandle>,
     protocol_window: Option<usize>,
+    relay: bool,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -36,6 +38,16 @@ enum ProtocolIngressBehavior {
 }
 
 impl PausedPeer {
+    pub(crate) async fn with_relay() -> Self {
+        Self::with_options(
+            NodeId(2),
+            PausedPeerOptions {
+                relay: true,
+                ..PausedPeerOptions::default()
+            },
+        )
+        .await
+    }
     pub(crate) async fn with_genesis(genesis: GenesisContext) -> Self {
         Self::with_options(
             NodeId(2),
@@ -129,6 +141,7 @@ impl PausedPeer {
             debug_startup_ignore,
             ack_target,
             protocol_window,
+            relay,
         } = options;
         let block_ingress = ingress == ProtocolIngressBehavior::Block;
         let reject_protocol = ingress == ProtocolIngressBehavior::Reject;
@@ -209,6 +222,12 @@ impl PausedPeer {
                         },
                     );
                     Arc::get_mut(&mut config_a).unwrap().outbound_queue_bound = 8;
+                    if relay {
+                        Arc::get_mut(&mut config_a).unwrap().codec =
+                            Arc::new(TestCodec { relay: true });
+                        Arc::get_mut(&mut config_b).unwrap().codec =
+                            Arc::new(TestCodec { relay: true });
+                    }
                     if let Some(protocol_window) = protocol_window {
                         Arc::get_mut(&mut config_a)
                             .unwrap()
@@ -270,10 +289,12 @@ impl PausedPeer {
                     .await
                     .unwrap();
                     let sender = a.sender(remote).unwrap();
+                    let remote_sender = b.sender(NodeId(1)).unwrap();
                     (
                         fixture.genesis,
                         a,
                         sender,
+                        remote_sender,
                         received,
                         received_protocol_ids,
                         ingress_gate,
@@ -292,6 +313,7 @@ impl PausedPeer {
                 genesis,
                 peers,
                 sender,
+                remote_sender,
                 received,
                 received_protocol_ids,
                 ingress_gate,
@@ -302,6 +324,7 @@ impl PausedPeer {
                 genesis,
                 peers,
                 sender,
+                remote_sender,
                 received,
                 received_protocol_ids,
                 ingress_gate,
@@ -355,7 +378,7 @@ impl PausedPeer {
         runtime_transport::CanonicalProtocolSend::new(
             types::strict_encode(&core).unwrap().into(),
             payload.into(),
-            &TestCodec,
+            &TEST_CODEC,
             self.genesis
                 .genesis
                 .consensus_critical_limits

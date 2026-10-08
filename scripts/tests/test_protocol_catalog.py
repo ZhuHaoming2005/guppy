@@ -51,7 +51,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual((definition.protocol_id, definition.node_count), (7, 4))
         self.assertEqual(definition.committee(2, 3), 8)
         self.assertEqual(protocols.protocol_parameters("guppy"), {
-            "delta_ms": "1000", "confirmation_depth": "64", "schedule_origin_unix_ms": "1",
+            "delta_ms": "2000", "confirmation_depth": "64", "schedule_origin_unix_ms": "1",
         })
         for nodes, faults, expected in ((3, 1, 3), (4, 1, 3), (5, 1, 4), (8, 2, 6)):
             with self.subTest(nodes=nodes, faults=faults):
@@ -75,7 +75,7 @@ class CatalogTests(unittest.TestCase):
                 parameters = protocols.protocol_parameters(
                     "goldfish", faults=faults, sleeps=sleeps, node_count=nodes,
                 )
-                self.assertEqual(parameters["delta_ms"], "1000")
+                self.assertEqual(parameters["delta_ms"], "2000")
                 self.assertEqual(parameters["proposal_probability_ppm"], expected)
                 self.assertEqual(parameters["vote_probability_ppm"], "1000000")
                 self.assertEqual(parameters["min_awake"], str(nodes - sleeps))

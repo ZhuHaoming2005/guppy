@@ -78,6 +78,27 @@ different genesis/key contexts have separate caches. The budget is 64 entries
 per committee member. Eviction only causes re-verification. Failed signatures,
 structural predicates and protocol eligibility are never cached or bypassed.
 
+Canonical payload decoding is also shared across forwarding envelopes, with the
+same `4 * n` entry and `n * max_protocol_payload_bytes` encoded-byte budget as
+Goldfish. Each envelope still checks its signature, domain and slot. Engine
+publication reserves six of eight turns for VOTE/READY when ordinary evidence
+is also ready; ordinary work keeps two turns and proposal publication gates.
+Retries retain their class and alternate with fresh work. Sleeping engines
+retain both classes without publishing them.
+
+Inbound messages commit without reserving SEND capacity. Forwarding and retries
+share one coalesced continuation timer; validation, building and delivery are
+queued independently. Stale continuation callbacks do nothing, and rejected
+admission preserves timer ownership. Sleep retains pending publication and
+deduplicates suspended native messages while preserving their earliest arrival
+time and all distinct statements, including equivocations.
+
+The common peer pipeline skips echoing an identical BLOCK/VOTE back to a peer
+that already supplied its authenticated payload in the same session. Proposals,
+partitions and READY remain author-only; sidecars are always delivered. Session
+knowledge is bounded and resets on reconnect. Quorums and protocol transitions
+are unchanged.
+
 The native proof catalog is empty. The depth and READY rules depend on local
 timing and participation observations; a subset of signed READY messages cannot
 prove the complete denominator to a remote client. Clients therefore use the
@@ -181,7 +202,7 @@ node identity. Human genesis selects protocol 7 and these protocol-owned fields:
 
 ```json
 {
-  "delta_ms": "1000",
+  "delta_ms": "2000",
   "confirmation_depth": "64",
   "schedule_origin_unix_ms": "1",
   "threshold_public_keys": "<hex public commitment from the key setup>"
@@ -190,11 +211,11 @@ node identity. Human genesis selects protocol 7 and these protocol-owned fields:
 
 All nodes use the same origin, delta and genesis. Their node configurations need
 the normal `[absolute_timing]` report and monitor interval, just as other absolute
-scheduler protocols do. At delta=1000, the report must declare network/local-path
-bounds no larger than 485 ms, clock error no larger than 5 ms, and uncertainty
+scheduler protocols do. At delta=2000, the report must declare network/local-path
+bounds no larger than 985 ms, clock error no larger than 5 ms, and uncertainty
 plus timer resolution no larger than 5 ms. Refresh its observation and expiry.
 The protocol-owned `experiment.json` supplies the common demo and performance
-scripts with a four-node `f=1, s=1` preset, delta=1000 ms, depth=64, origin=1,
+scripts with a four-node `f=1, s=1` preset, delta=2000 ms (four-second slots), depth=64, origin=1,
 Q=3 identity key setup, and a fresh timing declaration. It declares 100 ms
 network/local processing bounds and 5 ms clock error with 1 ms timer resolution.
 These are local experiment assumptions, not measured guarantees. Performance committees use

@@ -18,6 +18,8 @@ struct SendDiagnostics {
     payload_bytes: AtomicU64,
     sidecar_bytes: AtomicU64,
     suppressed_sidecar_bytes: AtomicU64,
+    suppressed_known_payloads: AtomicU64,
+    suppressed_known_payload_bytes: AtomicU64,
     capacity_waits: AtomicU64,
     remote_retries: AtomicU64,
 }
@@ -29,6 +31,8 @@ impl SendDiagnostics {
             logical_payload_bytes = self.payload_bytes.load(Ordering::Relaxed),
             logical_sidecar_bytes = self.sidecar_bytes.load(Ordering::Relaxed),
             suppressed_sidecar_bytes = self.suppressed_sidecar_bytes.load(Ordering::Relaxed),
+            suppressed_known_payloads = self.suppressed_known_payloads.load(Ordering::Relaxed),
+            suppressed_known_payload_bytes = self.suppressed_known_payload_bytes.load(Ordering::Relaxed),
             capacity_waits = self.capacity_waits.load(Ordering::Relaxed),
             remote_retries = self.remote_retries.load(Ordering::Relaxed));
     }
@@ -375,7 +379,13 @@ async fn send_one(
                 biased;
                 _ = shutdown.changed() => return Ok(None),
                 delivery = p2p.send_reserved_protocol(&reservation, &send) => match delivery {
-                    Ok(()) => return Ok(Some(TRANSPORT_ACKED)),
+                    Ok(written) => {
+                        if !written && let Some(diagnostics) = &diagnostics {
+                            diagnostics.suppressed_known_payloads.fetch_add(1, Ordering::Relaxed);
+                            diagnostics.suppressed_known_payload_bytes.fetch_add(task.payload_borsh.len() as u64, Ordering::Relaxed);
+                        }
+                        return Ok(Some(TRANSPORT_ACKED));
+                    }
                     Err(P2pSendError::Transport(
                         runtime_transport::TransportError::Limit(_)
                         | runtime_transport::TransportError::Wire(_),
@@ -463,6 +473,7 @@ struct PeerSendQueue<T> {
 struct PeerWaiting<T> {
     entries: VecDeque<(T, bool)>,
     non_control: usize,
+    control_streak: usize,
 }
 
 impl<T> Default for PeerWaiting<T> {
@@ -470,6 +481,7 @@ impl<T> Default for PeerWaiting<T> {
         Self {
             entries: VecDeque::new(),
             non_control: 0,
+            control_streak: 0,
         }
     }
 }
@@ -596,19 +608,39 @@ impl<T> PeerSendQueue<T> {
                 return None;
             }
             let non_control_active = self.active.get(peer).map_or(0, |active| active.non_control);
-            waiting
+            let eligible = |control: bool| {
+                !reservation_blocked.contains(&(*peer, control))
+                    && (control
+                        || *peer == local_node_id
+                        || non_control_active < self.peer_non_control_active_capacity)
+            };
+            let ordinary = waiting
                 .entries
                 .iter()
-                .position(|(_, control)| {
-                    !reservation_blocked.contains(&(*peer, *control))
-                        && (*control
-                            || *peer == local_node_id
-                            || non_control_active < self.peer_non_control_active_capacity)
-                })
-                .map(|index| (*peer, index))
+                .position(|(_, control)| !*control && eligible(*control));
+            let priority = waiting
+                .entries
+                .iter()
+                .position(|(_, control)| *control && eligible(*control));
+            let index = if *peer == local_node_id {
+                waiting
+                    .entries
+                    .iter()
+                    .position(|(_, control)| eligible(*control))
+            } else if waiting.control_streak < 3 {
+                priority.or(ordinary)
+            } else {
+                ordinary.or(priority)
+            };
+            index.map(|index| (*peer, index))
         })?;
         let waiting = self.waiting.get_mut(&peer).expect("queued peer");
         let (item, control) = waiting.remove(index).expect("ready peer SEND");
+        waiting.control_streak = if control {
+            waiting.control_streak.saturating_add(1).min(3)
+        } else {
+            0
+        };
         if waiting.is_empty() {
             self.waiting.remove(&peer);
         }
@@ -654,6 +686,39 @@ fn is_content_collision(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{BTreeSet, ContentInsertError, NodeId, PeerSendQueue, send_resident_capacity};
+
+    #[test]
+    fn priority_sends_bypass_bulk_but_preserve_bulk_progress_and_class_order() {
+        let mut queue = PeerSendQueue::new(64, 1, 8, 2);
+        let peer = NodeId(2);
+        let local = NodeId(1);
+        for item in 0..2 {
+            queue.push(peer, item, false);
+        }
+        for item in 10..20 {
+            queue.push(peer, item, true);
+        }
+        let blocked = BTreeSet::new();
+        for (item, priority) in [
+            (10, true),
+            (11, true),
+            (12, true),
+            (0, false),
+            (13, true),
+            (14, true),
+            (15, true),
+            (1, false),
+        ] {
+            assert_eq!(
+                queue.pop_ready(local, &blocked),
+                Some((peer, item, priority))
+            );
+            queue.complete(peer, priority);
+        }
+        let blocked = BTreeSet::from([(peer, true)]);
+        queue.push(peer, 2, false);
+        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 2, false)));
+    }
 
     #[test]
     fn disconnected_peer_cannot_exhaust_healthy_peers_or_control_capacity() {
@@ -792,16 +857,16 @@ mod tests {
         assert!(!queue.can_accept(NodeId(1), false));
         assert!(queue.can_accept(NodeId(1), true));
         queue.push(NodeId(1), 99, true);
+        assert_eq!(
+            queue.pop_ready(no_local_peer, &blocked),
+            Some((NodeId(1), 99, true))
+        );
         for expected in 0..6 {
             assert_eq!(
                 queue.pop_ready(no_local_peer, &blocked),
                 Some((NodeId(1), expected, false))
             );
         }
-        assert_eq!(
-            queue.pop_ready(no_local_peer, &blocked),
-            Some((NodeId(1), 99, true))
-        );
         assert_eq!(queue.pop_ready(no_local_peer, &blocked), None);
         for expected in 6..8 {
             queue.complete(NodeId(1), false);

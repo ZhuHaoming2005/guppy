@@ -10,7 +10,7 @@
     "constant": 1
   },
   "parameters": {
-    "delta_ms": "1000",
+    "delta_ms": "2000",
     "confirmation_depth": "64",
     "schedule_origin_unix_ms": "1",
     "epsilon_ppm": "100000",

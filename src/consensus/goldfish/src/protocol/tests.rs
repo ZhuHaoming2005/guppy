@@ -2,6 +2,27 @@ use super::*;
 use types::BlockId;
 
 #[test]
+fn suspended_replays_preserve_earliest_arrival_and_distinct_statements() {
+    let (mut p, auth, keys) = fixture();
+    let votes = [p.genesis, Hash32([63; 32])]
+        .map(|target| auth.sign_vote(&keys[0], NodeId(1), 1, target).unwrap());
+    for vote in votes {
+        for arrival in [800, 700].into_iter().cycle().take(64) {
+            p.apply(
+                900,
+                Event::Receive {
+                    payload: Payload::Vote(vote.clone()),
+                    arrival_ms: arrival,
+                },
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(p.queued.len(), 2);
+    assert!(p.queued.values().all(|message| message.arrival == 700));
+}
+
+#[test]
 fn incremental_views_preserve_canonical_encoding_cutoffs_and_shared_signing() {
     let (mut p, auth, keys) = fixture();
     let mut head = p.genesis;

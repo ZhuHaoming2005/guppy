@@ -37,9 +37,74 @@ pub(crate) mod slow_peer;
 #[path = "tests/sync_feedback.rs"]
 mod sync_feedback;
 
-struct TestCodec;
+struct TestCodec {
+    relay: bool,
+}
+const TEST_CODEC: TestCodec = TestCodec { relay: false };
+
+#[tokio::test]
+async fn known_relay_skips_wire_and_retires_duplicate_fifo_reservations() {
+    let mut peer = slow_peer::PausedPeer::with_relay().await;
+    let ordinary = peer.protocol_send();
+    let relay = runtime_transport::CanonicalProtocolSend::new(
+        types::strict_encode(ordinary.core()).unwrap().into(),
+        Arc::from(b"payload\0".as_slice()),
+        &TestCodec { relay: true },
+        4096,
+    )
+    .unwrap();
+    let mut remote_core = relay.core().clone();
+    remote_core.sender = NodeId(2);
+    let incoming = runtime_transport::CanonicalProtocolSend::new(
+        types::strict_encode(&remote_core).unwrap().into(),
+        Arc::from(b"payload\0".as_slice()),
+        &TestCodec { relay: true },
+        4096,
+    )
+    .unwrap();
+    peer.resume();
+    peer.remote_sender
+        .send_protocol_tracked(&incoming)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !peer.sender.knows_relay_payload(&relay) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let first = peer.peers.reserve_protocol_send(NodeId(2), &relay).unwrap();
+    let duplicate = peer.peers.reserve_protocol_send(NodeId(2), &relay).unwrap();
+    let next_send = peer.protocol_send_variant(1);
+    let next = peer
+        .peers
+        .reserve_protocol_send(NodeId(2), &next_send)
+        .unwrap();
+    let results = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            peer.peers.send_reserved_protocol(&first, &relay),
+            peer.peers.send_reserved_protocol(&duplicate, &relay),
+            peer.peers.send_reserved_protocol(&next, &next_send)
+        )
+    })
+    .await
+    .expect("skipped echoes must release FIFO turns without a wire ACK");
+    assert!(!results.0.unwrap());
+    assert!(!results.1.unwrap());
+    assert!(results.2.unwrap());
+    assert_eq!(
+        *peer.received_protocol_ids.lock().unwrap(),
+        vec![Hash32(next_send.message_id().0)]
+    );
+    drop((first, duplicate, next));
+    assert!(protocol_send_state_is_empty(&peer.peers, NodeId(2)));
+}
 
 impl ProtocolCodec for TestCodec {
+    fn is_relay_payload(&self, kind: u16) -> bool {
+        self.relay && kind == 1
+    }
     fn payload_descriptors(&self) -> &[PayloadDescriptor] {
         &[]
     }
@@ -306,7 +371,7 @@ fn peer_config(
             [u8::try_from(local_node_id.0).expect("test node ID fits in one byte"); 32],
         ),
         connection_generation: AtomicU64::new(1),
-        codec: Arc::new(TestCodec),
+        codec: Arc::new(TEST_CODEC),
         identity: Arc::new(identity),
         routes: Arc::new(routes),
         routes_by_tls_leaf: Arc::new(BTreeMap::from([(remote.tls_leaf_sha256, remote.node_id)])),
@@ -523,7 +588,7 @@ fn large_legal_sync_manifest_fits_the_frame_bound_and_overlimits_are_rejected() 
             .expect("frame dequeue")
             .expect("manifest fragment");
         if let Some(event) = receiver
-            .accept_inbound(frame, &TestCodec)
+            .accept_inbound(frame, &TEST_CODEC)
             .expect("authenticate manifest fragment")
         {
             break event;
@@ -615,7 +680,7 @@ fn protocol_send_reservation_keeps_progress_headroom_and_shared_exact_ack() {
     let chain = runtime_transport::CanonicalProtocolSend::new(
         types::strict_encode(&chain_core).unwrap().into(),
         Arc::from(b"payload".as_slice()),
-        &TestCodec,
+        &TEST_CODEC,
         4096,
     )
     .unwrap();
@@ -628,7 +693,7 @@ fn protocol_send_reservation_keeps_progress_headroom_and_shared_exact_ack() {
     let progress = runtime_transport::CanonicalProtocolSend::new(
         types::strict_encode(&progress_core).unwrap().into(),
         Arc::from(b"payload".as_slice()),
-        &TestCodec,
+        &TEST_CODEC,
         4096,
     )
     .unwrap();
@@ -701,7 +766,7 @@ fn zero_control_reserve_opens_the_full_exact_ack_window_to_normal_sends() {
     let chain = runtime_transport::CanonicalProtocolSend::new(
         types::strict_encode(&chain_core).unwrap().into(),
         Arc::from(b"payload".as_slice()),
-        &TestCodec,
+        &TEST_CODEC,
         4096,
     )
     .unwrap();
@@ -789,7 +854,7 @@ async fn stale_registration_cannot_rewind_the_protocol_write_cursor() {
         runtime_transport::CanonicalProtocolSend::new(
             types::strict_encode(&core).unwrap().into(),
             Arc::from(b"payload".as_slice()),
-            &TestCodec,
+            &TEST_CODEC,
             4096,
         )
         .unwrap()
@@ -855,7 +920,7 @@ async fn priority_send_bypasses_a_blocked_data_write_turn_without_releasing_it()
         runtime_transport::CanonicalProtocolSend::new(
             types::strict_encode(&core).unwrap().into(),
             Arc::from(b"payload".as_slice()),
-            &TestCodec,
+            &TEST_CODEC,
             4096,
         )
         .unwrap()
@@ -969,7 +1034,7 @@ async fn protocol_send_capacity_waits_for_an_exact_reservation_release() {
     let send = runtime_transport::CanonicalProtocolSend::new(
         types::strict_encode(&core).unwrap().into(),
         Arc::from(b"payload".as_slice()),
-        &TestCodec,
+        &TEST_CODEC,
         4096,
     )
     .unwrap();
@@ -1006,7 +1071,7 @@ async fn protocol_send_capacity_wait_observes_supervisor_stop() {
     let send = runtime_transport::CanonicalProtocolSend::new(
         types::strict_encode(&core).unwrap().into(),
         Arc::from(b"payload".as_slice()),
-        &TestCodec,
+        &TEST_CODEC,
         4096,
     )
     .unwrap();
@@ -1046,7 +1111,7 @@ async fn protocol_send_capacity_release_only_notifies_the_affected_peer() {
     let send = runtime_transport::CanonicalProtocolSend::new(
         types::strict_encode(&core).unwrap().into(),
         Arc::from(b"payload".as_slice()),
-        &TestCodec,
+        &TEST_CODEC,
         4096,
     )
     .unwrap();
@@ -1100,7 +1165,7 @@ async fn protocol_send_cancellation_and_supervisor_stop_release_ack_capacity() {
             .unwrap()
             .into(),
         Arc::from(b"payload".as_slice()),
-        &TestCodec,
+        &TEST_CODEC,
         4096,
     )
     .unwrap();
@@ -2579,7 +2644,7 @@ async fn two_node_mtls_bridge_routes_protocol_and_complete_sync_round_trip() {
             .unwrap()
             .into(),
         Arc::from(b"payload".as_slice()),
-        &TestCodec,
+        &TEST_CODEC,
         4096,
     )
     .unwrap();

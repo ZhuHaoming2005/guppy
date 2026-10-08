@@ -3,7 +3,8 @@ use crate::{
 };
 use borsh::{BorshDeserialize, BorshSerialize};
 use consensus_api::{
-    CodecError, MessageVerificationCache, NativeProofDescriptor, PayloadDescriptor, ProtocolCodec,
+    CodecError, MessageVerificationCache, NativeProofDescriptor, PayloadDescriptor,
+    PayloadVerificationCache, ProtocolCodec,
 };
 use std::sync::Arc;
 use types::{
@@ -87,12 +88,15 @@ pub struct Codec {
     #[cfg(feature = "engine")]
     pub(crate) params: Params,
     pub(crate) authentication: Arc<Authentication>,
-    authenticated_messages: MessageVerificationCache<(Arc<WirePayload>, Option<Hash32>)>,
+    authenticated_messages: MessageVerificationCache<DecodedPayload>,
+    decoded_payloads: PayloadVerificationCache<DecodedPayload>,
     domain: CodecDomain,
     payloads: Vec<PayloadDescriptor>,
     pub(crate) proposal_piece_capacity: usize,
     pub(crate) part_piece_capacity: usize,
 }
+
+type DecodedPayload = (Arc<WirePayload>, Option<Hash32>);
 
 impl Codec {
     pub(crate) fn new(
@@ -151,6 +155,12 @@ impl Codec {
             authenticated_messages: MessageVerificationCache::new(
                 domain.members.len().saturating_mul(2),
             ),
+            decoded_payloads: PayloadVerificationCache::new(
+                domain.members.len().saturating_mul(4),
+                (maximum as usize)
+                    .checked_mul(domain.members.len())
+                    .ok_or_else(|| bad("Goldfish payload cache byte bound overflow"))?,
+            ),
             context: Arc::new(context),
             #[cfg(feature = "engine")]
             genesis_hash,
@@ -186,26 +196,54 @@ impl Codec {
     /// Rejects oversized/noncanonical frames, invalid signed statements and
     /// malformed partitions. A partition alone never authenticates a proposal.
     pub fn decode_payload(&self, kind: u16, bytes: &[u8]) -> Result<WirePayload, CodecError> {
+        self.decode_shared_payload(kind, bytes)
+            .map(|(payload, _)| payload.as_ref().clone())
+    }
+
+    fn decode_shared_payload(&self, kind: u16, bytes: &[u8]) -> Result<DecodedPayload, CodecError> {
         if !self.payloads.iter().any(|p| p.kind == kind) {
             return Err(CodecError::UnknownPayload { kind });
         }
-        let payload: WirePayload = decode(
-            bytes,
-            self.context
-                .genesis
-                .consensus_critical_limits
-                .max_protocol_payload_bytes as usize,
-        )?;
-        if payload.kind() != kind {
-            return Err(bad("Goldfish payload kind mismatch"));
+        let maximum = self
+            .context
+            .genesis
+            .consensus_critical_limits
+            .max_protocol_payload_bytes as usize;
+        if bytes.len() > maximum {
+            return Err(CodecError::TooLarge {
+                actual: bytes.len(),
+                maximum,
+            });
         }
-        match &payload {
-            WirePayload::ProposalPart(part) => self.verify_part(part)?,
-            WirePayload::Propose(p) => self.authentication.verify_proposal(p)?,
-            WirePayload::Block(b) => self.authentication.prevalidate_block(b)?,
-            WirePayload::Vote(v) => self.authentication.verify_vote(v)?,
-        }
-        Ok(payload)
+        self.decoded_payloads.get_or_verify(kind, bytes, || {
+            let payload: WirePayload = decode(
+                bytes,
+                self.context
+                    .genesis
+                    .consensus_critical_limits
+                    .max_protocol_payload_bytes as usize,
+            )?;
+            if payload.kind() != kind {
+                return Err(bad("Goldfish payload kind mismatch"));
+            }
+            match &payload {
+                WirePayload::ProposalPart(part) => self.verify_part(part)?,
+                WirePayload::Propose(p) => self.authentication.verify_proposal(p)?,
+                WirePayload::Block(b) => self.authentication.prevalidate_block(b)?,
+                WirePayload::Vote(v) => self.authentication.verify_vote(v)?,
+            }
+            let proposal_id = if let WirePayload::Propose(p) = &payload {
+                Some(crate::Authentication::proposal_id(
+                    &p.block,
+                    u32::try_from(p.view.len()).map_err(bad)?,
+                    crate::Authentication::view_hash(&p.view)?,
+                    &p.signature,
+                )?)
+            } else {
+                None
+            };
+            Ok((Arc::new(payload), proposal_id))
+        })
     }
 
     pub(crate) fn authenticate_message(
@@ -229,19 +267,10 @@ impl Codec {
                     types::Ed25519Signature(message.auth_tag.as_slice().try_into().map_err(bad)?);
                 crypto::verify_ed25519(key, id.as_bytes(), &signature).map_err(bad)?;
             }
-            let payload = self.decode_payload(message.core.payload_kind, &message.payload_borsh)?;
+            let (payload, proposal_id) =
+                self.decode_shared_payload(message.core.payload_kind, &message.payload_borsh)?;
             self.validate_projection(&message.core, &message.payload_borsh, &payload)?;
-            let proposal_id = if let WirePayload::Propose(p) = &payload {
-                Some(crate::Authentication::proposal_id(
-                    &p.block,
-                    u32::try_from(p.view.len()).map_err(bad)?,
-                    crate::Authentication::view_hash(&p.view)?,
-                    &p.signature,
-                )?)
-            } else {
-                None
-            };
-            Ok((Arc::new(payload), proposal_id))
+            Ok((payload, proposal_id))
         })
     }
 
@@ -369,6 +398,9 @@ impl ProtocolCodec for Codec {
     fn is_priority_payload(&self, kind: u16) -> bool {
         kind == crate::VOTE
     }
+    fn is_relay_payload(&self, kind: u16) -> bool {
+        self.payloads.iter().any(|payload| payload.kind == kind)
+    }
     fn sidecar_policy(
         &self,
         _core: &types::ProtocolMessageCore,
@@ -382,7 +414,7 @@ impl ProtocolCodec for Codec {
         kind: u16,
         bytes: &[u8],
     ) -> Result<Vec<u8>, CodecError> {
-        encode(&self.decode_payload(kind, bytes)?)
+        encode(self.decode_shared_payload(kind, bytes)?.0.as_ref())
     }
     fn strict_decode_and_reencode_proof(
         &self,
@@ -403,7 +435,7 @@ impl ProtocolCodec for Codec {
         kind: u16,
         bytes: &[u8],
     ) -> Result<Vec<ActionObjectRef>, CodecError> {
-        let payload = self.decode_payload(kind, bytes)?;
+        let (payload, _) = self.decode_shared_payload(kind, bytes)?;
         Ok(object_refs(&payload))
     }
     fn validate_received_message(
@@ -425,7 +457,7 @@ impl ProtocolCodec for Codec {
         bytes: &[u8],
         extract_object_refs: bool,
     ) -> Result<Vec<ActionObjectRef>, CodecError> {
-        let payload = self.decode_payload(core.payload_kind, bytes)?;
+        let (payload, _) = self.decode_shared_payload(core.payload_kind, bytes)?;
         self.validate_projection(core, bytes, &payload)?;
         Ok(if extract_object_refs {
             object_refs(&payload)
@@ -452,7 +484,7 @@ impl ProtocolCodec for Codec {
         core: &ProtocolMessageCore,
         bytes: &[u8],
     ) -> Result<(), CodecError> {
-        let payload = self.decode_payload(core.payload_kind, bytes)?;
+        let (payload, _) = self.decode_shared_payload(core.payload_kind, bytes)?;
         self.validate_projection(core, bytes, &payload)
     }
 }

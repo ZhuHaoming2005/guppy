@@ -35,6 +35,8 @@ class PerformanceBenchmarkTests(unittest.TestCase):
 
     def test_measurement_modes_recompile_the_selected_feature(self) -> None:
         self.assertEqual(benchmark.parse_args([]).mode, "performance")
+        self.assertEqual(benchmark.parse_args([]).phase_timeout, 1200.0)
+        self.assertEqual(benchmark.parse_args(["--phase-timeout", "30"]).phase_timeout, 30.0)
         self.assertEqual(benchmark.parse_args(["--mode", "debug"]).mode, "debug")
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / "node"
