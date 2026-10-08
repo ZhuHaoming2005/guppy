@@ -125,11 +125,16 @@ from a local fast or depth confirmation. The native proof catalog is empty.
 
 Probabilities and epsilon are integers in parts per million. Eligibility uses
 an exact 256-bit integer comparison, and the fast threshold uses integer ceiling
-arithmetic. Genesis validation checks the sampling inequality in the pseudocode
-when either lottery samples a subset. `min_awake` and `analysis_horizon_slots`
+arithmetic. Genesis validation checks the voter-count inequality when voters
+are sampled. Sampled proposers instead require the depth-sized honest-leader
+gap bound `L * r_b^depth <= 2^-depth`, with
+`r_b = f/min_awake + (1-f/min_awake)*(1-p_b)^min_awake`. This counts empty
+slots as failures under independent uniform lotteries and the fixed-fault model;
+it does not require a proposer majority in every slot. Each sampling bound has
+its own failure budget. `min_awake` and `analysis_horizon_slots`
 declare the assumed participation and analysis horizon; they do not measure
 participation or limit runtime history. The sampling check evaluates its
-logarithmic bound with f64; protocol votes and thresholds do not use floating
+logarithmic bounds with f64; protocol votes and thresholds do not use floating
 point. The fixed Byzantine-set model has no adaptive-corruption/key-evolution
 claim.
 

@@ -19,6 +19,10 @@ struct Network {
 
 impl Network {
     fn new(n: u32, f: u32, depth: u64) -> Self {
+        Self::with_proposal_probability(n, f, depth, SCALE)
+    }
+
+    fn with_proposal_probability(n: u32, f: u32, depth: u64, probability: u32) -> Self {
         let (public, keys) = crypto::generate_threshold_keys(
             n as usize,
             usize::try_from(Params::key_quorum(n, f)).unwrap(),
@@ -29,7 +33,7 @@ impl Network {
             confirmation_depth: depth,
             schedule_origin_unix_ms: 1000,
             epsilon_ppm: 100_000,
-            proposal_probability_ppm: SCALE,
+            proposal_probability_ppm: probability,
             vote_probability_ppm: SCALE,
             analysis_horizon_slots: 10000,
             min_awake: (3 * f).max(1),
@@ -386,6 +390,60 @@ fn lotteries_bind_tag_identity_slot_domain_and_exact_integer_thresholds() {
     params.epsilon_ppm = 400_000;
     params.min_awake = 1_000_000;
     assert!(params.validate_for(1_000_000, 1, 0).is_ok());
+}
+
+#[test]
+fn sampled_proposers_keep_full_voting_and_contiguous_confirmation() {
+    let mut net = Network::with_proposal_probability(10, 1, 64, SCALE / 2);
+    let mut sampled_slot = false;
+    for slot in 2..=8 {
+        net.round(slot);
+        let builds = net.effects.iter().filter(|(_, effect)| {
+            matches!(effect, Effect::Build { slot: built_slot, .. } if *built_slot == slot)
+        }).count();
+        sampled_slot |= builds < 10;
+        let voters = net
+            .effects
+            .iter()
+            .filter_map(|(_, effect)| match effect {
+                Effect::Broadcast(Payload::Vote(vote)) if vote.slot == slot => Some(vote.sender),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(voters.len(), 10);
+        let confirmed = net.replicas[0].finalized_head();
+        assert!(
+            net.replicas
+                .iter()
+                .all(|replica| replica.finalized_head() == confirmed)
+        );
+    }
+    assert!(
+        sampled_slot,
+        "the lottery must actually omit some proposals"
+    );
+    assert_ne!(net.replicas[0].finalized_head(), net.genesis);
+}
+
+#[test]
+fn sampled_proposers_validate_leader_gaps_without_relaxing_voter_budget() {
+    let mut params = Network::new(4, 1, 64).params;
+    params.delta_ms = 2000;
+    params.proposal_probability_ppm = (5 * SCALE).div_ceil(21);
+    params.min_awake = 20;
+    params.analysis_horizon_slots = 1_000_000;
+    assert!(params.validate_for(21, 1, 1).is_ok());
+    assert_eq!(params.fast_quorum(21), 17);
+    assert_eq!(params.boundary(2), Some(9000));
+
+    params.vote_probability_ppm = 500_000;
+    assert!(params.validate_for(21, 1, 1).is_err());
+    params.vote_probability_ppm = SCALE;
+    params.min_awake = 4;
+    assert!(params.validate_for(21, 1, 1).is_err());
+    params.min_awake = 20;
+    params.proposal_probability_ppm = 1;
+    assert!(params.validate_for(21, 1, 1).is_err());
 }
 
 #[test]

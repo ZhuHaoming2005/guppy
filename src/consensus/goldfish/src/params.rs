@@ -136,8 +136,8 @@ impl Params {
             return Err(invalid());
         }
         // This is a genesis model declaration, never a runtime participation measurement.
-        if (self.proposal_probability_ppm != SCALE || self.vote_probability_ppm != SCALE)
-            && !self.sampling_budget_satisfied()
+        if (self.vote_probability_ppm != SCALE && !self.sampling_budget_satisfied())
+            || (self.proposal_probability_ppm != SCALE && !self.proposal_gap_budget_satisfied(f))
         {
             return Err(invalid());
         }
@@ -189,12 +189,28 @@ impl Params {
     #[allow(clippy::cast_precision_loss)]
     fn sampling_budget_satisfied(&self) -> bool {
         let epsilon = f64::from(self.epsilon_ppm) / f64::from(SCALE);
-        let probability = f64::from(self.proposal_probability_ppm.min(self.vote_probability_ppm))
-            / f64::from(SCALE);
+        let probability = f64::from(self.vote_probability_ppm) / f64::from(SCALE);
         let required = 3.0
             * ((6.0 * self.analysis_horizon_slots as f64).ln()
                 + self.confirmation_depth as f64 * std::f64::consts::LN_2);
         epsilon * epsilon * f64::from(self.min_awake) * probability >= required
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn proposal_gap_budget_satisfied(&self, f: u32) -> bool {
+        // In the fixed-fault model, independent uniform proposer lotteries give
+        // an honest minimum ticket with probability at least
+        // (1 - f / m) * (1 - (1 - p_b)^m), for m >= min_awake.
+        // Empty slots count as failures. Bound every depth-sized leader gap
+        // over the declared horizon, rather than requiring a proposer majority
+        // in every slot. Voting still has its own committee-count budget.
+        let probability = f64::from(self.proposal_probability_ppm) / f64::from(SCALE);
+        let no_proposal = (f64::from(self.min_awake) * (-probability).ln_1p()).exp();
+        let fault_fraction = f64::from(f) / f64::from(self.min_awake);
+        let no_honest_leader = no_proposal + fault_fraction * (1.0 - no_proposal);
+        (self.analysis_horizon_slots as f64).ln()
+            + self.confirmation_depth as f64 * (no_honest_leader.ln() + std::f64::consts::LN_2)
+            <= 0.0
     }
 
     /// Exact comparison y <= probability * 2^256, with probabilities in ppm.
