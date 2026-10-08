@@ -178,7 +178,7 @@ node identity. Human genesis selects protocol 7 and these protocol-owned fields:
 
 ```json
 {
-  "delta_ms": "500",
+  "delta_ms": "1000",
   "confirmation_depth": "64",
   "schedule_origin_unix_ms": "1",
   "threshold_public_keys": "<hex public commitment from the key setup>"
@@ -187,11 +187,11 @@ node identity. Human genesis selects protocol 7 and these protocol-owned fields:
 
 All nodes use the same origin, delta and genesis. Their node configurations need
 the normal `[absolute_timing]` report and monitor interval, just as other absolute
-scheduler protocols do. At delta=500, the report must declare network/local-path
-bounds no larger than 247 ms, clock error no larger than 1 ms, and uncertainty
+scheduler protocols do. At delta=1000, the report must declare network/local-path
+bounds no larger than 497 ms, clock error no larger than 1 ms, and uncertainty
 plus timer resolution no larger than 1 ms. Refresh its observation and expiry.
 The protocol-owned `experiment.json` supplies the common demo and performance
-scripts with a four-node `f=1, s=1` preset, delta=500 ms, depth=64, origin=1,
+scripts with a four-node `f=1, s=1` preset, delta=1000 ms, depth=64, origin=1,
 Q=3 identity key setup, and a fresh timing declaration. It declares 100 ms
 network/local processing bounds and 1 ms clock error/resolution. These are local
 experiment assumptions, not measured guarantees. Performance committees use
@@ -255,7 +255,7 @@ sleep/wake catch-up, readiness only after odd-slot entry, rejection of wake with
 an invalid timing report, consensus-console messages and lifecycle output, and client
 receipt acceptance. The single awake member in
 the first cluster progresses below Q through the depth rule.
-An additional four-member Debug case uses the demo's delta=500 ms and depth=64,
+An additional four-member Debug case uses delta=500 ms and depth=64,
 leaves all console pipes unread, verifies two signed transfers with matching
 receipts while output is blocked, then resumes readers and verifies a third.
 Logging unit tests check independent filters and append-only file output. An adapter

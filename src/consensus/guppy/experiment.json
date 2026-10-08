@@ -6,7 +6,7 @@
   "sleep_bound_s": 1,
   "committee": { "faults": 2, "sleeps": 1, "constant": 1 },
   "parameters": {
-    "delta_ms": "500",
+    "delta_ms": "1000",
     "confirmation_depth": "64",
     "schedule_origin_unix_ms": "1"
   },

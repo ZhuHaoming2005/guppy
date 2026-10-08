@@ -393,6 +393,7 @@ def genesis_document(
                 definition.name,
                 faults=definition.fault_bound_f,
                 sleeps=definition.sleep_bound_s,
+                node_count=len(identities),
             ),
         },
     )

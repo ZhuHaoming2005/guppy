@@ -10,7 +10,7 @@
     "constant": 1
   },
   "parameters": {
-    "delta_ms": "500",
+    "delta_ms": "1000",
     "confirmation_depth": "64",
     "schedule_origin_unix_ms": "1",
     "epsilon_ppm": "100000",
@@ -18,9 +18,8 @@
     "vote_probability_ppm": "1000000",
     "analysis_horizon_slots": "1000000",
     "min_awake": {
-      "source": "faults",
-      "multiply": 3,
-      "add": 1,
+      "source": "node_count",
+      "subtract": ["sleeps"],
       "decimal": true
     }
   },

@@ -407,6 +407,7 @@ def prepare_case(
                 protocol,
                 faults=faults,
                 sleeps=sleeps if definition.sleepy else 0,
+                node_count=node_count,
             ),
         },
     )

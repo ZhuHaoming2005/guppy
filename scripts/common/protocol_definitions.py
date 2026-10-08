@@ -72,7 +72,7 @@ PROTOCOLS = discover_protocols()
 def _parameter(specification: Any, inputs: dict[str, Any]) -> Any:
     if not isinstance(specification, dict):
         return specification
-    allowed = {"source", "multiply", "add", "add_sources", "subtract", "ceil_divide", "minimum", "decimal"}
+    allowed = {"source", "multiply", "add", "add_sources", "subtract", "ceil_divide", "minimum", "maximum", "decimal"}
     if set(specification) - allowed:
         raise ValueError("unknown experiment parameter operation")
     value = inputs[specification["source"]]
@@ -82,26 +82,34 @@ def _parameter(specification: Any, inputs: dict[str, Any]) -> Any:
     value += sum(inputs[source] for source in specification.get("add_sources", []))
     value -= sum(inputs[source] for source in specification.get("subtract", []))
     divisor = specification.get("ceil_divide", 1)
+    if isinstance(divisor, str):
+        divisor = inputs[divisor]
     if type(divisor) is not int or divisor <= 0:
         raise ValueError("experiment divisor must be a positive integer")
     value = -(-value // divisor)
     value = max(value, specification.get("minimum", value))
+    value = min(value, specification.get("maximum", value))
     if value < 0:
         raise ValueError("experiment parameter is negative")
     return str(value) if specification.get("decimal", False) else value
 
 
 def protocol_parameters(
-    name: str, *, faults: int = 1, sleeps: int = 0,
+    name: str, *, faults: int = 1, sleeps: int = 0, node_count: int | None = None,
 ) -> dict[str, Any]:
     definition = PROTOCOLS.get(name)
     if definition is None:
         raise ValueError(f"unknown protocol {name!r}")
     if definition.preset is None:
         raise ValueError(f"protocol {name!r} has no experiment parameter generator")
+    minimum_nodes = definition.committee(faults, sleeps)
+    if node_count is None:
+        node_count = minimum_nodes
+    if type(node_count) is not int or node_count < max(1, minimum_nodes):
+        raise ValueError("node_count must meet the protocol committee minimum")
     inputs = {
         "faults": faults, "sleeps": sleeps if definition.sleepy else 0,
-        "node_count": definition.committee(faults, sleeps),
+        "node_count": node_count,
     }
     for key, specification in definition.preset.get("derived", {}).items():
         if key in inputs:

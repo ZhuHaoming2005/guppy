@@ -142,7 +142,7 @@ Example for `n=5, f=1, s=1` (fast threshold 4, BLS setup threshold 2):
 
 ```json
 {
-  "delta_ms": "500",
+  "delta_ms": "1000",
   "confirmation_depth": "64",
   "schedule_origin_unix_ms": "1",
   "epsilon_ppm": "100000",
@@ -154,9 +154,11 @@ Example for `n=5, f=1, s=1` (fast threshold 4, BLS setup threshold 2):
 }
 ```
 
-The protocol-owned experiment preset selects `n=3f+s+1`, `min_awake=3f+1`
-and full participation in both lotteries. This committee recipe is a convenient
-experiment envelope for epsilon=0.1, not a protocol quorum formula.
+The protocol-owned experiment preset uses `delta_ms=1000`, a minimum committee
+of `n=3f+s+1`, `min_awake=n-s`, full voter participation and proposer probability
+one (`1000000` ppm). For `n=21,f=1,s=1`, `min_awake=20` and the fast threshold
+remains 17.
+The awake bound is an assumed model envelope, not measured participation.
 The generic demo/performance scripts discover it through the registry:
 
 ```text

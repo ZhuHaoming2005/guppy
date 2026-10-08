@@ -51,7 +51,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual((definition.protocol_id, definition.node_count), (7, 4))
         self.assertEqual(definition.committee(2, 3), 8)
         self.assertEqual(protocols.protocol_parameters("guppy"), {
-            "delta_ms": "500", "confirmation_depth": "64", "schedule_origin_unix_ms": "1",
+            "delta_ms": "1000", "confirmation_depth": "64", "schedule_origin_unix_ms": "1",
         })
         for nodes, faults, expected in ((3, 1, 3), (4, 1, 3), (5, 1, 4), (8, 2, 6)):
             with self.subTest(nodes=nodes, faults=faults):
@@ -64,6 +64,23 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(report["max_clock_error_ms"], 1)
         self.assertEqual(report["max_network_delay_ms"], 100)
         self.assertEqual(report["max_local_path_delay_ms"], 100)
+
+    def test_goldfish_preset_uses_full_proposal_and_vote_participation(self) -> None:
+        for nodes, faults, sleeps, expected in (
+            (1, 0, 0, "1000000"), (4, 1, 0, "1000000"),
+            (5, 1, 1, "1000000"), (21, 1, 1, "1000000"),
+            (100, 1, 1, "1000000"),
+        ):
+            with self.subTest(nodes=nodes):
+                parameters = protocols.protocol_parameters(
+                    "goldfish", faults=faults, sleeps=sleeps, node_count=nodes,
+                )
+                self.assertEqual(parameters["delta_ms"], "1000")
+                self.assertEqual(parameters["proposal_probability_ppm"], expected)
+                self.assertEqual(parameters["vote_probability_ppm"], "1000000")
+                self.assertEqual(parameters["min_awake"], str(nodes - sleeps))
+        with self.assertRaisesRegex(ValueError, "committee minimum"):
+            protocols.protocol_parameters("goldfish", faults=1, sleeps=1, node_count=4)
 
     def test_threshold_setup_uses_actual_members_and_installs_each_share(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
