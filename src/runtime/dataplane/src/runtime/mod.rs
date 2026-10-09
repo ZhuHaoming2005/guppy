@@ -1121,6 +1121,20 @@ impl ValidatorRuntime {
         .context("lifecycle worker failed")?
     }
 
+    /// Stops the host and workers without querying the final runtime snapshot.
+    /// # Errors
+    /// Returns errors if the shutdown lifecycle operation cannot complete.
+    pub async fn shutdown(&self) -> Result<()> {
+        let transition = Arc::clone(&self.lifecycle_transition).lock_owned().await;
+        let runtime = self.clone_for_lifecycle_work();
+        tokio::spawn(async move {
+            let _transition = transition;
+            runtime.apply_shutdown().await
+        })
+        .await
+        .context("shutdown lifecycle worker failed")?
+    }
+
     /// True while an absolute-scheduler runtime waits with voting suspended.
     #[must_use]
     pub fn timing_suspended(&self) -> bool {
@@ -1366,18 +1380,21 @@ impl ValidatorRuntime {
                     bail!("validator runtime was fail-stopped while consensus was starting");
                 }
             }
-            Lifecycle::ShuttingDown => {
-                self.coordinator.set_lifecycle(Lifecycle::ShuttingDown);
-                self.coordinator.ledger.stop_storage_retries();
-                if let Some(consensus) = self.replace_consensus(None) {
-                    notify_lifecycle_before_stop(&consensus, 4).await;
-                    consensus.stop().await;
-                }
-                self.coordinator.advance_generation().await?;
-            }
+            Lifecycle::ShuttingDown => self.apply_shutdown().await?,
             Lifecycle::Recovering => bail!("RECOVERING is host-selected"),
         }
         self.snapshot().await
+    }
+
+    async fn apply_shutdown(&self) -> Result<()> {
+        self.coordinator.set_lifecycle(Lifecycle::ShuttingDown);
+        self.coordinator.ledger.stop_storage_retries();
+        if let Some(consensus) = self.replace_consensus(None) {
+            notify_lifecycle_before_stop(&consensus, 4).await;
+            consensus.stop().await;
+        }
+        self.coordinator.advance_generation().await?;
+        Ok(())
     }
 }
 
@@ -2056,6 +2073,9 @@ async fn submit_event_with_backpressure_registered(
         };
         match result {
             Ok(disposition) => return Ok(disposition),
+            Err(HostError::IngressBackpressured) if local => {
+                capacity_changed.await;
+            }
             Err(
                 HostError::Backpressured { .. }
                 | HostError::PendingBackpressured { .. }

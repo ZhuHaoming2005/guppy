@@ -255,6 +255,145 @@ fn object(block: &ExecutedBlock) -> AvailableObject {
 }
 
 #[tokio::test]
+async fn local_ingress_retries_pressure_and_preserves_generation() {
+    struct PressuredIngress(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl ConsensusEngine for PressuredIngress {
+        fn on_event_with_admission(
+            &mut self,
+            event: EngineEvent,
+            admit: &mut dyn FnMut(&EngineTransition, &[WorkAuthorization]) -> bool,
+        ) -> Result<Option<EngineTransition>, EngineError> {
+            let transition = self.on_event(event)?;
+            Ok(admit(&transition, &[]).then_some(transition))
+        }
+
+        fn on_event(&mut self, _event: EngineEvent) -> Result<EngineTransition, EngineError> {
+            if self.0.fetch_add(1, Ordering::Relaxed) < 2 {
+                return Err(EngineError::IngressBackpressured);
+            }
+            Ok(EngineTransition::empty())
+        }
+
+        fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
+            Vec::new()
+        }
+    }
+
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let running = test_host(Box::new(PressuredIngress(Arc::clone(&attempts))));
+    let body = EngineEventBody::TransactionAvailable {
+        tx_id: TxId([1; 32]),
+    };
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            submit_local_with_backpressure(
+                &running.handle,
+                external_event(STARTUP_GENERATION, body.clone()),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        EventDisposition::Applied
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        submit_local_with_backpressure(
+            &running.handle,
+            external_event(STARTUP_GENERATION + 1, body),
+        )
+        .await
+        .unwrap(),
+        EventDisposition::StaleGeneration
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    running.handle.shutdown().await.unwrap();
+    assert!(
+        submit_local_with_backpressure(
+            &running.handle,
+            external_event(
+                STARTUP_GENERATION,
+                EngineEventBody::TransactionAvailable {
+                    tx_id: TxId([1; 32])
+                }
+            ),
+        )
+        .await
+        .is_err()
+    );
+    running.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cached_block_lookup_waits_for_queue_capacity_and_preserves_generation() {
+    let genesis = retained_genesis();
+    let (_directory, mut coordinator) = coordinator_for(&genesis);
+    let block = empty_chain(&genesis, 1).pop().unwrap();
+    let block_id = block.block_id();
+    let bytes = block.canonical_block_bytes();
+    coordinator
+        .import_block_content(
+            STARTUP_GENERATION,
+            SyncObjectSelector::Block { block_id },
+            vec![object(&block)],
+        )
+        .await
+        .unwrap();
+    let owner = coordinator.sender.clone();
+    for generation in [STARTUP_GENERATION, STARTUP_GENERATION + 1] {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender
+            .try_send(CoordinatorCommand::ReleaseContent {
+                lifecycle_generation: STARTUP_GENERATION,
+                leased_refs: Vec::new(),
+            })
+            .unwrap();
+        coordinator.sender = sender;
+        let lookup = coordinator.cached_block_content(generation, block_id);
+        tokio::pin!(lookup);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut lookup)
+                .await
+                .is_err(),
+            "a full coordinator queue must wait rather than fail validation"
+        );
+        let relay = tokio::spawn({
+            let owner = owner.clone();
+            async move {
+                for _ in 0..2 {
+                    owner.send(receiver.recv().await.unwrap()).await.unwrap();
+                }
+            }
+        });
+        let cached = tokio::time::timeout(Duration::from_secs(1), lookup)
+            .await
+            .unwrap();
+        if generation == STARTUP_GENERATION {
+            assert_eq!(cached.unwrap().as_deref(), Some(bytes.as_ref()));
+        } else {
+            assert_eq!(
+                cached.unwrap_err().to_string(),
+                "stale lifecycle generation"
+            );
+        }
+        relay.await.unwrap();
+    }
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    drop(receiver);
+    coordinator.sender = sender;
+    assert_eq!(
+        coordinator
+            .cached_block_content(STARTUP_GENERATION, block_id)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "data-plane coordinator is closed"
+    );
+}
+
+#[tokio::test]
 async fn malformed_peer_protocol_object_is_rejected_before_cache_admission() {
     let genesis = retained_genesis();
     let (_directory, coordinator) = coordinator_for(&genesis);
@@ -1065,6 +1204,106 @@ async fn cached_sync_ancestry_excludes_the_stop_even_when_it_is_the_head() {
                 .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn shutdown_completes_before_a_busy_or_timed_out_snapshot_query() {
+    let genesis = Arc::new(retained_genesis());
+    let (_directory, coordinator) = coordinator_for(&genesis);
+    let resources = test_resources();
+    let p2p = P2pHandle::new(&genesis, &resources).unwrap();
+    let running = test_host(Box::new(RecoveryFlagEngine {
+        complete: Arc::new(AtomicBool::new(true)),
+        events: Arc::new(Mutex::new(Vec::new())),
+    }));
+    let consensus = Arc::new(ConsensusRuntime {
+        host: running.handle,
+        host_abort: running.task.abort_handle(),
+        lifecycle_generation: STARTUP_GENERATION,
+        lifecycle_active: Arc::new(Mutex::new(true)),
+        failed: Arc::new(AtomicBool::new(false)),
+        tasks: Mutex::new(Vec::new()),
+        stop_lock: tokio::sync::Mutex::new(()),
+    });
+    let mut runtime = ValidatorRuntime {
+        coordinator,
+        _storage_retry_lifecycle: None,
+        assembly: ConsensusAssembly {
+            protocol: ProtocolBindings {
+                factory: consensus_registry::create_protocol_factory(NodeId(1), (*genesis).clone())
+                    .unwrap()
+                    .into(),
+                absolute_scheduler_contract: consensus_registry::absolute_scheduler_contract(
+                    &genesis,
+                )
+                .unwrap(),
+            },
+            node_id: NodeId(1),
+            boot_id: BootId([7; 32]),
+            mode: test_mode(),
+            genesis_hash: crypto::genesis_hash(&genesis.genesis).unwrap(),
+            genesis,
+            signing_key: Arc::new(crypto::Ed25519KeyPair::from_seed([7; 32]).unwrap()),
+            agreement_secret: Arc::new(crypto::X25519Secret::from_bytes([8; 32])),
+            resources,
+            protocol_state_journal: Arc::new(DisabledProtocolStateJournal),
+            absolute_timing: None,
+            #[cfg(feature = "benchmark")]
+            performance_metrics: Arc::new(PerformanceMetrics::default()),
+            p2p: p2p.clone(),
+        },
+        p2p,
+        consensus: Arc::new(RwLock::new(Some(Arc::clone(&consensus)))),
+        consensus_changed: Arc::new(tokio::sync::Notify::new()),
+        lifecycle_transition: Arc::new(tokio::sync::Mutex::new(())),
+        fatal: Arc::new(RuntimeFailure::new()),
+    };
+    let owner = runtime.coordinator.sender.clone();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    runtime.coordinator.sender = sender.clone();
+    let relay = tokio::spawn(async move {
+        let command = receiver.recv().await.unwrap();
+        assert!(matches!(
+            command,
+            CoordinatorCommand::AdvanceGeneration { .. }
+        ));
+        owner.send(command).await.unwrap();
+        receiver
+    });
+    tokio::time::timeout(Duration::from_secs(1), runtime.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut receiver = relay.await.unwrap();
+    assert!(runtime.consensus().is_none());
+    assert!(!*consensus.lifecycle_active.lock().unwrap());
+    assert_eq!(runtime.cached_health(), (Lifecycle::ShuttingDown, false));
+    sender
+        .try_send(CoordinatorCommand::ReleaseContent {
+            lifecycle_generation: STARTUP_GENERATION,
+            leased_refs: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        runtime.snapshot().await.unwrap_err().to_string(),
+        "data-plane coordinator is busy"
+    );
+    receiver.recv().await.unwrap();
+    assert!(
+        runtime
+            .snapshot()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot failed")
+    );
+    assert!(!runtime.has_failed());
+    drop(receiver);
+    assert!(
+        runtime.shutdown().await.is_err(),
+        "a closed coordinator still fails shutdown"
+    );
+    let _ = running.task.await;
 }
 
 #[tokio::test]

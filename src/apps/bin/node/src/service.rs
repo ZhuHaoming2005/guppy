@@ -140,7 +140,7 @@ impl DataPlaneService {
                 if let Some(task) = &timing_monitor {
                     task.abort();
                 }
-                let _ = runtime.transition(Lifecycle::ShuttingDown).await;
+                let _ = runtime.shutdown().await;
                 return Err(error);
             }
         };
@@ -204,7 +204,7 @@ impl DataPlaneService {
 
     pub(crate) async fn shutdown(&self) {
         if let Err(error) = self.shutdown_runtime().await {
-            tracing::error!(%error, "validator runtime did not shut down cleanly");
+            tracing::error!(%error, "validator shutdown or final snapshot failed");
         }
     }
 
@@ -217,30 +217,23 @@ impl DataPlaneService {
         // if the HTTP request or process-signal waiter is cancelled.
         tokio::spawn(async move {
             let _shutdown = shutdown_guard;
-            if *shutdown.borrow() {
-                return tokio::time::timeout(SHUTDOWN_SNAPSHOT_TIMEOUT, runtime.snapshot())
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("timed out reading the stopped runtime snapshot")
-                    })?;
+            if !*shutdown.borrow() {
+                let result = match tokio::time::timeout_at(deadline, runtime.shutdown()).await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "runtime shutdown exceeded the {SERVICE_SHUTDOWN_TIMEOUT:?} deadline"
+                    )),
+                };
+                if result.is_err() {
+                    runtime.fail_stop();
+                }
+                shutdown.send_replace(true);
+                result?;
             }
-
-            let result = match tokio::time::timeout_at(
-                deadline,
-                runtime.transition(Lifecycle::ShuttingDown),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::anyhow!(
-                    "runtime shutdown exceeded the {SERVICE_SHUTDOWN_TIMEOUT:?} deadline"
-                )),
-            };
-            if result.is_err() {
-                runtime.fail_stop();
-            }
-            shutdown.send_replace(true);
-            result
+            // Teardown has completed; a diagnostic query cannot make it fail-stop.
+            tokio::time::timeout(SHUTDOWN_SNAPSHOT_TIMEOUT, runtime.snapshot())
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out reading the stopped runtime snapshot"))?
         })
         .await
         .map_err(|error| anyhow::anyhow!("join service shutdown: {error}"))?

@@ -187,7 +187,8 @@ impl CoordinatorHandle {
         lifecycle_generation: u64,
         block_id: BlockId,
     ) -> Result<Option<Arc<[u8]>>> {
-        self.call_async(true, |reply| CoordinatorCommand::CachedBlockContent {
+        // Validation must wait for queue capacity instead of failing the worker.
+        self.call_async(false, |reply| CoordinatorCommand::CachedBlockContent {
             lifecycle_generation,
             block_id,
             reply,
