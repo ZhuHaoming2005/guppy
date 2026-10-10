@@ -8,8 +8,8 @@ transport, a batch ledger, a node, a client and local experiment scripts.
 
 | Protocol | Specification | Sleep and confirmation |
 |---|---|---|
-| Guppy | [Pseudocode](docs/consensus/guppy.md), paper Algorithms 3–4 | Retains engine and inbox; wakes at odd-slot boundaries; quorum `ceil((n + f + 1) / 2)` |
-| Goldfish | [Pseudocode](docs/consensus/goldfish.md), original Algorithms 1–4, §5 and Appendix E | Previous-slot signed votes with resolved ancestry; equivocal voters have zero support; retains engine and inbox; DREAMY reception and forwarding continue until Confirm; fast threshold `ceil(n * (3/4 + epsilon/2) * p_v)` |
+| Guppy | [Pseudocode](docs/consensus/guppy.md), paper Algorithms 3–4 | Odd-slot wake; quorum `ceil((n + f + 1) / 2)` |
+| Goldfish | [Pseudocode](docs/consensus/goldfish.md), original Algorithms 1–4, §5 and Appendix E | DREAMY reception/forwarding until Confirm; fast threshold `ceil(n * (3/4 + epsilon/2) * p_v)` |
 
 Both protocols require their declared synchrony and participation assumptions.
 Local confirmation and client receipt acceptance are separate checks. Neither
@@ -48,23 +48,15 @@ python scripts/performance_benchmark.py --protocol guppy --mode debug
 ```
 
 Select `goldfish` for the other protocol; benchmark `--protocol all` runs both.
-Local and AWS benchmarks use `--block-sizes` with the shared default
-`100 500 1000`; explicit lists preserve the supplied order.
-Use each script's `--help` for committee sizes, timing, output and workload options.
-Performance scripts default to `--mode performance`; `--mode debug` rebuilds
-with diagnostics and records the mode in results. With `--skip-build`, supply
-a binary compiled with the selected feature above.
-Scripts verify both the selected mode and the compiled measurement endpoint
-before preparing cases. CSV results retain the mode, including aggregates.
+Local and AWS benchmarks default to block capacities `100 500 1000`, preserving
+explicit list order. Use `--help` for committee, timing, output and workload options.
+Benchmarks default to `--mode performance`; `--mode debug` rebuilds with diagnostics.
+The selected mode and measurement endpoint are checked before case preparation and
+recorded in results. `--skip-build` requires a binary with the selected feature.
 Benchmark `--resume <output>` requires matching arguments, effective batch sizes,
 Genesis limits and node binary hash; incomplete configuration records are rejected.
-For a single-AZ AWS experiment with five validators and a separate controller,
-see the [AWS experiment workflow](docs/experiments/aws.md). The controller reuses
-the same load and measurement code. `experiment` builds before creating the
-fleet, deploys, submits a controller systemd job, collects a packed archive and
-requests EC2 termination on success. Failed or detached experiments retain the fleet.
-`run --detach`, `status` and `collect` support reconnecting without rerunning
-cases; these separately managed runs require explicit EC2 termination.
+The [AWS workflow](docs/experiments/aws.md) covers fleet setup, pilot/formal runs,
+detached jobs, collection, recovery and termination using the same measurement code.
 `--force` replaces an existing demo run directory. Keep experiment outputs separate
 from ledger data you need to preserve. Process cleanup uses Windows process handles,
 Linux pidfds, or macOS 15+ libproc audit-token signaling.
@@ -112,12 +104,17 @@ Timing reports declare bounds; they do not measure cross-node synchronization.
 | `scripts/` | Demo and performance orchestration |
 | `tests/fixtures/` | Canonical configuration, genesis and transaction inputs |
 
-The registry is the only production component importing concrete protocols.
-Runtime code uses opaque protocol contracts. Read the
-[consensus guide](src/consensus/README.md), [runtime guide](src/runtime/README.md),
-[Guppy implementation notes](src/consensus/guppy/README.md), and
-[Goldfish implementation notes](src/consensus/goldfish/README.md) for ownership,
-timing and evidence boundaries.
+The registry alone imports concrete protocols; runtime uses opaque contracts.
+Detailed guides:
+
+| Topic | Document |
+|---|---|
+| Protocol ABI, registry features and extension steps | [Consensus integration](src/consensus/README.md) |
+| Scheduling, backpressure, transport, state and snapshots | [Runtime ownership](src/runtime/README.md) |
+| Guppy rules, timing, configuration and tests | [Guppy implementation](src/consensus/guppy/README.md) |
+| Goldfish rules, proposal validation and configuration | [Goldfish implementation](src/consensus/goldfish/README.md) |
+| Filters, outputs and diagnostic loss limits | [Logging](src/apps/logging/README.md) |
+| AWS commands and measurement validity | [AWS experiments](docs/experiments/aws.md) |
 
 ## Verification
 

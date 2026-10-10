@@ -1,149 +1,109 @@
 # Consensus integration guide
 
-`src/consensus/` is GUPPY's concrete-protocol extension boundary. Runtime code
-uses `consensus-api`; applications select registered engines or verifiers only
-through `consensus-registry`. Neither layer decodes protocol-private data.
+Runtime code uses `consensus-api`; applications select engines and verifiers
+through `consensus-registry`, the sole concrete-protocol selector. Neither
+runtime nor applications decode protocol-private data.
 
 | Path | Package | Responsibility |
 |---|---|---|
-| `api/` | `consensus-api` | Events, actions, descriptors, codecs, factories, verifier contracts |
-| `registry/` | `consensus-registry` | Sole `ProtocolId -> ProtocolRegistration` selector |
-| `<protocol>/` | `consensus-<protocol>` | Protocol engine, codec and verifier |
+| `api/` | `consensus-api` | Events, actions, descriptors, codecs, factories and verifier contracts |
+| `registry/` | `consensus-registry` | `ProtocolId -> ProtocolRegistration` selection |
+| `guppy/`, `goldfish/` | `consensus-<name>` | Protocol engine, codec, configuration, verifier and tests |
 
-The workspace glob `src/consensus/*` discovers protocol crates. The registry
-has no default protocol; node and client expose only the aggregate
-`all-protocols` and `all-verifiers` features.
-
-The [pseudocode](../../docs/consensus/) defines protocol behavior; Rust traits
-define the host ABI, and [manifests](../../manifests/) freeze public catalogs.
+[Pseudocode](../../docs/consensus/) defines protocol behavior, Rust traits define
+the host ABI, and [manifests](../../manifests/) freeze public catalogs. Protocol
+details belong in the [Guppy](guppy/README.md) and [Goldfish](goldfish/README.md)
+guides; scheduling and storage belong in the [runtime guide](../runtime/README.md).
 
 ## Host ABI
 
-`ConsensusEngine::on_event_with_admission` is transactional: an error leaves
-state unchanged; success returns optional restart projection data, canonical
-attachments, and protocol-independent action intents.
-The admission callback also receives the candidate's complete active work
-authorizations. The host indexes these authorizations and pending SYNC actions,
-discounts revoked tickets when reserving capacity, and retires them only after
-admission succeeds. Publication and completion checks reuse the admitted index;
-rejected candidates leave existing requests and authorizations intact.
+Engines are deterministic, host-neutral event-to-action machines. They request
+`SEND`, `TIMER`, `SYNC`, `LOCAL_WORK` or `DELIVERY` and wait for the exact completion.
+`ConsensusEngine::on_event_with_admission` is transactional: errors and rejected
+admission leave the candidate unapplied; success publishes canonical attachments,
+action intents and optional restart projection data.
 
-Engines are deterministic and host-neutral. They request `SEND`, `TIMER`,
-`SYNC`, `LOCAL_WORK`, or `DELIVERY`, then wait for the exact completion event.
-Asynchronous work is bound to its action and lifecycle generation; recovery
-also binds its session and request digest. Stale completions are no-ops.
-`consensus-api` shares regular-block references, canonical absolute timer scopes
-and the four-SYNC per-turn publication budget. Timer construction and publication
-helpers require `engine-support`; verifier-only builds omit them.
-Retry adapters select at most four oldest-due requests before sorting the batch;
-remaining dependencies stay retained for subsequent turns.
+Admission includes the candidate's complete active work authorizations. The host
+indexes them and pending SYNC actions, discounts revoked tickets for capacity,
+and retires them only after successful admission. Async work binds action ID,
+lifecycle generation and `WorkAuthorization { class, subject, authorization_digest }`
+as applicable;
+recovery also binds session and request digest. Stale completions are no-ops.
+SYNC publication is limited to four requests per turn; retries select the oldest
+due requests while retaining remaining dependencies.
 
-Generic host work uses
-`WorkAuthorization { class, subject, authorization_digest }`. Snapshot work is
-named `ExportSnapshot` / `SnapshotExported` and `InstallSnapshot` /
-`SnapshotInstalled`; protocol certificates and view-change fields stay private
-to the engine. The descriptor's `execution_snapshots` flag enables public
-account snapshots and historical state retention; protocols that do not use
-them leave it disabled. Add a host operation only when several protocols need it.
+Absolute engines receive host-supplied arrival and observation times through
+`EngineEventTiming`. Arrival time survives queueing and retries; registered input
+holds the closed ingress prefix behind pending dispatch. Engines never read the
+wall clock. Guppy and Goldfish declare `preserves_engine_on_sleep`, retaining the
+same opened engine and queued traffic across sleep.
 
-`ProtocolCodec` owns live payload/proof descriptors, strict canonical decoding,
-authenticated projections, signer extraction, and public object references.
-`ProtocolRegistration` owns the static payload/proof specs reused by the codec;
-the codec applies genesis-derived bounds, genesis binds the complete catalogs
-by hash, and registry tests compare public fields with the frozen manifest.
+`ProtocolCodec` owns strict canonical decoding, payload/proof descriptors,
+authenticated projections, signer extraction and public object references.
+`ProtocolRegistration` supplies shared static specs; codecs apply genesis-derived
+bounds, genesis binds catalogs by hash, and registry tests compare manifests.
+Received messages undergo session authentication and payload-hash validation.
+Opaque Ed25519 capabilities bind the exact key, message ID and signature;
+`HashedProtocolPayload` binds the digest to immutable payload bytes. Bounded caches
+share exact successful checks; failures or unavailable cache capacity still verify
+inputs. Mutable eligibility and application validity remain outside these caches.
 
-Received messages use `validate_received_message` after session authentication
-and the actual payload-hash check. Ed25519 verification produces an opaque
-capability bound to the exact key, message ID and signature.
-Protocol codecs validate payloads and nested evidence after session authentication.
-`HashedProtocolPayload` binds the computed digest to borrowed immutable bytes;
-codecs return the authenticated message with interned canonical payload bytes.
-Payload and statement misses coordinate by exact cache key within fixed bounds.
-Failures, eviction, poisoning and saturated coordination still verify inputs;
-dynamic engine eligibility and application validity remain outside these caches.
+Snapshot operations use generic `ExportSnapshot` / `SnapshotExported` and
+`InstallSnapshot` / `SnapshotInstalled` names. The descriptor's
+`execution_snapshots` flag controls public account snapshots and historical-state
+retention. `RestartStateCodec` is optional; neither registered protocol restores
+private consensus state after process restart. Human JSON/TOML configuration is
+behind `human-config`; other layers handle bounded opaque bytes.
 
-Protocol-specific evidence caches and dependency validation are described in
-the [Goldfish authentication contract](goldfish/README.md#authentication-and-configuration).
+## Client acceptance
 
-Guppy and Goldfish verifier bundles use the shared `MatchingBlockReceiptPolicy`
-for adapter-only slot-block receipts. It binds the validated genesis domain,
-delivery ancestry and Ed25519 signatures, then requires `f+1` distinct matching
-signers. The SDK applies the same `validate_receipt_protocol_context` checks
-using the selected bundle's trusted semantics; crypto checks the transaction
-index against the delivered header's transaction count. Local confirmation
-remains distinct from client acceptance.
-Evidence validation retains the computed ancestry block IDs for borrowed
-delivery/receipt checks. Each receipt still checks its path digest, bindings,
-signature and protocol constraints. Retaining these IDs does not make structural
-validation authoritative or change the client native-proof policy.
-
-`RestartStateCodec` is an optional host surface; neither registered protocol
-restores private state after process restart. Human JSON/TOML projection is
-behind `human-config`. Outside the chosen protocol, configuration remains
-bounded opaque bytes.
-
+Both protocols have an empty native proof catalog and use
+`MatchingBlockReceiptPolicy`: `f+1` distinct matching post-finalization Ed25519
+receipts, bound to the trusted genesis domain and delivery ancestry. The SDK checks
+the selected bundle's protocol context; crypto checks the transaction index
+against the delivered header. Cached ancestry IDs do not replace receipt path,
+binding, signature or protocol checks. Local confirmation is separate from client
+acceptance.
 
 ## Build surfaces
 
-Protocol features separate `engine` and `human-config`. Registry dependencies
-disable defaults: `consensus-<name>` selects
-a full protocol, `verifier-only-<name>` its codec/verifier, and `all-protocols` /
-`all-verifiers` the corresponding aggregate.
+The registry defaults to no protocols and disables dependency defaults.
+`consensus-<name>` enables engine and human configuration;
+`verifier-only-<name>` enables only the codec/verifier. Applications expose the
+aggregate `all-protocols` / `all-verifiers` features. Timer/publication helpers
+require `engine-support` and are absent from verifier-only builds.
 
-Cargo unifies package features within one invocation. Workspace and
-`--all-features` builds therefore check aggregate compatibility, not an
-isolated verifier-only release artifact. Build release clients separately from
-node artifacts.
+Cargo unifies features within an invocation. Check verifier-only surfaces
+separately; workspace or all-feature checks do not establish that isolation:
 
 ```text
 cargo check -p guppy-node --no-default-features --locked --offline
 cargo check -p consensus-registry --no-default-features --features verifier-only-guppy --locked --offline
+cargo check -p consensus-registry --no-default-features --features verifier-only-goldfish --locked --offline
 cargo test -p consensus-registry --all-features --locked --offline
 ```
 
-Repeat the single-verifier check for every registered protocol. Protocol tests include codec validation.
-
 ## Add or remove a protocol
 
-1. Add `docs/consensus/<name>.md` and one unused non-zero `ProtocolId`; name and
-   ID are the complete identity.
-2. Create `src/consensus/<name>/` as `consensus-<name>`. Keep parameters,
-   semantics, payloads, proofs, codec, engine, verifier, and tests inside it.
-3. Export one static `REGISTRATION`; define payload/proof specs once and reuse
-   them in the registration and codec.
+1. Add `docs/consensus/<name>.md` and an unused non-zero `ProtocolId`.
+2. Create `src/consensus/<name>/` as `consensus-<name>` with its parameters,
+   semantics, payloads, proofs, codec, engine, verifier and tests. The workspace
+   glob discovers the crate.
+3. Export one static `REGISTRATION`, reusing its payload/proof specs in the codec.
 4. Add `manifests/<name>.json` conforming to `manifests/schema.json`.
-5. Add the registry dependency, full/verifier-only features, aggregate feature
-   entries, and one feature-gated `REGISTRATIONS` item.
-6. Add an optional `experiment.json` preset to the protocol directory and export
-   it through `REGISTRATION.experiment_json` with `human-config`. Generic demo
-   and performance tools discover these presets through registry dependencies;
-   `guppy-node --protocol-catalog` reports exactly the compiled set. Presets
-   construct human inputs; the protocol's parser and factory validate them.
-   Absolute schedulers also provide an `absolute_timing` declaration in the
-   preset; shared setup stamps it and enables the node timing monitor. Key
-   setup evaluates `threshold_quorum` against the actual committee, including
-   integer ceiling division when needed. Optional `max_sleepers` bounds the
-   benchmark's sleep group independently of its measurement agreement count.
-7. Add protocol-owned unit, codec, evidence, and simulation regressions; run
-   the composition and workspace checks.
+5. Add the registry dependency, full/verifier-only and aggregate feature entries,
+   and a feature-gated `REGISTRATIONS` item.
+6. Optionally expose an `experiment.json` preset through
+   `REGISTRATION.experiment_json` with `human-config`. Generic scripts discover
+   presets and `guppy-node --protocol-catalog` reports the compiled set. Presets
+   construct inputs validated by the protocol parser/factory; absolute schedulers
+   declare timing bounds. Key setup evaluates `threshold_quorum` against the
+   actual committee, including ceiling division.
+7. Add protocol, codec, evidence, simulation and composition regressions; run the
+   applicable [verification checks](../../README.md#verification).
 
-The host supports a fixed committee and a single-instance linear ledger with
-the declared receipt acceptance contract. A different host capability requires
-an explicit ABI design.
-
-Absolute engines can consume `EngineEventTiming` through
-`on_event_with_timing`: receipt time survives queueing, and observation time is
-supplied by the host rather than read by deterministic engines. The host also
-reports the closed ingress prefix, holding it behind registered inputs across
-mailbox queueing and backpressure retries. The default
-implementation preserves the existing untimed event contract. A factory may
-declare `preserves_engine_on_sleep` for protocols whose model retains live
-state and sleep traffic; Guppy and Goldfish use it. This suspends the same opened engine
-and does not create a durable restart projection.
-
-Do not add a node/client protocol feature, application match arm, generic
-configuration parser, or runtime payload decoder. Removal is the inverse;
-retain its pseudocode only when it remains an explicit research document.
-
-Reviews follow the [repository protocol and verification rules](../../AGENTS.md).
-Isolated verifier builds must omit `engine`, `human-config` and restart state.
+Do not add application match arms, runtime payload decoders, generic configuration
+parsers or per-protocol node/client features. The host supports a fixed committee
+and single-instance linear ledger; new shared capabilities require an explicit
+ABI design. Removal reverses these steps; keep pseudocode only for an
+explicit research document. Follow [AGENTS.md](../../AGENTS.md) for review rules.

@@ -1,318 +1,228 @@
 # Runtime ownership
 
-The registry supplies codecs and factories under the
+The runtime consumes codecs and factories through the
 [protocol-independent host ABI](../consensus/README.md#host-abi).
+[Run modes](../../README.md#run-modes) define storage and diagnostic policy.
+
+| Package | Owns |
+|---|---|
+| `state-tree` | Immutable state versions, Patricia nodes and collection leases |
+| `execution` | Deterministic proposal construction and block validation |
+| `store` | Ordered finalized batches, public objects and Default projection |
+| `dataplane` | Admission, speculative state, ledger and peer pipelines |
+| `runtime-host` | Action lanes, timers, lifecycle and work authorization |
+| `node-api` | Batch-first HTTP contract |
+| `runtime-transport` | Authenticated sessions, framing and SYNC |
 
 ## Scheduling and ownership
 
 The coordinator owns admission, speculative state and the finalized cursor.
-Proposal, validation and delivery capture immutable inputs asynchronously,
-compute on CPU workers, then check generation and authorization on completion.
-These workers also run Default state-index reads and writes; they never wait
-on coordinator or ledger queues. Snapshot/SYNC materialization uses bounded
-blocking work. SYNC completions register their logical delivery time before
-entering the host mailbox and retain that registration across capacity retries
-and caller cancellation. Timed engines cannot close an input prefix while a
-registered result still awaits dispatch. Other completion kinds keep their
-existing scheduling semantics.
+Proposal, validation and delivery capture immutable inputs, compute on CPU workers,
+then recheck generation, authorization and parent/cursor before installation.
+Workers never wait on coordinator or ledger queues. Admission has two preparation
+slots and a separate installation queue; eight priority commands yield to waiting
+admission. One delivery-proof preparation may overlap commit, with one ordered
+committer. Accepted finalizations finish through storage/coordinator completion
+even when their caller cancels.
 
-Admission has two bounded preparation slots using the existing ingress verification
-pool. Its installation queue is separate from consensus work; eight priority
-commands yield to a waiting admission command. Finalized-ID queries wait
-asynchronously, and sender nonces are read in a deduplicated batch before the
-owner rechecks the captured cursor. Delivery proof preparation overlaps the
-preceding commit through a one-slot queue; there remains one ordered committer.
+A complete protocol frame or final fragment registers its host/generation arrival
+before CPU work. Sidecar preparation and mailbox retries retain this registration;
+rejected/cancelled inputs release it. SYNC results likewise register logical
+delivery time before mailbox entry and retain it across retries/caller cancellation.
+Timed engines cannot close an ingress prefix ahead of registered pending dispatch.
 
-Accepted finalization tasks continue through storage response and coordinator
-completion even if the caller cancels its waiter. The optional restart-projection
-port serializes reloads and writes and orders actions after projection persistence.
-Guppy and Goldfish disable this port and retain their live engines through sleep;
-neither restores private state after process restart. Task ownership guarantees
-in-process cancellation handling, not crash consistency or durable action replay.
+Action spools break the cycle between broadcast admission and worker completion.
+Host references, live work and content leases bound reclamation/speculation.
+Lane dequeues, admitted host turns and released leases wake capacity retries;
+a 100 ms fallback covers raw lane consumers and engine-private pressure.
+Rolling back a reservation does not wake its own retry.
 
-SQLite has one writer. Default adds one query-only WAL connection, serviced by
-a separate bounded read lane. Every logical query pins all of its statements to
-one read transaction, closed before returning. Large responses retain their
-byte reservation until dropped. Debug/Performance use one process-local SQLite
-connection with fair priority/read scheduling. Oneshot responses let async
-callers wait without occupying blocking workers.
+Authentication, codec work and large outbound preparation share a node-wide CPU
+budget from `resources.runtime_workers` or available CPUs. With multiple workers,
+bulky jobs leave one slot for frames up to 16 KiB; one-worker budgets are supported.
+Each session awaits one frame at a time and running jobs retain permits through
+cancellation. Engines, timers and TLS I/O stay on Tokio. A receiver owns at most
+one background outbound preparation, allowing priority traffic to pass; receive
+cancellation preserves it, receiver drop aborts queued work, and graceful shutdown
+drains completed preparation in lane order.
 
-Finalization commits verified public protocol objects to the object table in
-the same transaction as the contiguous ledger batch. Finality records retain
-decision evidence and the finality bundle; earlier public-node attachments are
-stored separately, avoiding their duplication during receipt decoding.
-On-demand receipts reuse one block's validated finality evidence, while every
-lookup still reads the current compact ledger projection and signs its receipt.
-Sidecar preparation runs outside peer protocol dispatch, with four bounded jobs.
-Identical bytes share work within a generation/block ID; different bytes use separate
-slots until validated. Each job retains its ingress registration until completion;
-validation joins pending jobs for the block before checking content availability.
-Up to eight prepared blocks avoid repeated decoding and signature preparation;
-execution still checks the captured parent and resulting state root.
-Both optional caches share a byte budget derived from the genesis content bounds.
+The optional restart-projection port serializes reloads/writes before action
+publication. Guppy and Goldfish disable it and retain their live engine through
+sleep. These ownership rules handle in-process cancellation, without private crash
+recovery or durable action replay.
 
-After authentication and decoding, concurrent identical relay payloads share
-one admission attempt. Successful admissions suppress later copies with the same
-bytes and consensus position; earlier receipts, sidecars and directed messages
-bypass suppression. The cache retains at most `8n` payloads and
-`n * max_protocol_payload_bytes` bytes; failed admissions remain retryable.
-Debug reports `protocol_ingress_duplicates` by kind/slot with cumulative
-received, suppressed and logical byte counts at powers of two. Sum only
-`complete=true` segments, emitted on slot/capacity eviction or teardown.
-Performance allocates no counter entries.
+## Ledger and execution
 
-TLS writers run independently of the reader's codec work. Large protocol bodies
-and transaction results use the data/SYNC lane; small protocol/control messages
-retain their reserved lane. Bodies above 16 KiB and exact repeated non-priority
-protocol payloads of at least 1 KiB use `SessionFrame.fragment` (tag 14),
-interleaving chunks of at most `min(16 KiB, max_sync_chunk_bytes)` on the same
-mTLS stream. Each chunk has the exact next session sequence. Reassembly retains
-at most one body per lane, each bounded by the configured frame limit; offsets,
-total length, lane identity and final semantic validation are checked. Nested
-fragments are rejected. Writers retain one deadline for the entire fragmented
-message and complete its lane-specific receipt only after its final chunk flush.
-All peers must use this wire contract. Protocol payloads and canonical consensus
-objects retain their encodings; no fallback transport parser is provided.
+SQLite has one writer. Default adds a bounded query-only WAL read lane; each logical
+query uses one read transaction. Debug/Performance use one process-local connection
+with fair priority/read scheduling. Async callers use oneshots and large responses
+keep their byte reservation until dropped.
 
-Each session direction and lane retains up to 256 preceding bodies: full content
-for large fragmented bodies, and payload bytes for ordinary protocol bodies of
-at most 16 KiB with payloads of at least 1 KiB. Small repeats copy the exact retained
-payload and send the current envelope literally; cold small messages stay ordinary
-frames without FrameContent encoding or the large byte index. A bounded sparse
-lookup uses length/prefix/suffix candidates and checks every payload byte before
-reuse; the receiver owns a bounded payload copy rather than larger wire buffers.
-Each dictionary retains at most `min(2 * max_frame_bytes, 16 MiB)`; reconnect
-clears it. Delta output is bounded by
-the frame limit, reconstructed exactly, and subjected to ordinary canonical,
-membership, hash and signature checks. The bounded index adds only each newly
-retained body; references to evicted dictionary IDs cannot produce COPY commands.
-Sampling skips the full delta scan when cold bodies have no matching retained
-data. Only the selected lane prepares its body; protocol forwarding is unchanged.
+Finalization commits verified public protocol objects and the contiguous ledger
+batch atomically. Records retain decision evidence/finality bundles; earlier public
+attachments are stored separately. Receipts reuse validated block evidence but
+still read the current ledger projection and sign each response.
 
-Large broadcasts share a compressed recipe when recipients retain the same
-canonical body allocations. Each recipient remaps COPY IDs to its own live
-dictionary; divergent histories and reconnects run ordinary encoding. Recipes
-retain only weak history references and cannot extend dictionary lifetimes.
+Four bounded sidecar jobs share identical bytes by generation/block ID; different
+bytes remain separate until validated. Jobs retain ingress registrations and
+validation joins pending preparation. Up to eight prepared blocks avoid repeated
+decoding/signature preparation within a genesis-derived byte budget. Parent and
+resulting state-root checks remain mandatory.
 
-Broadcast recipients share canonical core/payload allocations, one asynchronous
-sidecar lookup and lazily encoded Ed25519 FrameContent. Pairwise authenticated
-bodies retain per-recipient encoding. Writers combine already-ready frames
-in batches of at most 16 frames (stopping at 64 KiB), without a batching timer.
-After a priority frame they collect only small ready priority frames with existing
-byte credit; exact write receipts complete only after flush.
-Codec metadata reserves SEND capacity and independent FIFO write
-turns for Guppy VOTE/READY and Goldfish VOTE; consensus coordinates are unchanged.
-When a codec declares a payload relayable, the peer pipeline omits an exact
-echo to a peer that already supplied its authenticated payload in that session.
-A per-session FIFO retains at most four times the resident SEND bound in hashes,
-is cleared on reconnect, and never suppresses a send carrying a sidecar. Skipped
-echoes retire their own SEND and FIFO reservation without fabricating a wire ACK.
-For tasks without sidecars or content attachments, current live registration
-knowledge is checked before resident admission, reservation and worker creation;
-these early hits bypass full resident queues and blocked SEND classes, completing
-the same action without allocating FIFO/ACK capacity. Unknown payloads that cannot
-enter the bounded queue return retryable feedback to the retained engine outbox.
-Sender, auth-kind and message-ID checks still precede completion.
-Guppy and Goldfish publish protocol evidence without eagerly attaching application
-blocks. Validation first reuses locally built candidates and cached public data.
-Missing application blocks use verified SYNC; concurrent validations of the same
-block share one generation-bound fetch lock and reuse prepared content. Cancellation
-releases that lock, and bounded caches may evict only optional data. Content leases,
-parent checks and full block execution remain mandatory.
-Execution has a separate generation/block lock: concurrent validators recheck the
-installed result after waiting and reuse its execution. Each action retains its
-own authorization and completion; network fetches cannot hold this execution lock.
+Missing application content uses verified SYNC. Generation/block fetch locks share
+downloads; separate execution locks share installed results after waiting.
+Network fetches cannot hold execution locks. Each action retains its own authorization
+and completion; cancellation releases fetch ownership. Cache eviction removes only
+optional data, while content leases and full execution checks remain required.
 
-Global SEND pressure retains the exact action until capacity becomes available;
-worker completion continues while admission waits. Each peer's resident bound
-includes waiting and active SENDs. Peer saturation returns correlated retryable
-feedback so a disconnected peer cannot consume other peers' resident shares.
-A round-robin ready-peer index skips capacity-blocked peers; per-class FIFO heads
-avoid scanning queued data to find control work. Local sends retain combined FIFO order.
-Control headroom uses at most
-one quarter of each peer's resident/active slots. Guppy and Goldfish retain sends
-rejected locally or remotely and retry with bounded exponential backoff, preserving message
-identity and the live engine through sleep.
+Admission maintains persistent transaction and sender/nonce indexes. Proposal
+capture shares snapshots; workers select against their own parent's nonce without
+copying the resident pool. Future/consumed entries remain available to other parents.
+Admission limits bound snapshots, and cursor/capability/lifetime/block-byte checks
+govern installation. Exhausted candidates wait for admission/finalization progress.
 
-Established-session authentication, codec work and large outbound preparation
-run on blocking workers behind one node-wide CPU budget, limited by
-`resources.runtime_workers` (or available CPUs). When the budget exceeds one,
-bulky decoding, candidate decoding and encoding leave one slot for frames of at
-most 16 KiB. A one-worker budget remains supported without a reserved slot.
-Each session awaits one frame at a time; running jobs retain their permits even
-when a session is cancelled. A complete protocol frame (or final fragment) reserves
-its host arrival timestamp before waiting for CPU. That exact host/generation
-reservation survives dispatch and sidecar preparation; rejected or cancelled
-inputs release it. Consensus engines, timers and TLS I/O stay on Tokio.
-Writer batches never prepare another large body inline. Each receiver owns at
-most one background preparation, so later priority frames can pass while it
-waits for CPU or encodes; its lane remains blocked until its dictionary returns.
-Protocol lanes use the complete protobuf body size, including core,
-authentication tag and sidecar metadata, for the 16 KiB boundary.
-Cancelling a receive preserves preparation; dropping the receiver aborts queued
-work, and graceful shutdown drains completed preparation in lane order.
-Incomplete fragments of at most 16 KiB validate framing and append inline, avoiding
-a semaphore wait and blocking-worker handoff for every chunk. The final fragment
-still performs full decoding and authentication on the bounded worker path.
+Account batches traverse shared Patricia prefixes. Proposal/validation waves use
+immutable account slots, updated between waves; input order determines conflicts
+and transaction order independently of hash iteration. Waves up to 256 transfers
+run inline; larger waves use the bounded execution pool with deterministic ordering.
+Large state updates partition disjoint subtrees, capped at twice the worker count;
+batches below 512 in-memory or 1024 backed updates remain serial. Results merge in
+address order under one plan and persist once.
 
-Debug diagnostics report cumulative protocol SEND action attempts, logical
-payload/body bytes, omitted echo counts/bytes, local capacity waits and remote admission retries once per second. These are
-pre-framing counters, not NIC byte measurements or reconnect retransmission counts.
-Goldfish reports per-slot support, confirmation heads, ancestry rejection reasons and
-missed phase deadlines without changing fork choice. Default and Performance
-omit these counters, stage clock reads and the periodic SEND report timer.
+## Protocol messages and backpressure
 
-`resources.network` accepts `gossip_window` (default 4), `gossip_batch_bytes`
-(131072), and `gossip_flush_micros` (1000; zero flushes immediately). Window size
-is capped at the shared transport receive window (4), the outbound queue and
-pending item bounds. The receiver buffers a full window while admission is busy.
-Batch targets are capped
-by genesis/pending byte limits and still admit any single legal transaction.
-Each batch owns its write receipt and ACK deadline; out-of-order results release
-only matching batches, and session replacement retries only that session's flights.
-Per-peer delivery knowledge remains with each resident transaction until pool
-retirement. Overflow rescans select only requested, undelivered transactions;
-enqueue batches obey both item and byte limits. Identical ordered transaction
-allocations share one validated batch encoding and lazy FrameContent. A bounded
-weak index references the shared encoding and ordered transaction identities,
-retaining no extra transaction payloads. Any remaining peer keeps the encoding
-reusable; each peer keeps its own sequence, ACK state and completion. Encoding
-starts only after outbound admission succeeds.
-Tune the window from bandwidth-delay product and observed admission pressure;
-larger queues do not increase the admission worker's capacity.
+After authentication/decoding, identical relay payloads share one admission attempt.
+Successful admission suppresses later copies at the same consensus position;
+earlier receipts, sidecars and directed traffic bypass suppression. Failed admission
+remains retryable. The cache holds at most `8n` payloads and
+`n * max_protocol_payload_bytes` bytes.
 
-Action spool queues break a dependency cycle: a host turn may need every
-broadcast slot before publishing, while worker completion needs another host
-turn. Host reference guards, live work and content ownership bound reclamation
-and speculative execution. Lane dequeues, published host turns and released
-attachment leases wake backpressure retries without reserving completion headroom.
-A 100-millisecond fallback covers raw lane consumers and engine-private pressure;
-rolling back a failed reservation does not wake its own retry.
+Relayable payloads also omit exact echoes to the supplying peer in that session.
+A FIFO holds at most four times the resident SEND bound in hashes and clears on
+reconnect; sidecars are never suppressed. Skipped sends retire their reservations
+without fabricating wire ACKs. Sender/auth-kind/message-ID checks precede completion.
 
-Default uses a binary Merkle Patricia tree with content-addressed SQLite nodes and
-a decoded-node LRU; Debug/Performance keep the tree in memory. Roots and account
-iterators pin reachable nodes against collection. The index is disposable public
-data, separate from engine restart projections; failed writes leave earlier
-roots readable. Admission rechecks the finalized cursor after reading an immutable
-version outside the coordinator.
-Admission queries finalized transaction IDs after capturing this version, then
-rechecks the cursor before installation. State-index misses pin their nodes and
-release the database/cache lock before hashing and decoding them.
-Committed nodes populate the bounded decoded cache directly, with descriptor-only
-children so cached branches cannot retain whole resident trees. SQLite reuses read
-and insert statements, inserts at most 128 nodes per statement, and has an 8 MiB
-page-cache target for this disposable index. Duplicate nodes do not increase the
-collection byte charge; the whole snapshot still commits in one transaction.
-Repeated node commitments reuse their cached allocations rather than rebuilding
-descriptor children or refreshing write-only entries in the read LRU.
-An already persisted version skips write-cache scanning and loads evicted nodes
-on demand; its root lease still protects the complete version during collection.
+Global SEND pressure retains the exact action while workers continue completing.
+Per-peer limits include waiting and active sends; saturation returns correlated
+retry feedback without consuming other peers' shares. Ready-peer scheduling skips
+blocked peers, preserves per-class FIFO and local combined order, and reserves at
+most one quarter of resident/active slots for control traffic. Protocols retry with
+bounded exponential backoff, preserving message identity and sleep-retained outboxes.
 
-State commitments use SHA-256 through `crypto::domain_hash`: the empty state is
-`H("state/empty", [])`; an explicit account leaf is
-`H("state/account-leaf", Borsh(address, balance, next_nonce))`; a branch is
-`H("state/branch", Borsh(depth: u16, prefix: Address32, left: Hash32, right: Hash32))`.
-Addresses are ordered by their most significant bit first. Branch depth is the
-first differing bit (0..255); prefix retains exactly the preceding bits, with
-the rest zeroed. Both children are nonempty, deeper than the branch, and lie on
-the zero and one sides respectively. Leaves commit the full address. Explicit
-zero accounts differ from absence. The root is the node hash without unary
-empty-path expansion. A full rebuild of N > 0 accounts hashes N leaves and N-1
-branches; incremental batches only rebuild affected nodes and reuse other roots.
-`crypto::state_root` independently rebuilds the root used to check runtime updates.
+Transaction gossip config is `resources.network`: `gossip_window=4`,
+`gossip_batch_bytes=131072`, `gossip_flush_micros=1000` (zero flushes immediately).
+The window is capped by the receive window (4), outbound and pending limits.
+Batches obey item/byte bounds while permitting every single legal transaction.
+Each owns its receipt/ACK deadline; out-of-order results release only matching
+flights and session replacement retries only that session. Shared weak encoding
+indexes retain no extra transaction bodies; each peer keeps its own ACK state.
+Tune from bandwidth-delay product and admission pressure; queues do not increase
+worker capacity.
 
-This commitment changes genesis hashes, block IDs and snapshot roots. Build a
-fresh genesis and use a fresh data directory for experiments; existing ledgers
-must be preserved. Old canonical genesis and snapshots fail current root checks.
-There is no fallback commitment, data conversion or database replacement. Human
-genesis account input and the 32-byte API/wire root fields retain their shape.
+## Transport framing
 
-Proposal construction and block validation split large state updates
-into disjoint Patricia subtrees on the existing consensus execution pool. Jobs
-share sorted input and retain their immutable parent; their number is capped at
-twice the worker count, with batches below 512 in-memory or 1024 backed updates
-remaining serial. Results are bound to one plan and merged in address order before
-producing a snapshot.
-Backed plans resolve only their partition frontier and persist once after computation.
-Coordinator generation, authorization and parent checks still govern installation.
+TLS writers run independently of reader codec work. Lane selection uses the complete
+protobuf body, including core, authentication and sidecar metadata, at the 16 KiB
+boundary. Large protocol bodies and transaction results use data/SYNC lanes;
+small protocol/control messages retain reserved lanes.
 
-Admission incrementally maintains persistent transaction and sender/nonce indexes.
-Proposal capture shares both snapshots without walking the resident pool. The
-execution worker reads its own parent's accounts and seeks each sender's current
-nonce, refreshing affected senders as execution advances. It does not copy retained
-transaction bodies or rebuild a full-pool lookup table. Future and consumed nonce
-entries remain available to other parents. Admission item/byte limits bound the
-snapshots; capability, lifetime, block-byte and parent checks still apply. Exhausted
-candidates wait for admission/finalization progress instead of rescanning windows.
-Batch account reads traverse shared Patricia prefixes once. Proposals capture sender
-accounts into contiguous slots and batch new recipients only from each selected wave.
-Validation captures all accessed accounts into the same slots for its own parent;
-workers read immutable waves and account deltas update these slots between waves.
-Ready-candidate checks reuse the sender value captured for their current nonce.
-Conflict indexes use hash lookups; input order determines waves and transaction
-order, independent of hash-table iteration order.
-Transfer deltas and result hashing use fixed-capacity stack storage. Canonical
-block preparation retains the original shared bytes and borrows transaction ranges
-for cache lookup; misses still undergo full validation and signature verification.
-Independent transfer waves of at most 256 transactions execute inline;
-larger waves use the existing bounded pool and retain deterministic result order.
+Bodies above 16 KiB and repeated non-priority payloads of at least 1 KiB use
+`SessionFrame.fragment` (tag 14), with chunks up to
+`min(16 KiB, max_sync_chunk_bytes)`. Each chunk advances the exact session sequence.
+One bounded body per lane may be reassembled; offsets, length, lane and final
+semantics are checked, nested fragments rejected. One deadline covers the complete
+message; receipts complete after final flush. Small incomplete fragments append
+inline; final fragments undergo full worker decoding/authentication.
 
-Run `cargo run --release -p execution --example state_commitment_bench --locked --offline`
-for state-update and verified-candidate block-build timings (one/two CPU workers,
-11 samples after warmup). This component benchmark excludes admission signature
-verification, networking, consensus and durable commit; it is not an AWS latency
-measurement. Block cases use 250-byte self-transfers and a four-block candidate pool.
-`cargo run --release -p execution --example proposal_cost --locked --offline -- 1000 5000`
-measures the indexed proposal path and prepared validation. Index maintenance is
-reported separately, outside the proposal timer; the example also supports ring
-transfers and disposable SQLite state backing through its documented environment variables.
+Each direction/lane retains up to 256 bodies within
+`min(2 * max_frame_bytes, 16 MiB)`. Large fragments retain full content; ordinary
+bodies up to 16 KiB retain payloads of at least 1 KiB. Small repeats reuse exact
+payload bytes with a literal current envelope. Reconnect clears dictionaries.
+Delta reconstruction is frame-bounded and still checks canonical encoding,
+membership, hashes and signatures; evicted IDs cannot be referenced.
+
+Broadcasts share canonical allocations, sidecar lookup and lazy Ed25519 encoding.
+Compressed recipes use weak history references and remap COPY IDs per recipient;
+divergent histories encode normally. Pairwise authentication remains per-recipient.
+Writers batch ready frames up to 16 frames/64 KiB without a batching timer; after
+priority traffic they collect only small priority frames with existing byte credit.
+Receipts complete after flush. All peers must use this wire contract.
+
+## State commitments and storage limits
+
+Default uses content-addressed SQLite Patricia nodes with a decoded-node LRU;
+Debug/Performance keep the tree in memory. Roots/iterators pin reachable nodes.
+The disposable index is separate from the durable ledger and restart projections;
+failed writes preserve earlier roots. Cache misses release locks before hashing/
+decoding, and cached branches retain descriptor-only children. Committed nodes
+populate bounded caches; duplicate nodes do not increase collection charges.
+A snapshot persists in one transaction, with inserts of at most 128 nodes and an
+8 MiB SQLite page-cache target.
+
+SHA-256 commitments use `crypto::domain_hash`:
+
+| Node | Commitment |
+|---|---|
+| Empty | `H("state/empty", [])` |
+| Account | `H("state/account-leaf", Borsh(address, balance, next_nonce))` |
+| Branch | `H("state/branch", Borsh(depth: u16, prefix: Address32, left: Hash32, right: Hash32))` |
+
+Addresses use most-significant-bit order. Branch depth is the first differing
+bit (0..255); prefix keeps preceding bits and zeros the rest. Both children are
+nonempty, deeper, and on their respective zero/one sides. Leaves commit full
+addresses; explicit zero accounts differ from absence. Roots omit unary empty-path
+expansion. Full rebuilds hash N leaves and N-1 branches; incremental updates reuse
+unaffected nodes. `crypto::state_root` independently checks runtime updates.
+Genesis, blocks and snapshots must match this commitment. Preserve existing ledgers
+and use fresh genesis/directories for new experiments; no conversion or replacement
+is performed.
+
+`resources.state_storage` defaults to `max_cache_nodes=32768`,
+`max_database_bytes=4 GiB` for the disposable index and
+`max_snapshot_archive_bytes=128 MiB` for public archives. Databases require at least
+1 MiB. Limits bound pages, excluding WAL/journals/temporary files and total filesystem
+usage. Live roots/catalogs may exhaust storage; collection never removes reachable
+data to force progress and never prunes the durable ledger.
 
 ## Snapshots and installation
 
-Snapshots consist of a small `ExecutionSnapshotManifest` and content-addressed
-`ExecutionSnapshotPage` objects. Each page commits the next page; accounts are
-strictly ascending within and across pages. The manifest binds chain, genesis,
-anchor, height, state root, account count and page capacity. Pages contain at
-most 1024 accounts and adapt down to the genesis object-byte limit. Export
-and download archive writes are capped at 256 KiB of
-canonical bytes and 64 pages. Import checks every page ID, range, successor,
-total count and the reconstructed root. Reading a stored descriptor validates
-its identity, domain and anchor without rebuilding the tree; external import
-and installation still reconstruct and verify the complete state.
-The protocol descriptor controls snapshot and historical-state retention.
+`ExecutionSnapshotManifest` binds chain, genesis, anchor, height, root, account count
+and page capacity. Content-addressed `ExecutionSnapshotPage` objects commit their
+successors and strictly ascending accounts within/across pages. Pages hold at most
+1024 accounts, reduced to fit genesis object limits; archive write batches cap at
+256 KiB and 64 pages. Import checks IDs, ranges, successors, counts and the full root.
+Reading a stored descriptor checks identity/domain/anchor; external import and
+installation still reconstruct state. Protocol descriptors control retention.
 
-A download acknowledges and drops each bounded response before opening its
-next page session. Verified page bytes await one bounded archive batch; the
-final batch is committed before the last acknowledgement. Requests retain the
-original action, lifecycle, subject and work authorization. An authenticated
-peer may hold one source chain for a 60-second idle interval, renewed by an
-expected page or retry. Its final page releases the active chain slot;
-one last page per peer remains retryable under
-the original authorization for the idle interval while a new transfer starts.
-Empty snapshots occupy no chain slot. Source pins, content owners, in-progress
-stages and the ledger checkpoint catalog protect archive objects from collection.
-Expired/interrupted stages can be reclaimed;
-only a complete verified state reaches the install authorization gate.
-Catalog refresh and page pinning serialize with collection; validation and
-publication retain the page-chain lease.
+Downloads commit each bounded archive batch before its final acknowledgement.
+Requests retain action/lifecycle/subject/authorization. Each authenticated peer
+may hold one source chain for a renewable 60-second idle interval. The final page
+releases its slot but remains retryable under its original authorization for that
+interval. Empty snapshots need no chain slot. Source pins, content owners, stages
+and checkpoint catalogs protect archive objects; only complete verified state reaches
+the install gate. Catalog refresh/page pinning serialize with collection.
 
-Checkpoint installation streams accounts into an inactive SQLite table. The
-final transaction rechecks the expected cursor, swaps account tables, drops the
-old account table and commits the checkpoint/catalog/cursor together. Existing
-WAL readers retain their old revision. Freed pages can be reused; the database
-file does not immediately shrink. Failed installation leaves active accounts
-and the cursor unchanged. Installation never synthesizes or persists private
-protocol state, actions, inboxes or timers.
+Installation streams into an inactive SQLite account table. The final transaction
+rechecks the cursor and swaps tables, checkpoint/catalog/cursor atomically. Existing
+WAL readers retain their revision; freed pages may be reused without shrinking the
+file. Failure preserves active accounts/cursor. Installation never synthesizes
+private consensus state, actions, inboxes or timers.
 
-## Storage limits
+## Diagnostics and component benchmarks
 
-`resources.state_storage` configures `max_cache_nodes` (32768 by default),
-`max_database_bytes` (4 GiB for the disposable Default index), and
-`max_snapshot_archive_bytes` (128 MiB for the public archive). Each database
-requires at least 1 MiB. These are local resource limits, separate from consensus
-validation and the per-object transport limit. They bound database pages, not
-total filesystem usage: journals, WAL and SQLite temporary work need additional
-space, and an abrupt process exit may leave an orphan temporary state-index file.
-The durable ledger itself is not pruned by these bounds. Live roots/catalogs can
-exhaust available storage; collection never deletes reachable safety/public data
-to force progress. Snapshot account counts have no separate admission limit.
+Debug reports SEND attempts, logical bytes, omitted echoes, local waits and remote
+retries once per second. These are pre-framing counters, not NIC/retransmission
+measurements. Ingress duplicate counts are cumulative per kind/slot; sum only
+`complete=true` segments from eviction/teardown. Default/Performance omit these
+counters and the report timer. See [logging](../apps/logging/README.md).
+
+```text
+cargo run --release -p execution --example state_commitment_bench --locked --offline
+cargo run --release -p execution --example proposal_cost --locked --offline -- 1000 5000
+```
+
+The first measures state updates and verified-candidate block builds with one/two
+workers and 11 post-warmup samples. The second separates index maintenance from
+proposal/prepared-validation time and supports ring transfers/SQLite backing through
+its documented environment variables. Component timings exclude networking,
+consensus and durable commit; they do not establish AWS or end-to-end performance.
