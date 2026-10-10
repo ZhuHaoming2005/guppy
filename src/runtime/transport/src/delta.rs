@@ -4,31 +4,47 @@
 //! delivery keeps both dictionaries identical; reconnect starts with literals.
 //! Decoded bytes still pass every ordinary wire, hash and signature check.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, OnceLock, Weak};
 
 use prost::bytes::Bytes;
 
 use crate::TransportError;
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ENTRIES: usize = 8;
-const MAX_INDEX_ENTRIES: usize = 32 * 1024;
-const INDEX_ENTRIES_PER_BODY: usize = MAX_INDEX_ENTRIES / MAX_ENTRIES;
+// Retain small evidence partitions without increasing the dictionary byte budget.
+const MAX_ENTRIES: usize = 256;
+const MAX_SAMPLE_STRIDES: usize = 8;
+const INDEX_ENTRIES_PER_BODY: usize = 4096;
 const MIN_MATCH: usize = 64;
 const INDEX_SLOTS: usize = 1 << 16;
 const COPY: u32 = 1 << 31;
 
 #[derive(Debug, Default)]
 pub(crate) struct Dictionary {
-    entries: VecDeque<(u64, Bytes)>,
+    entries: VecDeque<(u64, Arc<Bytes>)>,
     bytes: usize,
     next_id: u64,
 }
 
 impl Dictionary {
+    fn get(&self, id: u64) -> Option<&Bytes> {
+        self.entries
+            .binary_search_by_key(&id, |(id, _)| *id)
+            .ok()
+            .map(|index| self.entries[index].1.as_ref())
+    }
     pub(crate) fn remember(
         &mut self,
         bytes: Bytes,
+        frame_limit: usize,
+    ) -> Result<(), TransportError> {
+        self.remember_shared(Arc::new(bytes), frame_limit)
+    }
+
+    fn remember_shared(
+        &mut self,
+        bytes: Arc<Bytes>,
         frame_limit: usize,
     ) -> Result<(), TransportError> {
         let id = self.next_id;
@@ -66,10 +82,8 @@ impl Dictionary {
             } else {
                 let id = u64::from_le_bytes(take::<8>(&mut input)?);
                 let offset = u32::from_le_bytes(take::<4>(&mut input)?) as usize;
-                self.entries
-                    .iter()
-                    .find(|(candidate, _)| *candidate == id)
-                    .and_then(|(_, bytes)| {
+                self.get(id)
+                    .and_then(|bytes| {
                         offset
                             .checked_add(count)
                             .and_then(|end| bytes.get(offset..end))
@@ -96,10 +110,49 @@ fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], TransportError> {
 #[derive(Debug, Default)]
 pub(crate) struct Encoder {
     dictionary: Dictionary,
+    small_payloads: BTreeMap<(usize, u64, u64), u64>,
     // A bounded direct index avoids hashing every byte of cold transaction data.
     // Compact tags reject misses before touching the larger reference table.
     tags: Vec<u16>,
     index: Vec<IndexEntry>,
+    #[cfg(test)]
+    shared_hits: usize,
+}
+
+/// A recipe keeps no history alive and remaps COPY IDs for each recipient.
+#[derive(Debug)]
+pub(crate) struct DeltaTemplate {
+    packed: Bytes,
+    references: Vec<(u64, Weak<Bytes>)>,
+}
+
+impl DeltaTemplate {
+    fn for_dictionary(&self, dictionary: &Dictionary) -> Option<Vec<u8>> {
+        let mut ids = BTreeMap::new();
+        for (id, reference) in &self.references {
+            let reference = reference.upgrade()?;
+            let (local, _) = dictionary
+                .entries
+                .iter()
+                .rev()
+                .find(|(_, bytes)| Arc::ptr_eq(bytes, &reference))?;
+            ids.insert(*id, *local);
+        }
+        let mut packed = self.packed.to_vec();
+        let mut offset = 0;
+        while offset < packed.len() {
+            let command = u32::from_le_bytes(packed[offset..offset + 4].try_into().ok()?);
+            offset += 4;
+            if command & COPY == 0 {
+                offset += (command & !COPY) as usize;
+            } else {
+                let id = u64::from_le_bytes(packed[offset..offset + 8].try_into().ok()?);
+                packed[offset..offset + 8].copy_from_slice(&ids.get(&id)?.to_le_bytes());
+                offset += 12;
+            }
+        }
+        Some(packed)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -109,21 +162,45 @@ struct IndexEntry {
 }
 
 impl Encoder {
+    pub(crate) fn remember_small(
+        &mut self,
+        payload: Bytes,
+        limit: usize,
+    ) -> Result<(), TransportError> {
+        let key = small_payload_key(&payload);
+        let id = self.dictionary.next_id;
+        self.dictionary.remember(payload, limit)?;
+        if self.small_payloads.len() >= MAX_ENTRIES {
+            self.small_payloads
+                .retain(|_, id| self.dictionary.get(*id).is_some());
+        }
+        if self.dictionary.get(id).is_some() {
+            self.small_payloads.insert(key, id);
+        }
+        Ok(())
+    }
+
+    /// Sparse small-message lookup: candidate keys never replace exact byte checks.
+    pub(crate) fn small_reference(&self, payload: &[u8]) -> Option<u64> {
+        let id = *self.small_payloads.get(&small_payload_key(payload))?;
+        (self.dictionary.get(id)?.as_ref() == payload).then_some(id)
+    }
+
     fn has_sampled_match(&self, bytes: &[u8]) -> bool {
         if self.index.is_empty() || bytes.len() < MIN_MATCH || bytes.len() > MAX_BYTES {
             return false;
         }
-        // ponytail: require one run covering at least 1/64 of the body; scattered
+        // shortcut: require one run covering at least 1/64 of the body; scattered
         // shorter repeats stay literal until wire measurements justify more work.
         // A shared header must not trigger a bytewise scan of a large cold body.
         let required = MIN_MATCH.max(bytes.len().div_ceil(64));
         let mut probes = 0;
         let end = bytes.len() - required;
-        let mut strides = [0; MAX_ENTRIES];
+        let mut strides = [0; MAX_SAMPLE_STRIDES];
         let mut stride_count = 0;
         for (_, base) in self.dictionary.entries.iter().rev() {
             let stride = MIN_MATCH.max(base.len().div_ceil(INDEX_ENTRIES_PER_BODY));
-            if !strides[..stride_count].contains(&stride) {
+            if stride_count < MAX_SAMPLE_STRIDES && !strides[..stride_count].contains(&stride) {
                 strides[stride_count] = stride;
                 stride_count += 1;
             }
@@ -149,25 +226,43 @@ impl Encoder {
                 probes += 1;
                 let candidate = &bytes[offset..offset + required];
                 let entry = self.index[slot];
-                self.dictionary.entries.iter().any(|(id, base)| {
-                    *id == entry.id
-                        && base.get(entry.offset as usize..entry.offset as usize + required)
-                            == Some(candidate)
+                self.dictionary.get(entry.id).is_some_and(|base| {
+                    base.get(entry.offset as usize..entry.offset as usize + required)
+                        == Some(candidate)
                 })
             })
     }
 
+    #[cfg(test)]
     pub(crate) fn encode(
         &mut self,
         bytes: Bytes,
         limit: usize,
     ) -> Result<(Bytes, u32), TransportError> {
-        let mut packed = Vec::new();
+        self.encode_shared(&Arc::new(bytes), limit, None)
+    }
+
+    pub(crate) fn encode_shared(
+        &mut self,
+        bytes: &Arc<Bytes>,
+        limit: usize,
+        template: Option<&OnceLock<DeltaTemplate>>,
+    ) -> Result<(Bytes, u32), TransportError> {
+        let reused = template
+            .and_then(OnceLock::get)
+            .and_then(|template| template.for_dictionary(&self.dictionary));
+        let reused_recipe = reused.is_some();
+        #[cfg(test)]
+        if reused_recipe {
+            self.shared_hits += 1;
+        }
+        let mut references = BTreeMap::new();
+        let mut packed = reused.unwrap_or_default();
         let mut cursor = 0;
         let mut literal = 0;
         // Bound both indexing work and retained bytes, even for a much larger
         // legal frame. Small or incompressible frames keep their literal form.
-        if self.has_sampled_match(&bytes) {
+        if !reused_recipe && self.has_sampled_match(bytes) {
             while cursor + MIN_MATCH <= bytes.len() {
                 let (slot, tag) = fingerprint(&bytes[cursor..]);
                 let matched =
@@ -176,11 +271,7 @@ impl Encoder {
                         .and_then(|entry| {
                             let IndexEntry { id, offset } = entry;
                             let offset = offset as usize;
-                            let (_, base) = self
-                                .dictionary
-                                .entries
-                                .iter()
-                                .find(|(candidate, _)| *candidate == id)?;
+                            let base = self.dictionary.get(id)?;
                             let count = bytes[cursor..]
                                 .iter()
                                 .zip(&base[offset..])
@@ -189,16 +280,13 @@ impl Encoder {
                             (count >= MIN_MATCH).then_some((id, offset, count))
                         });
                 if let Some((id, offset, count)) = matched {
+                    if let Some((_, base)) =
+                        self.dictionary.entries.iter().find(|(key, _)| *key == id)
+                    {
+                        references.entry(id).or_insert_with(|| Arc::downgrade(base));
+                    }
                     write_literal(&mut packed, &bytes[literal..cursor]);
-                    packed.extend_from_slice(
-                        &(COPY | u32::try_from(count).expect("bounded delta match")).to_le_bytes(),
-                    );
-                    packed.extend_from_slice(&id.to_le_bytes());
-                    packed.extend_from_slice(
-                        &u32::try_from(offset)
-                            .expect("bounded dictionary offset")
-                            .to_le_bytes(),
-                    );
+                    write_copy(&mut packed, id, offset, count);
                     cursor += count;
                     literal = cursor;
                 } else {
@@ -212,7 +300,16 @@ impl Encoder {
         } else {
             0
         };
-        self.dictionary.remember(bytes.clone(), limit)?;
+        if decoded_bytes != 0
+            && !reused_recipe
+            && let Some(template) = template
+        {
+            let _ = template.set(DeltaTemplate {
+                packed: Bytes::copy_from_slice(&packed),
+                references: references.into_iter().collect(),
+            });
+        }
+        self.dictionary.remember_shared(bytes.clone(), limit)?;
         self.index.resize(INDEX_SLOTS, IndexEntry::default());
         self.tags.resize(INDEX_SLOTS, 0);
         // Index only the newly retained body. Old slots can remain: every COPY
@@ -235,11 +332,35 @@ impl Encoder {
             }
         }
         Ok(if decoded_bytes == 0 {
-            (bytes, 0)
+            (bytes.as_ref().clone(), 0)
         } else {
             (Bytes::from(packed), decoded_bytes)
         })
     }
+}
+
+fn small_payload_key(bytes: &[u8]) -> (usize, u64, u64) {
+    (
+        bytes.len(),
+        u64::from_le_bytes(bytes[..8].try_into().expect("small payload prefix")),
+        u64::from_le_bytes(
+            bytes[bytes.len() - 8..]
+                .try_into()
+                .expect("small payload suffix"),
+        ),
+    )
+}
+
+pub(crate) fn write_copy(output: &mut Vec<u8>, id: u64, offset: usize, count: usize) {
+    output.extend_from_slice(
+        &(COPY | u32::try_from(count).expect("bounded delta match")).to_le_bytes(),
+    );
+    output.extend_from_slice(&id.to_le_bytes());
+    output.extend_from_slice(
+        &u32::try_from(offset)
+            .expect("bounded dictionary offset")
+            .to_le_bytes(),
+    );
 }
 
 fn fingerprint(bytes: &[u8]) -> (usize, u16) {
@@ -256,7 +377,7 @@ fn fingerprint(bytes: &[u8]) -> (usize, u16) {
     (slot, tag)
 }
 
-fn write_literal(output: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_literal(output: &mut Vec<u8>, bytes: &[u8]) {
     if !bytes.is_empty() {
         output.extend_from_slice(
             &u32::try_from(bytes.len())
@@ -270,6 +391,95 @@ fn write_literal(output: &mut Vec<u8>, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broadcast_recipe_remaps_peer_ids_without_retaining_evicted_history() {
+        let limit = 512 * 1024;
+        let base = Arc::new(Bytes::from(content(71, 128 * 1024)));
+        let mut raw = base.to_vec();
+        raw[..96].copy_from_slice(&content(72, 96));
+        raw.extend_from_slice(&content(73, 317));
+        let raw = Arc::new(Bytes::from(raw));
+        let template = OnceLock::new();
+        let mut encoders = Vec::new();
+        let mut total = 0;
+        for peer in 0..20 {
+            let mut encoder = Encoder::default();
+            let mut decoder = Dictionary::default();
+            for extra in 0..peer {
+                let padding = Bytes::from(content(100 + extra, 1024));
+                encoder.remember_small(padding.clone(), limit).unwrap();
+                decoder.remember(padding, limit).unwrap();
+            }
+            encoder.encode_shared(&base, limit, None).unwrap();
+            decoder.remember(base.as_ref().clone(), limit).unwrap();
+            let (packed, length) = encoder.encode_shared(&raw, limit, Some(&template)).unwrap();
+            assert_eq!(length as usize, raw.len());
+            assert!(packed.len() < 2048);
+            assert_eq!(decoder.decode(&packed, length as usize).unwrap(), **raw);
+            assert_eq!(encoder.shared_hits, usize::from(peer != 0));
+            total += packed.len();
+            encoders.push(encoder);
+        }
+        eprintln!(
+            "shared broadcast: peers=20 analyses=1 recipe_hits=19 raw_bytes={} wire_bytes={total}",
+            raw.len() * 20
+        );
+        let mut fresh = Encoder::default();
+        let (packed, length) = fresh.encode_shared(&raw, limit, Some(&template)).unwrap();
+        assert_eq!(
+            length, 0,
+            "reconnect must not borrow another session's dictionary"
+        );
+        assert_eq!(packed, **raw);
+        let mut equal_but_independent = Encoder::default();
+        equal_but_independent
+            .encode(base.as_ref().clone(), limit)
+            .unwrap();
+        let (packed, length) = equal_but_independent
+            .encode_shared(&raw, limit, Some(&template))
+            .unwrap();
+        assert_eq!(equal_but_independent.shared_hits, 0);
+        assert_eq!(
+            equal_but_independent
+                .dictionary
+                .decode(&packed, length as usize)
+                .unwrap()
+                .len(),
+            length as usize
+        );
+        drop(encoders);
+        drop(base);
+        assert!(
+            template
+                .get()
+                .unwrap()
+                .references
+                .iter()
+                .all(|(_, bytes)| bytes.upgrade().is_none())
+        );
+    }
+
+    #[test]
+    fn small_history_is_sparse_exact_and_bounded_without_large_index_allocation() {
+        let mut encoder = Encoder::default();
+        let base = Bytes::from(content(72, 3072));
+        encoder.remember_small(base.clone(), 65536).unwrap();
+        assert_eq!(encoder.small_reference(&base), Some(0));
+        let mut collision = base.to_vec();
+        collision[42] ^= 1;
+        assert_eq!(small_payload_key(&collision), small_payload_key(&base));
+        assert!(encoder.small_reference(&collision).is_none());
+        for seed in 200..200 + MAX_ENTRIES {
+            encoder
+                .remember_small(Bytes::from(content(seed as u64, 3072)), 65536)
+                .unwrap();
+            assert!(encoder.small_payloads.len() <= MAX_ENTRIES);
+            assert!(encoder.dictionary.bytes <= 131_072);
+        }
+        assert!(encoder.small_reference(&base).is_none());
+        assert!(encoder.index.is_empty() && encoder.tags.is_empty());
+    }
 
     fn content(seed: u64, length: usize) -> Vec<u8> {
         let mut state = seed;
@@ -343,6 +553,36 @@ mod tests {
             "historical_views=24 encoded_bytes={wire_bytes} literal_bytes={}",
             24 * (records.len() + 317)
         );
+    }
+
+    #[test]
+    fn small_partitioned_evidence_remains_reusable_within_byte_budget() {
+        let mut encoder = Encoder::default();
+        let mut decoder = Dictionary::default();
+        let bodies: Vec<_> = (1..=32)
+            .map(|seed| Bytes::from(content(seed, 3072)))
+            .collect();
+        let limit = 128 * 1024;
+        let mut repeated_bytes = 0;
+        for round in 0..2 {
+            for body in &bodies {
+                let (packed, length) = encoder.encode(body.clone(), limit).unwrap();
+                if round == 1 {
+                    assert_ne!(length, 0, "a retained evidence partition stays reusable");
+                    repeated_bytes += packed.len();
+                }
+                let restored = if length == 0 {
+                    packed
+                } else {
+                    decoder.decode(&packed, length as usize).unwrap()
+                };
+                assert_eq!(&restored, body);
+                decoder.remember(restored, limit).unwrap();
+                assert!(decoder.bytes <= limit * 2);
+                assert!(decoder.entries.len() <= MAX_ENTRIES);
+            }
+        }
+        assert!(repeated_bytes < bodies.iter().map(Bytes::len).sum::<usize>() / 10);
     }
 
     #[test]

@@ -371,7 +371,7 @@ async fn cached_block_lookup_waits_for_queue_capacity_and_preserves_generation()
             .await
             .unwrap();
         if generation == STARTUP_GENERATION {
-            assert_eq!(cached.unwrap().as_deref(), Some(bytes.as_ref()));
+            assert_eq!(cached.unwrap().as_deref(), Some(bytes));
         } else {
             assert_eq!(
                 cached.unwrap_err().to_string(),
@@ -1217,6 +1217,7 @@ async fn shutdown_completes_before_a_busy_or_timed_out_snapshot_query() {
         events: Arc::new(Mutex::new(Vec::new())),
     }));
     let consensus = Arc::new(ConsensusRuntime {
+        ingress_cache: crate::runtime::ingress_cache::IngressCache::new(8, 4096, false),
         host: running.handle,
         host_abort: running.task.abort_handle(),
         lifecycle_generation: STARTUP_GENERATION,
@@ -1438,4 +1439,276 @@ fn retained_genesis() -> GenesisContext {
     genesis.genesis.protocol_manifest_hash =
         crypto::protocol_manifest_hash(&genesis.manifest).unwrap();
     genesis
+}
+
+#[tokio::test]
+async fn known_send_completes_with_full_ack_window_and_blocked_full_queue() {
+    use crate::runtime::send::{SendWorkerContext, send_loop};
+    use consensus_api::{ProtocolFactory, ProtocolVerifierBundle};
+
+    #[derive(Clone)]
+    struct RelayFactory(Arc<dyn ProtocolVerifierBundle>);
+
+    impl ProtocolVerifierBundle for RelayFactory {
+        fn genesis_context(&self) -> &GenesisContext {
+            self.0.genesis_context()
+        }
+        fn descriptor(&self) -> &consensus_api::ProtocolDescriptor {
+            self.0.descriptor()
+        }
+        fn codec(&self) -> &dyn consensus_api::ProtocolCodec {
+            &crate::peers::tests::RELAY_CODEC
+        }
+        fn finality_verifier(&self) -> &dyn consensus_api::FinalityVerifier {
+            self.0.finality_verifier()
+        }
+        fn client_acceptance_policy(&self) -> &dyn consensus_api::ClientAcceptancePolicy {
+            self.0.client_acceptance_policy()
+        }
+    }
+    impl ProtocolFactory for RelayFactory {
+        fn local_node_id(&self) -> NodeId {
+            NodeId(1)
+        }
+        fn verifier_bundle(&self) -> Arc<dyn ProtocolVerifierBundle> {
+            Arc::new(self.clone())
+        }
+        fn create(
+            &self,
+            _: EngineRuntimeContext,
+            _: EngineBootstrap,
+        ) -> Result<Box<dyn ConsensusEngine>, consensus_api::FactoryError> {
+            unreachable!("SEND uses only the verifier bundle")
+        }
+    }
+
+    struct SendProbe {
+        next: EngineActionIntent,
+        unknown: EngineActionIntent,
+        completions: Arc<Mutex<Vec<(types::ActionId, MessageId, u8)>>>,
+    }
+    impl ConsensusEngine for SendProbe {
+        fn on_event_with_admission(
+            &mut self,
+            event: EngineEvent,
+            admit: &mut dyn FnMut(&EngineTransition, &[WorkAuthorization]) -> bool,
+        ) -> Result<Option<EngineTransition>, EngineError> {
+            let mut transition = EngineTransition::empty();
+            if let EngineEventBody::TransactionAvailable { tx_id } = &event.body {
+                transition
+                    .action_intents
+                    .push(if matches!(tx_id.0[0], 1 | 3) {
+                        self.unknown.clone()
+                    } else {
+                        self.next.clone()
+                    });
+            }
+            if !admit(&transition, &[]) {
+                return Ok(None);
+            }
+            if let EngineEventBody::TransportFeedback {
+                source_action_id,
+                recipient,
+                message_id: Some(id),
+                outcome,
+            } = event.body
+            {
+                assert_eq!(recipient, NodeId(2));
+                self.completions
+                    .lock()
+                    .unwrap()
+                    .push((source_action_id, id, outcome));
+            }
+            Ok(Some(transition))
+        }
+        fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
+            Vec::new()
+        }
+    }
+
+    let mut peer =
+        crate::peers::tests::slow_peer::PausedPeer::with_relay_genesis(retained_genesis()).await;
+    let fixture = crate::peers::tests::fixture();
+    let factory = Arc::new(RelayFactory(
+        consensus_registry::create_verifier_bundle((*peer.genesis).clone())
+            .unwrap()
+            .into(),
+    ));
+    let plain = peer.protocol_send();
+    let known = runtime_transport::CanonicalProtocolSend::new(
+        types::strict_encode(plain.core()).unwrap().into(),
+        Arc::from(b"payload\0".as_slice()),
+        &crate::peers::tests::RELAY_CODEC,
+        4096,
+    )
+    .unwrap();
+    let mut incoming_core = known.core().clone();
+    incoming_core.sender = NodeId(2);
+    let incoming = runtime_transport::CanonicalProtocolSend::new(
+        types::strict_encode(&incoming_core).unwrap().into(),
+        Arc::from(b"payload\0".as_slice()),
+        &crate::peers::tests::RELAY_CODEC,
+        4096,
+    )
+    .unwrap();
+    peer.resume();
+    peer.remote_sender
+        .send_protocol_tracked(&incoming)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !peer.peers.knows_protocol_payload(NodeId(2), &known) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut occupied = Vec::new();
+    for marker in 10..=u8::MAX {
+        match peer
+            .peers
+            .reserve_protocol_send(NodeId(2), &peer.protocol_send_variant(marker))
+        {
+            Ok(reservation) => occupied.push(reservation),
+            Err(P2pSendError::Transport(runtime_transport::TransportError::WouldBlock)) => break,
+            Err(error) => panic!("unexpected reservation failure: {error}"),
+        }
+    }
+    assert!(!occupied.is_empty());
+    assert!(matches!(
+        peer.peers.reserve_protocol_send(NodeId(2), &known),
+        Err(P2pSendError::Transport(
+            runtime_transport::TransportError::WouldBlock
+        ))
+    ));
+
+    let completions = Arc::new(Mutex::new(Vec::new()));
+    let other = peer.protocol_send_variant(1);
+    let running = test_host(Box::new(SendProbe {
+        next: EngineActionIntent::Direct {
+            declared_object_refs: Vec::new(),
+            body: CanonicalActionBody::SendPeer {
+                recipient: NodeId(2),
+                message_id: Hash32(known.message_id().0),
+                message_core_borsh: types::strict_encode(known.core()).unwrap().into(),
+                payload_borsh: Arc::from(b"payload\0".as_slice()),
+                auth_kind: known.core().auth_kind as u8,
+            },
+        },
+        unknown: EngineActionIntent::Direct {
+            declared_object_refs: Vec::new(),
+            body: CanonicalActionBody::SendPeer {
+                recipient: NodeId(2),
+                message_id: Hash32(other.message_id().0),
+                message_core_borsh: types::strict_encode(other.core()).unwrap().into(),
+                payload_borsh: Arc::from(b"payload\x01".as_slice()),
+                auth_kind: other.core().auth_kind as u8,
+            },
+        },
+        completions: Arc::clone(&completions),
+    }));
+    let host = running.handle.clone();
+    let mut lanes = running.lanes;
+    let (_directory, coordinator) = coordinator_for(&peer.genesis);
+    let context = SendWorkerContext {
+        host: host.clone(),
+        local_auth: Arc::new(
+            LocalProtocolAuthenticator::new(
+                Arc::clone(&peer.genesis),
+                NodeId(1),
+                fixture.signing_a,
+                &fixture.agreement_a,
+            )
+            .unwrap(),
+        ),
+        p2p: peer.peers.clone(),
+        local_node_id: NodeId(1),
+        coordinator,
+        max_object_bytes: 4096,
+        control_send_reserve: 0,
+    };
+    let (input, receiver) = tokio::sync::mpsc::channel(1);
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(send_loop(
+        receiver,
+        factory.clone(),
+        context.clone(),
+        1,
+        1,
+        1,
+        stopped,
+    ));
+    hint(&host, 1).await;
+    let unknown = lanes.send.recv().await.unwrap();
+    // This task fills the only resident slot and blocks its SEND class on ACK capacity.
+    input.send(unknown).await.unwrap();
+    hint(&host, 2).await;
+    let echo = lanes.send.recv().await.unwrap();
+    let echo_ticket = echo.context.ticket;
+    input.send(echo).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while completions.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("known echo must bypass the blocked full resident queue");
+    assert_eq!(
+        *completions.lock().unwrap(),
+        [(echo_ticket.action_id, known.message_id(), 2)]
+    );
+    assert_eq!(host.status().await.unwrap().pending_actions, 1);
+    assert!(peer.received_protocol_ids.lock().unwrap().is_empty());
+    assert!(matches!(
+        peer.peers.reserve_protocol_send(NodeId(2), &known),
+        Err(P2pSendError::Transport(
+            runtime_transport::TransportError::WouldBlock
+        ))
+    ));
+
+    // Admission pressure on unknown payloads is retryable, never silently ACKed.
+    hint(&host, 3).await;
+    let retry = lanes.send.recv().await.unwrap();
+    let retry_ticket = retry.context.ticket;
+    input.send(retry).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while completions.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        completions.lock().unwrap()[1],
+        (retry_ticket.action_id, other.message_id(), 3)
+    );
+    shutdown.send(()).unwrap();
+    worker.await.unwrap().unwrap();
+
+    // Knowledge cannot bypass sender, authentication-kind or action-ID validation.
+    for (mismatch, expected) in [
+        (0, "SEND authentication kind mismatch"),
+        (1, "SEND message ID mismatch"),
+        (2, "SEND core sender is not the local validator"),
+    ] {
+        hint(&host, 4).await;
+        let mut invalid = lanes.send.recv().await.unwrap();
+        match mismatch {
+            0 => invalid.auth_kind = types::AuthKind::AuthenticatedChannel as u8,
+            1 => invalid.message_id = Hash32([0xff; 32]),
+            _ => invalid.message_core_borsh = types::strict_encode(&incoming_core).unwrap().into(),
+        }
+        let (input, receiver) = tokio::sync::mpsc::channel(1);
+        let (_shutdown, stopped) = tokio::sync::oneshot::channel();
+        input.send(invalid).await.unwrap();
+        let error = send_loop(receiver, factory.clone(), context.clone(), 1, 1, 1, stopped)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected));
+        assert_eq!(completions.lock().unwrap().len(), 2);
+    }
+    drop(occupied);
+    host.shutdown().await.unwrap();
+    running.task.await.unwrap().unwrap();
 }

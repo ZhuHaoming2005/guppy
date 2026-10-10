@@ -3,15 +3,32 @@ use super::{
     FrameLimits, GenesisContext, MAX_CONTROL_BODY_BYTES, NodeId, ProtocolCodec,
     ProtocolMessageCore, Receiver, Sender, SessionBody, SessionFrame, SyncEvent, SyncScope,
     TransactionBatchLimits, TransactionFrame, TransactionResultBatch, TransportControl,
-    TransportError, TryRecvError, TrySendError, TxGossipResult, encoded_len_varint, encoding,
-    key_len, mpsc, payload_hash, strict_decode, strict_encode,
+    TransportError, TryRecvError, TrySendError, TxGossipResult, encoding, mpsc, payload_hash,
+    strict_decode, strict_encode,
 };
-use crate::multiplex::{MESSAGE_QUANTUM, OutboundFragments, WriteCompletion};
+use crate::multiplex::{
+    MESSAGE_QUANTUM, OutboundFragments, WriteCompletion, encoded_length_delimited_field_len,
+};
+
+type PreparedOutbound = Result<(crate::delta::Encoder, OutboundFragments), TransportError>;
+
+#[derive(Debug)]
+struct PendingPreparation {
+    lane: usize,
+    task: tokio::task::JoinHandle<PreparedOutbound>,
+}
+
+impl Drop for PendingPreparation {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct QueuedBody {
     pub(crate) body: SessionBody,
-    pub(crate) content: Option<std::sync::Arc<std::sync::OnceLock<prost::bytes::Bytes>>>,
+    pub(crate) content: Option<std::sync::Arc<crate::multiplex::SharedFrameContent>>,
+    pub(crate) delta: bool,
 }
 
 impl From<SessionBody> for QueuedBody {
@@ -19,7 +36,63 @@ impl From<SessionBody> for QueuedBody {
         Self {
             body,
             content: None,
+            delta: false,
         }
+    }
+}
+
+/// Immutable validated batch encoding shared across peers and retries.
+#[derive(Clone, Debug)]
+pub struct CanonicalTransactionBatch {
+    frame: TransactionFrame,
+    content: std::sync::Arc<crate::multiplex::SharedFrameContent>,
+    count: usize,
+    max_item_bytes: usize,
+    transaction_bytes: usize,
+}
+
+impl CanonicalTransactionBatch {
+    /// # Errors
+    /// Rejects empty or oversized batches before encoding them.
+    pub fn new(
+        candidates: &[&[u8]],
+        max_item_bytes: usize,
+        limits: TransactionBatchLimits,
+    ) -> Result<Self, TransportError> {
+        let SessionBody::Transaction(frame) =
+            transaction_batch_body(candidates, max_item_bytes, limits)?
+        else {
+            unreachable!("transaction batch encoder");
+        };
+        Ok(Self {
+            frame,
+            content: std::sync::Arc::default(),
+            count: candidates.len(),
+            max_item_bytes: candidates
+                .iter()
+                .map(|bytes| bytes.len())
+                .max()
+                .unwrap_or(0),
+            transaction_bytes: candidates.iter().map(|bytes| bytes.len()).sum(),
+        })
+    }
+
+    pub(crate) fn queued_for(
+        &self,
+        max_item_bytes: usize,
+        limits: TransactionBatchLimits,
+    ) -> Result<QueuedBody, TransportError> {
+        if self.max_item_bytes > max_item_bytes
+            || self.count > limits.max_transactions
+            || self.transaction_bytes > limits.max_transaction_bytes
+        {
+            return Err(TransportError::Limit("shared transaction batch"));
+        }
+        Ok(QueuedBody {
+            body: SessionBody::Transaction(self.frame.clone()),
+            content: Some(self.content.clone()),
+            delta: false,
+        })
     }
 }
 
@@ -61,6 +134,7 @@ pub fn peer_outbound_queue(
             frame_limits,
             completed: None,
             record_deadline: None,
+            preparing: None,
         },
     ))
 }
@@ -94,6 +168,7 @@ pub struct PeerOutboundReceiver {
     frame_limits: FrameLimits,
     completed: Option<WriteCompletion>,
     record_deadline: Option<tokio::time::Instant>,
+    preparing: Option<PendingPreparation>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,38 +237,6 @@ impl PeerOutboundSender {
         self.validate_body(body)
     }
 
-    /// Reserves one bounded protocol slot before invoking the body builder.
-    /// Queue saturation therefore performs no codec, hashing, signing, or MAC
-    /// work and consumes no wire sequence.
-    #[cfg(test)]
-    pub(crate) fn try_send_protocol_with(
-        &self,
-        large: bool,
-        build: impl FnOnce() -> Result<SessionBody, TransportError>,
-    ) -> Result<(), TransportError> {
-        let sender = if large {
-            &self.sync_sender
-        } else {
-            &self.priority_sender
-        };
-        let permit = sender.try_reserve().map_err(|error| match error {
-            TrySendError::Full(()) => TransportError::QueueFull,
-            TrySendError::Closed(()) => TransportError::QueueClosed,
-        })?;
-        let body = build()?;
-        if !matches!(body, SessionBody::Protocol(_)) {
-            return Err(TransportError::Domain("reserved protocol body"));
-        }
-        self.validate_body(&body)?;
-        if sender.is_closed() {
-            return Err(TransportError::QueueClosed);
-        }
-        // The receiver can still close immediately after this check, just as
-        // it can close immediately after an ordinary successful enqueue.
-        permit.send(body.into());
-        Ok(())
-    }
-
     /// Reserves synchronization-lane capacity before building a body.
     /// Saturation therefore performs no strict encoding or chunk hashing.
     pub(crate) fn try_send_sync_with(
@@ -216,6 +259,29 @@ impl PeerOutboundSender {
             return Err(TransportError::QueueClosed);
         }
         permit.send(body.into());
+        Ok(())
+    }
+
+    pub(crate) fn try_send_candidates_with(
+        &self,
+        build: impl FnOnce() -> Result<QueuedBody, TransportError>,
+    ) -> Result<(), TransportError> {
+        let permit = self
+            .bulk_sender
+            .try_reserve()
+            .map_err(|error| match error {
+                TrySendError::Full(()) => TransportError::QueueFull,
+                TrySendError::Closed(()) => TransportError::QueueClosed,
+            })?;
+        let body = build()?;
+        if !matches!(&body.body, SessionBody::Transaction(frame) if frame.kind == Some(1)) {
+            return Err(TransportError::Domain("reserved transaction batch"));
+        }
+        self.validate_body(&body.body)?;
+        if self.bulk_sender.is_closed() {
+            return Err(TransportError::QueueClosed);
+        }
+        permit.send(body);
         Ok(())
     }
 
@@ -302,15 +368,44 @@ impl PeerOutboundReceiver {
     pub fn try_recv(&mut self) -> Result<Option<ConnectionFrame>, TransportError> {
         self.fill_pending();
         if self.pending.iter().all(Option::is_none) {
-            return if self.all_receivers_closed() {
+            return if self.all_receivers_closed() && self.preparing.is_none() {
                 Err(TransportError::QueueClosed)
             } else {
                 Ok(None)
             };
         }
 
-        let body = self.select_pending_body()?;
-        self.frame(body).map(Some)
+        self.select_pending_body(true)?
+            .map(|body| self.frame(body))
+            .transpose()
+    }
+
+    /// Batch only ready small priority frames paid for by existing byte credit.
+    /// Do not prepare another lane or replenish credit ahead of its fair turn.
+    pub(crate) fn try_recv_priority(&mut self) -> Result<Option<ConnectionFrame>, TransportError> {
+        self.fill_pending();
+        let Some(body) = self.pending[0].as_ref() else {
+            return Ok(None);
+        };
+        if body.delta
+            || body.body.encoded_len() > MESSAGE_QUANTUM
+            || self.pending_frame_bytes(0, &body.body) > self.byte_deficit[0]
+        {
+            return Ok(None);
+        }
+        self.byte_deficit[0] -= self.pending_frame_bytes(0, &body.body);
+        let body = self.pending[0].take().expect("ready priority frame");
+        self.record_deadline = self.fragments[0]
+            .as_ref()
+            .map(|fragments| fragments.deadline);
+        self.completed = match self.fragments[0].as_ref() {
+            Some(fragment) if fragment.complete() => self.fragments[0]
+                .take()
+                .and_then(|fragment| fragment.completion),
+            Some(_) => None,
+            None => WriteCompletion::for_body(&body.body),
+        };
+        self.frame(body.body).map(Some)
     }
 
     /// Waits asynchronously for the next weighted-byte-fair frame.
@@ -319,30 +414,156 @@ impl PeerOutboundReceiver {
     ///
     /// Returns a terminal framing or sequence-exhaustion error.
     pub async fn recv(&mut self) -> Result<Option<ConnectionFrame>, TransportError> {
-        loop {
-            match self.try_recv() {
-                Ok(Some(frame)) => return Ok(Some(frame)),
-                Err(TransportError::QueueClosed) => return Ok(None),
-                Err(error) => return Err(error),
-                Ok(None) => {}
-            }
+        if self.wait_pending().await? {
+            self.try_recv()
+        } else {
+            Ok(None)
+        }
+    }
 
-            let received = tokio::select! {
-                body = self.priority_receiver.recv(), if !self.priority_receiver.is_closed() => {
-                    body.map(|body| (OutboundLane::Priority, body))
+    pub(crate) async fn recv_with_cpu_slots(
+        &mut self,
+        slots: &std::sync::Arc<crate::PeerCpuSlots>,
+    ) -> Result<Option<ConnectionFrame>, TransportError> {
+        loop {
+            if self.wait_pending().await? {
+                if let Some(frame) = self.try_recv_prepared()? {
+                    return Ok(Some(frame));
                 }
-                body = self.sync_receiver.recv(), if !self.sync_receiver.is_closed() => {
-                    body.map(|body| (OutboundLane::Sync, body))
+                let index = self.selected_lane();
+                if self.preparing.is_none() && self.needs_large_preparation(index) {
+                    let queued = self.pending[index].take().expect("selected large body");
+                    let mut encoder = std::mem::take(&mut self.encoders[index]);
+                    let limits = self.frame_limits;
+                    let slots = std::sync::Arc::clone(slots);
+                    self.preparing = Some(PendingPreparation {
+                        lane: index,
+                        task: tokio::spawn(async move {
+                            let bulk = slots
+                                .bulk_permit()
+                                .await
+                                .map_err(|_| TransportError::QueueClosed)?;
+                            let permit = slots
+                                .acquire_owned()
+                                .await
+                                .map_err(|_| TransportError::QueueClosed)?;
+                            tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let _bulk = bulk;
+                                let prepared = OutboundFragments::with_encoder(
+                                    queued.body,
+                                    queued.content.as_ref(),
+                                    limits,
+                                    &mut encoder,
+                                )?;
+                                Ok((encoder, prepared))
+                            })
+                            .await
+                            .map_err(|_| TransportError::Domain("peer encoder task"))?
+                        }),
+                    });
+                } else {
+                    // While another lane waits for CPU, use bounded priority credit.
+                    if self.pending[0]
+                        .as_ref()
+                        .is_some_and(|queued| queued.body.encoded_len() <= MESSAGE_QUANTUM)
+                    {
+                        let required = self.pending_frame_bytes(
+                            0,
+                            &self.pending[0].as_ref().expect("ready priority body").body,
+                        );
+                        self.byte_deficit[0] = self.byte_deficit[0]
+                            .max(OutboundLane::Priority.quantum())
+                            .max(required);
+                        self.schedule_cursor = 0;
+                        continue;
+                    }
+                    self.wait_input().await?;
                 }
-                body = self.bulk_receiver.recv(), if !self.bulk_receiver.is_closed() => {
-                    body.map(|body| (OutboundLane::Bulk, body))
-                }
-                else => None,
-            };
-            if let Some((lane, body)) = received {
-                self.pending[lane.index()] = Some(body);
+                continue;
+            }
+            return Ok(None);
+        }
+    }
+
+    async fn wait_pending(&mut self) -> Result<bool, TransportError> {
+        loop {
+            if self
+                .preparing
+                .as_ref()
+                .is_some_and(|preparing| preparing.task.is_finished())
+            {
+                let result =
+                    (&mut self.preparing.as_mut().expect("finished preparation").task).await;
+                self.finish_preparation(result)?;
+            }
+            self.fill_pending();
+            if self.pending.iter().any(Option::is_some) {
+                return Ok(true);
+            }
+            if self.all_receivers_closed() && self.preparing.is_none() {
+                return Ok(false);
+            }
+            self.wait_input().await?;
+        }
+    }
+
+    async fn wait_input(&mut self) -> Result<(), TransportError> {
+        let preparing_lane = self.preparing.as_ref().map(|preparing| preparing.lane);
+        let received = tokio::select! {
+            result = async { (&mut self.preparing.as_mut().expect("pending preparation").task).await }, if self.preparing.is_some() => {
+                self.finish_preparation(result)?;
+                None
+            }
+            body = self.priority_receiver.recv(), if !self.priority_receiver.is_closed() && self.pending[0].is_none() && preparing_lane != Some(0) => {
+                body.map(|body| (OutboundLane::Priority, body))
+            }
+            body = self.sync_receiver.recv(), if !self.sync_receiver.is_closed() && self.pending[1].is_none() && preparing_lane != Some(1) => {
+                body.map(|body| (OutboundLane::Sync, body))
+            }
+            body = self.bulk_receiver.recv(), if !self.bulk_receiver.is_closed() && self.pending[2].is_none() && preparing_lane != Some(2) => {
+                body.map(|body| (OutboundLane::Bulk, body))
+            }
+            else => None,
+        };
+        if let Some((lane, body)) = received {
+            self.pending[lane.index()] = Some(body);
+            if self.preparing.is_some() && lane == OutboundLane::Priority {
+                self.byte_deficit[0] = self.byte_deficit[0].max(lane.quantum());
+                self.schedule_cursor = 0;
             }
         }
+        Ok(())
+    }
+
+    fn finish_preparation(
+        &mut self,
+        result: Result<PreparedOutbound, tokio::task::JoinError>,
+    ) -> Result<(), TransportError> {
+        let index = self.preparing.take().expect("pending preparation").lane;
+        let (encoder, mut fragments) =
+            result.map_err(|_| TransportError::Domain("peer preparation task"))??;
+        self.encoders[index] = encoder;
+        self.pending[index] = Some(fragments.next(index).into());
+        self.fragments[index] = Some(fragments);
+        Ok(())
+    }
+
+    pub(crate) fn try_recv_prepared(&mut self) -> Result<Option<ConnectionFrame>, TransportError> {
+        self.fill_pending();
+        if self.pending.iter().all(Option::is_none) {
+            return self.try_recv();
+        }
+        self.select_pending_body(false)?
+            .map(|body| self.frame(body))
+            .transpose()
+    }
+
+    fn needs_large_preparation(&self, index: usize) -> bool {
+        self.fragments[index].is_none()
+            && self.pending[index]
+                .as_ref()
+                .is_some_and(|queued| queued.body.encoded_len() > MESSAGE_QUANTUM)
     }
 
     fn receiver(&mut self, lane: OutboundLane) -> &mut Receiver<QueuedBody> {
@@ -356,6 +577,13 @@ impl PeerOutboundReceiver {
     fn fill_pending(&mut self) {
         for lane in OUTBOUND_LANES {
             let index = lane.index();
+            if self
+                .preparing
+                .as_ref()
+                .is_some_and(|preparing| preparing.lane == index)
+            {
+                continue;
+            }
             if self.pending[index].is_none() && self.fragments[index].is_none() {
                 match self.receiver(lane).try_recv() {
                     Ok(body) => self.pending[index] = Some(body),
@@ -374,49 +602,82 @@ impl PeerOutboundReceiver {
         }
     }
 
-    fn select_pending_body(&mut self) -> Result<SessionBody, TransportError> {
+    fn select_pending_body(
+        &mut self,
+        prepare_large: bool,
+    ) -> Result<Option<SessionBody>, TransportError> {
         'select: loop {
+            let index = self.selected_lane();
+            let body = self.pending[index].as_ref().expect("selected pending body");
+            let encoded_bytes = self.pending_frame_bytes(index, &body.body);
+            // Prepare only the selected lane. A ready vote/ACK must not
+            // wait for serialization or compression in another lane.
+            if self.fragments[index].is_none()
+                && body.delta
+                && crate::multiplex::small_protocol_payload(&body.body).is_some()
+            {
+                let fragments = OutboundFragments::repeated_small(
+                    &body.body,
+                    body.content.as_ref(),
+                    self.frame_limits,
+                    &mut self.encoders[index],
+                )?;
+                if let Some(mut fragments) = fragments {
+                    self.pending[index] = Some(fragments.next(index).into());
+                    self.fragments[index] = Some(fragments);
+                } else {
+                    self.pending[index]
+                        .as_mut()
+                        .expect("selected small body")
+                        .delta = false;
+                }
+                continue 'select;
+            }
+            if self.fragments[index].is_none() && body.body.encoded_len() > MESSAGE_QUANTUM {
+                if !prepare_large {
+                    return Ok(None);
+                }
+                let body = self.pending[index].take().expect("selected body");
+                let mut fragments = OutboundFragments::with_encoder(
+                    body.body,
+                    body.content.as_ref(),
+                    self.frame_limits,
+                    &mut self.encoders[index],
+                )?;
+                self.pending[index] = Some(fragments.next(index).into());
+                self.fragments[index] = Some(fragments);
+                continue 'select;
+            }
+            self.byte_deficit[index] -= encoded_bytes;
+            // Keep serving this lane while its byte share can pay for
+            // the next frame. Once it cannot, the scan advances to the
+            // other lanes before adding another round of credit.
+            self.schedule_cursor = index;
+            let body = self.pending[index]
+                .take()
+                .expect("selected pending outbound body");
+            self.record_deadline = self.fragments[index]
+                .as_ref()
+                .map(|fragment| fragment.deadline);
+            self.completed = match self.fragments[index].as_ref() {
+                Some(fragment) if fragment.complete() => self.fragments[index]
+                    .take()
+                    .and_then(|fragment| fragment.completion),
+                Some(_) => None,
+                None => WriteCompletion::for_body(&body.body),
+            };
+            return Ok(Some(body.body));
+        }
+    }
+
+    fn selected_lane(&mut self) -> usize {
+        loop {
             for offset in 0..OUTBOUND_LANES.len() {
                 let index = (self.schedule_cursor + offset) % OUTBOUND_LANES.len();
-                let Some(body) = self.pending[index].as_ref() else {
-                    continue;
-                };
-                let encoded_bytes = self.pending_frame_bytes(index, &body.body);
-                if encoded_bytes <= self.byte_deficit[index] {
-                    // Prepare only the selected lane. A ready vote/ACK must not
-                    // wait for serialization or compression in another lane.
-                    if self.fragments[index].is_none() && body.body.encoded_len() > MESSAGE_QUANTUM
-                    {
-                        let body = self.pending[index].take().expect("selected body");
-                        let mut fragments = OutboundFragments::with_encoder(
-                            body.body,
-                            body.content,
-                            self.frame_limits,
-                            &mut self.encoders[index],
-                        )?;
-                        self.pending[index] = Some(fragments.next(index).into());
-                        self.fragments[index] = Some(fragments);
-                        continue 'select;
-                    }
-                    self.byte_deficit[index] -= encoded_bytes;
-                    // Keep serving this lane while its byte share can pay for
-                    // the next frame. Once it cannot, the scan advances to the
-                    // other lanes before adding another round of credit.
-                    self.schedule_cursor = index;
-                    let body = self.pending[index]
-                        .take()
-                        .expect("selected pending outbound body");
-                    self.record_deadline = self.fragments[index]
-                        .as_ref()
-                        .map(|fragment| fragment.deadline);
-                    self.completed = match self.fragments[index].as_ref() {
-                        Some(fragment) if fragment.complete() => self.fragments[index]
-                            .take()
-                            .and_then(|fragment| fragment.completion),
-                        Some(_) => None,
-                        None => WriteCompletion::for_body(&body.body),
-                    };
-                    return Ok(body.body);
+                if let Some(body) = self.pending[index].as_ref()
+                    && self.pending_frame_bytes(index, &body.body) <= self.byte_deficit[index]
+                {
+                    return index;
                 }
             }
 
@@ -431,10 +692,18 @@ impl PeerOutboundReceiver {
     }
 
     fn pending_frame_bytes(&self, index: usize, body: &SessionBody) -> usize {
-        if self.fragments[index].is_none() && body.encoded_len() > MESSAGE_QUANTUM {
+        if self.fragments[index].is_none()
+            && (self.pending[index]
+                .as_ref()
+                .is_some_and(|queued| queued.delta)
+                || body.encoded_len() > MESSAGE_QUANTUM)
+        {
             // Reserve the first fragment's quantum before preparing a large body;
             // the exact encoded frame is charged after preparation.
-            MESSAGE_QUANTUM.min(self.frame_limits.wire.max_sync_chunk_bytes) + 128
+            body.encoded_len()
+                .min(MESSAGE_QUANTUM)
+                .min(self.frame_limits.wire.max_sync_chunk_bytes)
+                + 128
         } else {
             outbound_frame_encoded_len(self.handshake, u64::MAX, body)
         }
@@ -465,6 +734,10 @@ impl PeerOutboundReceiver {
         let next = sequence
             .checked_add(1)
             .ok_or(TransportError::SequenceExhausted)?;
+        if let Some(payload) = crate::multiplex::small_protocol_payload(&body) {
+            self.encoders[crate::multiplex::lane(&body)]
+                .remember_small(payload.clone(), self.frame_limits.max_frame_bytes)?;
+        }
         let frame = build_outbound_frame(self.handshake, sequence, body);
         self.next_sequence = next;
         Ok(frame)
@@ -511,12 +784,6 @@ pub(super) fn outbound_frame_encoded_len(
         .saturating_add(encoding::uint64::encoded_len(4, &sequence))
         .saturating_add(body.encoded_len());
     encoded_length_delimited_field_len(2, session_len)
-}
-
-pub(super) fn encoded_length_delimited_field_len(field_number: u32, bytes: usize) -> usize {
-    key_len(field_number)
-        .saturating_add(encoded_len_varint(u64::try_from(bytes).unwrap_or(u64::MAX)))
-        .saturating_add(bytes)
 }
 
 /// Coalesces admission-prepared candidate bytes without decoding or verifying
@@ -566,7 +833,7 @@ pub fn transaction_batch_body(
     }
     Ok(SessionBody::Transaction(TransactionFrame {
         kind: Some(1),
-        body_borsh,
+        body_borsh: body_borsh.into(),
     }))
 }
 
@@ -591,7 +858,7 @@ pub fn transaction_result_batch_body(
     }
     Ok(SessionBody::Transaction(TransactionFrame {
         kind: Some(2),
-        body_borsh,
+        body_borsh: body_borsh.into(),
     }))
 }
 

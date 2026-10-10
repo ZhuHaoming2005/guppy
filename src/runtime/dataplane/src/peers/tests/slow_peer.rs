@@ -38,6 +38,18 @@ enum ProtocolIngressBehavior {
 }
 
 impl PausedPeer {
+    pub(crate) async fn with_relay_genesis(genesis: GenesisContext) -> Self {
+        Self::with_options(
+            NodeId(2),
+            PausedPeerOptions {
+                genesis: Some(genesis),
+                relay: true,
+                ..PausedPeerOptions::default()
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn with_relay() -> Self {
         Self::with_options(
             NodeId(2),

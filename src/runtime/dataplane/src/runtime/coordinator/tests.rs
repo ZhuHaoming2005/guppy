@@ -284,6 +284,7 @@ async fn dropping_an_unpublished_consensus_aborts_host_and_worker_tasks() {
         .expect("worker reached its cancellation point");
 
     let consensus = ConsensusRuntime {
+        ingress_cache: crate::runtime::ingress_cache::IngressCache::new(8, 4096, false),
         host: handle,
         host_abort,
         lifecycle_generation: STARTUP_GENERATION,
@@ -409,6 +410,7 @@ async fn concurrent_generation_stops_wait_for_the_same_owner_drain() {
     started_receiver.await.expect("owner started");
 
     let consensus = Arc::new(ConsensusRuntime {
+        ingress_cache: crate::runtime::ingress_cache::IngressCache::new(8, 4096, false),
         host: handle,
         host_abort: host_abort.clone(),
         lifecycle_generation: STARTUP_GENERATION,

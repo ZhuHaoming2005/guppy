@@ -336,6 +336,22 @@ impl P2pHandle {
         })
     }
 
+    pub(crate) fn knows_protocol_payload(
+        &self,
+        peer: NodeId,
+        send: &runtime_transport::CanonicalProtocolSend,
+    ) -> bool {
+        let sessions = self
+            .inner
+            .sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.supervisor_alive()
+            && sessions
+                .get(&peer)
+                .is_some_and(|registered| registered.sender.knows_relay_payload(send))
+    }
+
     pub(crate) async fn wait_protocol_send_capacity(
         &self,
         peer: NodeId,
@@ -1271,13 +1287,10 @@ impl P2pHandle {
             outcome = self.drive_gossip_peer_with_completion_at(peer, gossip_now(), |batch| {
                 sent = true;
                 let (registration, sender) = self.registered_sender(peer)?;
-                let candidates = batch
-                    .items()
-                    .iter()
-                    .map(|transaction| transaction.canonical_bytes())
-                    .collect::<Vec<_>>();
                 sender
-                    .try_send_transaction_candidates(&candidates)
+                    .try_send_transaction_candidates_with(|max_item_bytes, limits| {
+                        batch.prepare(max_item_bytes, limits)
+                    })
                     .map(|receipt| GossipWriteCompletion::Transport {
                         receipt,
                         registration,

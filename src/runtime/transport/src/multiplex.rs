@@ -1,18 +1,54 @@
 //! Bounded message fragmentation on the existing authenticated, sequenced stream.
 
-use prost::{Message, bytes::Bytes};
+use prost::{
+    Message,
+    bytes::Bytes,
+    encoding::{encoded_len_varint, key_len},
+};
 use wire::{FrameContent, FrameFragment, SessionBody};
 
 use crate::{FrameLimits, TransportError};
 
 pub(crate) const MESSAGE_QUANTUM: usize = 16 * 1024;
 
+#[derive(Debug, Default)]
+pub(crate) struct SharedFrameContent {
+    bytes: std::sync::OnceLock<std::sync::Arc<Bytes>>,
+    delta: std::sync::OnceLock<crate::delta::DeltaTemplate>,
+}
+
+impl SharedFrameContent {
+    #[cfg(test)]
+    pub(crate) fn get(&self) -> Option<&std::sync::Arc<Bytes>> {
+        self.bytes.get()
+    }
+
+    fn get_or_init(&self, encode: impl FnOnce() -> Bytes) -> std::sync::Arc<Bytes> {
+        self.bytes
+            .get_or_init(|| std::sync::Arc::new(encode()))
+            .clone()
+    }
+}
+
+pub(crate) fn small_protocol_payload(body: &SessionBody) -> Option<&Bytes> {
+    match body {
+        SessionBody::Protocol(frame)
+            if frame.payload_borsh.len() >= 1024 && body.encoded_len() <= MESSAGE_QUANTUM =>
+        {
+            Some(&frame.payload_borsh)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn large_protocol(frame: &wire::ProtocolFrame) -> bool {
-    frame
-        .payload_borsh
-        .len()
-        .saturating_add(frame.content_attachment.len())
-        > MESSAGE_QUANTUM
+    encoded_length_delimited_field_len(10, frame.encoded_len()) > MESSAGE_QUANTUM
+}
+
+pub(crate) fn encoded_length_delimited_field_len(field_number: u32, bytes: usize) -> usize {
+    key_len(field_number)
+        .saturating_add(encoded_len_varint(u64::try_from(bytes).unwrap_or(u64::MAX)))
+        .saturating_add(bytes)
 }
 
 pub(crate) fn lane(body: &SessionBody) -> usize {
@@ -57,9 +93,68 @@ pub(crate) struct OutboundFragments {
 }
 
 impl OutboundFragments {
+    pub(crate) fn repeated_small(
+        body: &SessionBody,
+        content: Option<&std::sync::Arc<SharedFrameContent>>,
+        limits: FrameLimits,
+        encoder: &mut crate::delta::Encoder,
+    ) -> Result<Option<Self>, TransportError> {
+        let Some(payload) = small_protocol_payload(body) else {
+            return Ok(None);
+        };
+        let Some(id) = encoder.small_reference(payload) else {
+            return Ok(None);
+        };
+        let SessionBody::Protocol(frame) = body else {
+            unreachable!("small protocol body");
+        };
+        let encode = || {
+            Bytes::from(
+                FrameContent {
+                    body: Some(body.clone()),
+                }
+                .encode_to_vec(),
+            )
+        };
+        let bytes = content.map_or_else(
+            || std::sync::Arc::new(encode()),
+            |content| content.get_or_init(encode),
+        );
+        let offset = body.encoded_len() - frame.encoded_len()
+            + prost::encoding::bytes::encoded_len(1, &frame.message_core_borsh)
+            + prost::encoding::key_len(2)
+            + prost::encoding::encoded_len_varint(payload.len() as u64);
+        let mut packed = Vec::new();
+        crate::delta::write_literal(&mut packed, &bytes[..offset]);
+        crate::delta::write_copy(&mut packed, id, 0, payload.len());
+        crate::delta::write_literal(&mut packed, &bytes[offset + payload.len()..]);
+        if packed.len().saturating_add(32) >= bytes.len() {
+            return Ok(None);
+        }
+        let chunk_bytes = limits
+            .wire
+            .max_sync_chunk_bytes
+            .min(MESSAGE_QUANTUM)
+            .min(limits.max_frame_bytes.saturating_sub(128));
+        if chunk_bytes == 0 {
+            return Err(TransportError::Limit("fragment frame capacity"));
+        }
+        let decoded_bytes =
+            u32::try_from(bytes.len()).map_err(|_| TransportError::Limit("fragment body bytes"))?;
+        encoder.remember_small(payload.clone(), limits.max_frame_bytes)?;
+        Ok(Some(Self {
+            bytes: Bytes::from(packed),
+            offset: 0,
+            chunk_bytes,
+            decoded_bytes,
+            completion: WriteCompletion::for_body(body),
+            deadline: tokio::time::Instant::now() + crate::bridge::frame_write_timeout(bytes.len()),
+        }))
+    }
+
     pub(crate) fn with_encoder(
         body: SessionBody,
-        content: Option<std::sync::Arc<std::sync::OnceLock<Bytes>>>,
+        content: Option<&std::sync::Arc<SharedFrameContent>>,
         limits: FrameLimits,
         encoder: &mut crate::delta::Encoder,
     ) -> Result<Self, TransportError> {
@@ -74,15 +169,19 @@ impl OutboundFragments {
         }
         let encode = || Bytes::from(FrameContent { body: Some(body) }.encode_to_vec());
         let bytes = match content {
-            Some(content) => content.get_or_init(encode).clone(),
-            None => encode(),
+            Some(content) => content.get_or_init(encode),
+            None => std::sync::Arc::new(encode()),
         };
         if bytes.len() > limits.max_frame_bytes || bytes.len() > u32::MAX as usize {
             return Err(TransportError::Limit("fragment body bytes"));
         }
         let deadline =
             tokio::time::Instant::now() + crate::bridge::frame_write_timeout(bytes.len());
-        let (bytes, decoded_bytes) = encoder.encode(bytes, limits.max_frame_bytes)?;
+        let (bytes, decoded_bytes) = encoder.encode_shared(
+            &bytes,
+            limits.max_frame_bytes,
+            content.as_ref().map(|content| &content.delta),
+        )?;
         Ok(Self {
             deadline,
             bytes,
@@ -136,6 +235,11 @@ impl InboundFragments {
                 return Err(TransportError::Domain(
                     "interleaved body within traffic lane",
                 ));
+            }
+            if let Some(payload) = small_protocol_payload(&body) {
+                // A decoded payload can alias a larger wire buffer; retain only its bounded bytes.
+                self.dictionaries[lane(&body)]
+                    .remember(Bytes::copy_from_slice(payload), limits.max_frame_bytes)?;
             }
             return Ok(Some(body));
         };
@@ -196,7 +300,10 @@ impl InboundFragments {
             return Err(TransportError::Domain("fragment traffic lane"));
         }
         body.validate(limits.wire)?;
-        self.dictionaries[index].remember(bytes, limits.max_frame_bytes)?;
+        self.dictionaries[index].remember(
+            small_protocol_payload(&body).map_or(bytes, |payload| Bytes::copy_from_slice(payload)),
+            limits.max_frame_bytes,
+        )?;
         Ok(Some(body))
     }
 }
@@ -204,6 +311,69 @@ impl InboundFragments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_references_survive_mixed_history_and_protobuf_length_boundaries() {
+        for core_bytes in [127, 128, 256] {
+            for payload_bytes in [1024, 3072, 15000] {
+                let mut encoder = crate::delta::Encoder::default();
+                let mut incoming = InboundFragments::default();
+                let payload = Bytes::from(vec![7; payload_bytes]);
+                let body = SessionBody::Protocol(wire::ProtocolFrame {
+                    message_core_borsh: Bytes::from(vec![3; core_bytes]),
+                    payload_borsh: payload.clone(),
+                    auth_tag: vec![9; 64],
+                    content_attachment: Bytes::from(vec![5; 128]),
+                    content_object_kind: Some(1),
+                    content_object_id: vec![6; 32],
+                });
+                encoder
+                    .remember_small(payload.clone(), limits().max_frame_bytes)
+                    .unwrap();
+                assert_eq!(
+                    incoming.accept(body.clone(), limits()).unwrap(),
+                    Some(body.clone())
+                );
+                let large = SessionBody::Control(wire::TransportControl {
+                    kind: Some(1),
+                    body_borsh: vec![4; 32768],
+                });
+                let mut fragments =
+                    OutboundFragments::with_encoder(large.clone(), None, limits(), &mut encoder)
+                        .unwrap();
+                let mut restored = None;
+                while !fragments.complete() {
+                    restored = incoming.accept(fragments.next(0), limits()).unwrap();
+                }
+                assert_eq!(restored, Some(large));
+                let mut repeated = body.clone();
+                let SessionBody::Protocol(frame) = &mut repeated else {
+                    unreachable!();
+                };
+                frame.message_core_borsh = Bytes::from(vec![8; core_bytes + 1]);
+                frame.auth_tag = vec![2; 32];
+                let mut fragments =
+                    OutboundFragments::repeated_small(&repeated, None, limits(), &mut encoder)
+                        .unwrap()
+                        .unwrap();
+                let mut restored = None;
+                while !fragments.complete() {
+                    restored = incoming.accept(fragments.next(0), limits()).unwrap();
+                }
+                assert_eq!(restored, Some(repeated.clone()));
+                assert_eq!(encoder.small_reference(&payload), Some(2));
+                let mut fragments =
+                    OutboundFragments::repeated_small(&repeated, None, limits(), &mut encoder)
+                        .unwrap()
+                        .unwrap();
+                let mut restored = None;
+                while !fragments.complete() {
+                    restored = incoming.accept(fragments.next(0), limits()).unwrap();
+                }
+                assert_eq!(restored, Some(repeated));
+            }
+        }
+    }
 
     fn limits() -> FrameLimits {
         FrameLimits {
@@ -240,7 +410,7 @@ mod tests {
             }),
             SessionBody::Transaction(wire::TransactionFrame {
                 kind: Some(1),
-                body_borsh: vec![3; 32 * 1024],
+                body_borsh: (vec![3; 32 * 1024]).into(),
             }),
         ];
         let mut encoders: [crate::delta::Encoder; 3] =

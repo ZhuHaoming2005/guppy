@@ -26,15 +26,52 @@ use crate::{
     DeferredTransactionCandidates, EstablishedHandshake, EstablishedSession, InboundEvent,
     PeerOutboundReceiver, PeerOutboundSender, SessionAuthenticator, StartupIgnore,
     StartupIgnoreDecision, SyncAuthenticator, SyncEvent, TransactionBatchLimits, TransportError,
-    control_body, peer_outbound_queue, transaction_batch_body, transaction_result_batch_body,
+    control_body, peer_outbound_queue, transaction_result_batch_body,
 };
 
 const FRAME_WRITE_BASE_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_WRITE_MAX_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAME_WRITE_MIN_BYTES_PER_SECOND: usize = 64 * 1024;
 
+/// Shared network CPU budget; bulky work leaves one slot for bounded control frames.
+#[derive(Debug)]
+pub struct PeerCpuSlots {
+    all: Arc<tokio::sync::Semaphore>,
+    bulk: Arc<tokio::sync::Semaphore>,
+}
+
+impl PeerCpuSlots {
+    #[must_use]
+    pub fn new(workers: usize) -> Self {
+        let workers = workers.max(1);
+        Self {
+            all: Arc::new(tokio::sync::Semaphore::new(workers)),
+            bulk: Arc::new(tokio::sync::Semaphore::new(
+                workers.saturating_sub(1).max(1),
+            )),
+        }
+    }
+
+    pub(crate) async fn acquire_owned(
+        self: Arc<Self>,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        Arc::clone(&self.all).acquire_owned().await
+    }
+
+    pub(crate) async fn bulk_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        Arc::clone(&self.bulk).acquire_owned().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        self.all.available_permits()
+    }
+}
+
 /// Maximum unacknowledged transaction batches per peer in either direction.
-// ponytail: fixed receive window; negotiate peer credits before raising it.
+// shortcut: fixed receive window; negotiate peer credits before raising it.
 pub const MAX_TRANSACTION_GOSSIP_WINDOW: usize = 4;
 
 struct ProtocolDispatchQueue {
@@ -131,6 +168,39 @@ impl ProtocolDispatchQueue {
 #[cfg(test)]
 mod protocol_dispatch_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bulk_cpu_budget_leaves_control_capacity_and_releases_on_cancellation() {
+        for workers in [1, 2, 4] {
+            let slots = Arc::new(PeerCpuSlots::new(workers));
+            let mut busy = Vec::new();
+            for _ in 0..workers.saturating_sub(1).max(1) {
+                busy.push((
+                    slots.bulk_permit().await.unwrap(),
+                    slots.clone().acquire_owned().await.unwrap(),
+                ));
+            }
+            let mut blocked = Box::pin(slots.bulk_permit());
+            tokio::select! {
+                _ = &mut blocked => panic!("bulky work exceeded its reserved budget"),
+                () = tokio::task::yield_now() => {}
+            }
+            if workers > 1 {
+                let control =
+                    tokio::time::timeout(Duration::from_secs(1), slots.clone().acquire_owned())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(slots.available_permits(), 0);
+                drop(control);
+            }
+            drop(blocked);
+            drop(busy);
+            assert_eq!(slots.available_permits(), workers);
+            let _bulk = slots.bulk_permit().await.unwrap();
+            let _cpu = slots.clone().acquire_owned().await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn protocol_fifo_counts_active_and_waiting_against_the_resident_bound() {
@@ -256,7 +326,7 @@ pub struct PeerSessionConfig {
     /// Selected protocol's strict opaque codec.
     pub codec: Arc<dyn ProtocolCodecProvider>,
     /// Node-wide CPU bound, shared across sessions and retained by running jobs.
-    pub decode_slots: Arc<tokio::sync::Semaphore>,
+    pub cpu_slots: Arc<PeerCpuSlots>,
     /// Transaction coalescing limits.
     pub transaction_batch_limits: TransactionBatchLimits,
     /// Maximum complete frame bytes enforced by the TLS adapter.
@@ -597,50 +667,30 @@ impl RemotePeerSender {
             permit.send(crate::session::QueuedBody {
                 body,
                 content: send.shared_frame_content(),
+                delta: send.use_delta(),
             });
             Ok(())
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn try_send_protocol_tracked(
+    /// Reserves queue capacity before obtaining a shared canonical batch.
+    /// # Errors
+    /// Returns validation, framing, full or closed failures without a receipt.
+    pub fn try_send_transaction_candidates_with(
         &self,
-        send: &CanonicalProtocolSend,
+        build: impl FnOnce(
+            usize,
+            TransactionBatchLimits,
+        ) -> Result<crate::CanonicalTransactionBatch, TransportError>,
     ) -> Result<FrameWriteReceipt, TransportError> {
         self.ensure_ready()?;
-        let large = send.is_large();
-        let tracker = if large {
-            &self.protocol_data_writes
-        } else {
-            &self.protocol_writes
-        };
-        tracker.try_enqueue(|| {
-            self.queue.try_send_protocol_with(large, move || {
-                let body = self.authenticator.protocol_body(send)?;
+        self.candidate_writes.try_enqueue(|| {
+            self.queue.try_send_candidates_with(|| {
+                let batch = build(self.max_transaction_bytes, self.transaction_batch_limits)?;
                 self.ensure_ready()?;
-                Ok(body)
+                batch.queued_for(self.max_transaction_bytes, self.transaction_batch_limits)
             })
         })
-    }
-
-    /// Queues one bounded batch of admission-prepared canonical candidates.
-    /// No typed transaction parsing or signature work occurs here.
-    ///
-    /// # Errors
-    ///
-    /// Returns exact batch, framing, full, or closed failure.
-    pub fn try_send_transaction_candidates(
-        &self,
-        candidates: &[&[u8]],
-    ) -> Result<FrameWriteReceipt, TransportError> {
-        self.ensure_ready()?;
-        let body = transaction_batch_body(
-            candidates,
-            self.max_transaction_bytes,
-            self.transaction_batch_limits,
-        )?;
-        self.candidate_writes
-            .try_enqueue(|| self.queue.try_send(body))
     }
 
     /// Waits for reserved result/control capacity and queues one atomic result
@@ -884,15 +934,20 @@ pub fn spawn_peer_session(
         let candidate_startup_ignore = startup_ignore.clone();
         let candidate_response_sender = response_sender.clone();
         let protocol_response_sender = response_sender.clone();
-        let candidate_decode_slots = Arc::clone(&config.decode_slots);
+        let candidate_cpu_slots = Arc::clone(&config.cpu_slots);
         let candidate_loop = async move {
             while let Some(candidates) = candidate_receiver.recv().await {
-                let permit = Arc::clone(&candidate_decode_slots)
+                let bulk = candidate_cpu_slots
+                    .bulk_permit()
+                    .await
+                    .map_err(|_| TransportError::QueueClosed)?;
+                let permit = Arc::clone(&candidate_cpu_slots)
                     .acquire_owned()
                     .await
                     .map_err(|_| TransportError::QueueClosed)?;
                 let event = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
+                    let _bulk = bulk;
                     candidates.decode()
                 })
                 .await
@@ -1001,13 +1056,25 @@ pub fn spawn_peer_session(
                     }
                     (current, Ok(AcceptedInbound::Pending))
                 } else {
-                    let permit = Arc::clone(&config.decode_slots)
+                    let bulk = if frame_needs_bulk_cpu(&frame) {
+                        Some(
+                            config
+                                .cpu_slots
+                                .bulk_permit()
+                                .await
+                                .map_err(|_| TransportError::QueueClosed)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let permit = Arc::clone(&config.cpu_slots)
                         .acquire_owned()
                         .await
                         .map_err(|_| TransportError::QueueClosed)?;
                     let codec = Arc::clone(&config.codec);
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
+                        let _bulk = bulk;
                         let accepted =
                             current.accept_inbound_deferred_candidates(frame, codec.codec());
                         (current, accepted)
@@ -1082,6 +1149,7 @@ pub fn spawn_peer_session(
             Ok::<(), TransportError>(())
         };
         let (writer_shutdown, writer_shutdown_receiver) = oneshot::channel();
+        let encoder_slots = Arc::clone(&config.cpu_slots);
         // A reader's synchronous codec work must not prevent the writer from
         // being polled on another runtime worker. The set aborts it on teardown.
         let mut writers = tokio::task::JoinSet::new();
@@ -1098,6 +1166,7 @@ pub fn spawn_peer_session(
                 ],
                 writer_shutdown_receiver,
                 writer_cancelled,
+                encoder_slots,
             )
             .await
         });
@@ -1150,6 +1219,20 @@ pub fn spawn_peer_session(
     })
 }
 
+fn frame_needs_bulk_cpu(frame: &wire::ConnectionFrame) -> bool {
+    match frame.body.as_ref() {
+        Some(wire::ConnectionBody::Session(session)) => match session.body.as_ref() {
+            Some(wire::SessionBody::Fragment(fragment)) => {
+                fragment.total_bytes as usize > crate::multiplex::MESSAGE_QUANTUM
+                    || fragment.decoded_bytes as usize > crate::multiplex::MESSAGE_QUANTUM
+            }
+            Some(body) => body.encoded_len() > crate::multiplex::MESSAGE_QUANTUM,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 async fn write_peer_frames(
     writer: &mut crate::AuthenticatedFrameWriter,
     mut receiver: PeerOutboundReceiver,
@@ -1157,16 +1240,17 @@ async fn write_peer_frames(
     trackers: [&FrameWriteTracker; 4],
     mut shutdown: oneshot::Receiver<()>,
     cancelled: Arc<AtomicBool>,
+    cpu_slots: Arc<PeerCpuSlots>,
 ) -> Result<(), TransportError> {
     let mut draining = false;
     let mut frames = Vec::with_capacity(16);
     let mut completions = Vec::with_capacity(16);
     loop {
         let frame = if draining {
-            receiver.recv().await?
+            receiver.recv_with_cpu_slots(&cpu_slots).await?
         } else {
             tokio::select! {
-                value = receiver.recv() => value?,
+                value = receiver.recv_with_cpu_slots(&cpu_slots) => value?,
                 value = &mut shutdown => match value {
                     Ok(()) => {
                         receiver.close();
@@ -1194,10 +1278,13 @@ async fn write_peer_frames(
         let mut bytes = frame.encoded_len();
         let mut priority = priority_frame(&frame);
         frames.push(frame);
-        // Never wait to form a batch. A ready priority frame ends it, and an
-        // initial priority frame is flushed immediately on its own.
-        while !priority && frames.len() < 16 && bytes < 64 * 1024 {
-            let frame = match receiver.try_recv() {
+        // Never wait to form a batch or prepare a bulk body after a priority frame.
+        while frames.len() < 16 && bytes < 64 * 1024 {
+            let frame = match if priority {
+                receiver.try_recv_priority()
+            } else {
+                receiver.try_recv_prepared()
+            } {
                 Ok(Some(frame)) => frame,
                 Ok(None) | Err(TransportError::QueueClosed) => break,
                 Err(error) => return Err(error),

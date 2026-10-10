@@ -50,10 +50,22 @@ validation joins pending jobs for the block before checking content availability
 Up to eight prepared blocks avoid repeated decoding and signature preparation;
 execution still checks the captured parent and resulting state root.
 Both optional caches share a byte budget derived from the genesis content bounds.
+
+After authentication and decoding, concurrent identical relay payloads share
+one admission attempt. Successful admissions suppress later copies with the same
+bytes and consensus position; earlier receipts, sidecars and directed messages
+bypass suppression. The cache retains at most `8n` payloads and
+`n * max_protocol_payload_bytes` bytes; failed admissions remain retryable.
+Debug reports `protocol_ingress_duplicates` by kind/slot with cumulative
+received, suppressed and logical byte counts at powers of two. Sum only
+`complete=true` segments, emitted on slot/capacity eviction or teardown.
+Performance allocates no counter entries.
+
 TLS writers run independently of the reader's codec work. Large protocol bodies
 and transaction results use the data/SYNC lane; small protocol/control messages
-retain their reserved lane. Bodies above 16 KiB use `SessionFrame.fragment` (tag
-14), interleaving chunks of at most `min(16 KiB, max_sync_chunk_bytes)` on the same
+retain their reserved lane. Bodies above 16 KiB and exact repeated non-priority
+protocol payloads of at least 1 KiB use `SessionFrame.fragment` (tag 14),
+interleaving chunks of at most `min(16 KiB, max_sync_chunk_bytes)` on the same
 mTLS stream. Each chunk has the exact next session sequence. Reassembly retains
 at most one body per lane, each bounded by the configured frame limit; offsets,
 total length, lane identity and final semantic validation are checked. Nested
@@ -62,24 +74,32 @@ message and complete its lane-specific receipt only after its final chunk flush.
 All peers must use this wire contract. Protocol payloads and canonical consensus
 objects retain their encodings; no fallback transport parser is provided.
 
-Large bodies can reference identical byte ranges in the preceding eight fragmented
-bodies of the same session direction and lane. Each dictionary retains at most
-`min(2 * max_frame_bytes, 16 MiB)`; reconnect clears it. Delta output is bounded by
+Each session direction and lane retains up to 256 preceding bodies: full content
+for large fragmented bodies, and payload bytes for ordinary protocol bodies of
+at most 16 KiB with payloads of at least 1 KiB. Small repeats copy the exact retained
+payload and send the current envelope literally; cold small messages stay ordinary
+frames without FrameContent encoding or the large byte index. A bounded sparse
+lookup uses length/prefix/suffix candidates and checks every payload byte before
+reuse; the receiver owns a bounded payload copy rather than larger wire buffers.
+Each dictionary retains at most `min(2 * max_frame_bytes, 16 MiB)`; reconnect
+clears it. Delta output is bounded by
 the frame limit, reconstructed exactly, and subjected to ordinary canonical,
 membership, hash and signature checks. The bounded index adds only each newly
 retained body; references to evicted dictionary IDs cannot produce COPY commands.
-Bounded sampling probes the retained bodies' index grids even when frame sizes
-change, and skips the full delta scan
-when cold bodies have no sampled match. Index fingerprints include body bytes
-so repeated kind/slot prefixes do not collapse distinct historical records. Only the selected lane prepares its large
-body. This removes repeated attachments/history without a cache-miss round trip
-or changes to protocol forwarding.
+Sampling skips the full delta scan when cold bodies have no matching retained
+data. Only the selected lane prepares its body; protocol forwarding is unchanged.
+
+Large broadcasts share a compressed recipe when recipients retain the same
+canonical body allocations. Each recipient remaps COPY IDs to its own live
+dictionary; divergent histories and reconnects run ordinary encoding. Recipes
+retain only weak history references and cannot extend dictionary lifetimes.
 
 Broadcast recipients share canonical core/payload allocations, one asynchronous
 sidecar lookup and lazily encoded Ed25519 FrameContent. Pairwise authenticated
-bodies retain per-recipient encoding. Writers combine already-ready data frames
-in batches of at most 16 frames (stopping at 64 KiB), without a batching timer;
-priority frames end a batch and exact write receipts complete only after flush.
+bodies retain per-recipient encoding. Writers combine already-ready frames
+in batches of at most 16 frames (stopping at 64 KiB), without a batching timer.
+After a priority frame they collect only small ready priority frames with existing
+byte credit; exact write receipts complete only after flush.
 Codec metadata reserves SEND capacity and independent FIFO write
 turns for Guppy VOTE/READY and Goldfish VOTE; consensus coordinates are unchanged.
 When a codec declares a payload relayable, the peer pipeline omits an exact
@@ -87,6 +107,12 @@ echo to a peer that already supplied its authenticated payload in that session.
 A per-session FIFO retains at most four times the resident SEND bound in hashes,
 is cleared on reconnect, and never suppresses a send carrying a sidecar. Skipped
 echoes retire their own SEND and FIFO reservation without fabricating a wire ACK.
+For tasks without sidecars or content attachments, current live registration
+knowledge is checked before resident admission, reservation and worker creation;
+these early hits bypass full resident queues and blocked SEND classes, completing
+the same action without allocating FIFO/ACK capacity. Unknown payloads that cannot
+enter the bounded queue return retryable feedback to the retained engine outbox.
+Sender, auth-kind and message-ID checks still precede completion.
 Guppy and Goldfish publish protocol evidence without eagerly attaching application
 blocks. Validation first reuses locally built candidates and cached public data.
 Missing application blocks use verified SYNC; concurrent validations of the same
@@ -101,18 +127,30 @@ Global SEND pressure retains the exact action until capacity becomes available;
 worker completion continues while admission waits. Each peer's resident bound
 includes waiting and active SENDs. Peer saturation returns correlated retryable
 feedback so a disconnected peer cannot consume other peers' resident shares.
+A round-robin ready-peer index skips capacity-blocked peers; per-class FIFO heads
+avoid scanning queued data to find control work. Local sends retain combined FIFO order.
 Control headroom uses at most
 one quarter of each peer's resident/active slots. Guppy and Goldfish retain sends
 rejected locally or remotely and retry with bounded exponential backoff, preserving message
 identity and the live engine through sleep.
 
-Established-session authentication and codec work run on blocking workers behind
-a node-wide semaphore, limited by `resources.runtime_workers` (or available CPUs).
+Established-session authentication, codec work and large outbound preparation
+run on blocking workers behind one node-wide CPU budget, limited by
+`resources.runtime_workers` (or available CPUs). When the budget exceeds one,
+bulky decoding, candidate decoding and encoding leave one slot for frames of at
+most 16 KiB. A one-worker budget remains supported without a reserved slot.
 Each session awaits one frame at a time; running jobs retain their permits even
 when a session is cancelled. A complete protocol frame (or final fragment) reserves
 its host arrival timestamp before waiting for CPU. That exact host/generation
 reservation survives dispatch and sidecar preparation; rejected or cancelled
-inputs release it. Consensus engines, timers and the TLS writer stay on Tokio.
+inputs release it. Consensus engines, timers and TLS I/O stay on Tokio.
+Writer batches never prepare another large body inline. Each receiver owns at
+most one background preparation, so later priority frames can pass while it
+waits for CPU or encodes; its lane remains blocked until its dictionary returns.
+Protocol lanes use the complete protobuf body size, including core,
+authentication tag and sidecar metadata, for the 16 KiB boundary.
+Cancelling a receive preserves preparation; dropping the receiver aborts queued
+work, and graceful shutdown drains completed preparation in lane order.
 Incomplete fragments of at most 16 KiB validate framing and append inline, avoiding
 a semaphore wait and blocking-worker handoff for every chunk. The final fragment
 still performs full decoding and authentication on the bounded worker path.
@@ -134,7 +172,12 @@ Each batch owns its write receipt and ACK deadline; out-of-order results release
 only matching batches, and session replacement retries only that session's flights.
 Per-peer delivery knowledge remains with each resident transaction until pool
 retirement. Overflow rescans select only requested, undelivered transactions;
-enqueue batches obey both item and byte limits.
+enqueue batches obey both item and byte limits. Identical ordered transaction
+allocations share one validated batch encoding and lazy FrameContent. A bounded
+weak index references the shared encoding and ordered transaction identities,
+retaining no extra transaction payloads. Any remaining peer keeps the encoding
+reusable; each peer keeps its own sequence, ACK state and completion. Encoding
+starts only after outbound admission succeeds.
 Tune the window from bandwidth-delay product and observed admission pressure;
 larger queues do not increase the admission worker's capacity.
 

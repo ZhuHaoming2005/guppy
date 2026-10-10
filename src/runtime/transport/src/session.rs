@@ -5,8 +5,8 @@ mod outbound;
 
 pub(crate) use outbound::QueuedBody;
 pub use outbound::{
-    PeerOutboundReceiver, PeerOutboundSender, control_body, peer_outbound_queue,
-    transaction_batch_body, transaction_result_batch_body,
+    CanonicalTransactionBatch, PeerOutboundReceiver, PeerOutboundSender, control_body,
+    peer_outbound_queue, transaction_batch_body, transaction_result_batch_body,
 };
 use outbound::{member, sync_scope, validate_protocol_payload};
 
@@ -19,7 +19,7 @@ use crypto::{
     derive_pairwise_hmac_key, message_id_from_canonical_core_bytes, payload_hash, sync_chunk_hash,
     validate_genesis_context, verify_protocol_authentication,
 };
-use prost::encoding::{self, encoded_len_varint, key_len};
+use prost::encoding;
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TryRecvError, error::TrySendError};
 use types::{
     ActionObjectKind, ActionObjectRef, AuthKind, Close, ConsensusCriticalLimits,
@@ -142,7 +142,7 @@ pub struct CanonicalProtocolSend {
     priority: bool,
     relay_payload: bool,
     ed25519_tag: Arc<std::sync::OnceLock<Vec<u8>>>,
-    frame_content: Arc<std::sync::OnceLock<prost::bytes::Bytes>>,
+    frame_content: Arc<crate::multiplex::SharedFrameContent>,
 }
 
 impl CanonicalProtocolSend {
@@ -176,14 +176,14 @@ impl CanonicalProtocolSend {
             priority,
             relay_payload,
             ed25519_tag: Arc::new(std::sync::OnceLock::new()),
-            frame_content: Arc::new(std::sync::OnceLock::new()),
+            frame_content: Arc::default(),
         })
     }
 
     /// Attaches one `RegularBlock` sidecar that rides with this SEND.
     #[must_use]
     pub fn with_sidecar(mut self, sidecar: ProtocolContentSidecar) -> Self {
-        self.frame_content = Arc::new(std::sync::OnceLock::new());
+        self.frame_content = Arc::default();
         self.sidecar = Some(sidecar);
         self
     }
@@ -191,14 +191,12 @@ impl CanonicalProtocolSend {
     #[must_use]
     pub fn without_sidecar(mut self) -> Self {
         if self.sidecar.take().is_some() {
-            self.frame_content = Arc::new(std::sync::OnceLock::new());
+            self.frame_content = Arc::default();
         }
         self
     }
 
-    pub(crate) fn shared_frame_content(
-        &self,
-    ) -> Option<Arc<std::sync::OnceLock<prost::bytes::Bytes>>> {
+    pub(crate) fn shared_frame_content(&self) -> Option<Arc<crate::multiplex::SharedFrameContent>> {
         // A pairwise MAC is recipient-specific. Only common Ed25519 bodies
         // share this encoding; session sequences and delta histories stay local.
         (self.core.auth_kind == AuthKind::Ed25519).then(|| Arc::clone(&self.frame_content))
@@ -210,11 +208,35 @@ impl CanonicalProtocolSend {
     }
 
     pub(crate) fn is_large(&self) -> bool {
-        self.payload.len().saturating_add(
-            self.sidecar
-                .as_ref()
-                .map_or(0, |sidecar| sidecar.canonical_bytes.len()),
-        ) > crate::multiplex::MESSAGE_QUANTUM
+        use crate::multiplex::encoded_length_delimited_field_len;
+        // Classify the complete protobuf body before queue admission or signing.
+        let bytes_field = |tag, len| {
+            if len == 0 {
+                0
+            } else {
+                encoded_length_delimited_field_len(tag, len)
+            }
+        };
+        let auth_tag_bytes = match self.core.auth_kind {
+            AuthKind::Ed25519 => 64,
+            AuthKind::PairwiseHmacSha256 => 32,
+            AuthKind::AuthenticatedChannel => 0,
+        };
+        let sidecar_bytes = self.sidecar.as_ref().map_or(0, |sidecar| {
+            bytes_field(4, sidecar.canonical_bytes.len())
+                + encoding::uint32::encoded_len(5, &u32::from(sidecar.object_ref.object_kind as u8))
+                + bytes_field(6, sidecar.object_ref.object_id.0.len())
+        });
+        let frame_bytes = bytes_field(1, self.core_bytes.len())
+            + bytes_field(2, self.payload.len())
+            + bytes_field(3, auth_tag_bytes)
+            + sidecar_bytes;
+        encoded_length_delimited_field_len(10, frame_bytes) > crate::multiplex::MESSAGE_QUANTUM
+    }
+
+    pub(crate) fn use_delta(&self) -> bool {
+        // Small evidence partitions also repeat; votes and tiny blocks stay eager.
+        !self.priority && self.payload.len() >= 1024
     }
 
     #[must_use]
@@ -990,7 +1012,7 @@ fn deferred_candidates_keep_structural_and_trusted_batch_limits() {
             frame: TransactionFrame {
                 kind: Some(1),
                 // Bypass encoding validation to exercise the deferred worker.
-                body_borsh: borsh::to_vec(&batch).unwrap(),
+                body_borsh: (borsh::to_vec(&batch).unwrap()).into(),
             },
             max_item_bytes: 3,
             batch_limits: TransactionBatchLimits {
@@ -1041,7 +1063,7 @@ mod outbound_encoding_tests {
                 }),
                 SessionBody::Transaction(TransactionFrame {
                     kind: Some(1),
-                    body_borsh: vec![9; length],
+                    body_borsh: (vec![9; length]).into(),
                 }),
                 SessionBody::Sync(SyncFrame {
                     kind: Some(3),

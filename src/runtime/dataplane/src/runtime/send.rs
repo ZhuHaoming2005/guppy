@@ -61,6 +61,50 @@ pub(super) fn send_resident_capacity(fanout_burst: usize) -> Result<usize> {
         .ok_or_else(|| anyhow!("consensus SEND spool capacity overflow"))
 }
 
+async fn complete_known_send(
+    context: &SendWorkerContext,
+    task: &SendPeerTask,
+    send: &runtime_transport::CanonicalProtocolSend,
+    diagnostics: Option<&SendDiagnostics>,
+) -> Result<bool> {
+    ensure!(
+        send.core().sender == context.local_node_id,
+        "SEND core sender is not the local validator"
+    );
+    ensure!(
+        send.core().auth_kind as u8 == task.auth_kind,
+        "SEND authentication kind mismatch"
+    );
+    ensure!(
+        send.message_id() == MessageId(task.message_id.0),
+        "SEND message ID mismatch"
+    );
+    if task.recipient == context.local_node_id
+        || !task.context.content_attachments.is_empty()
+        || *send.sidecar_policy() != consensus_api::SidecarPolicy::Omit
+        || !context.p2p.knows_protocol_payload(task.recipient, send)
+    {
+        return Ok(false);
+    }
+    context
+        .host
+        .complete_with_backpressure(ActionCompletion::SendPeer {
+            ticket: task.context.ticket,
+            outcome: TransportOutcome::new(TRANSPORT_ACKED)
+                .map_err(|_| anyhow!("invalid transport outcome"))?,
+        })
+        .await?;
+    if let Some(diagnostics) = diagnostics {
+        diagnostics
+            .suppressed_known_payloads
+            .fetch_add(1, Ordering::Relaxed);
+        diagnostics
+            .suppressed_known_payload_bytes
+            .fetch_add(task.payload_borsh.len() as u64, Ordering::Relaxed);
+    }
+    Ok(true)
+}
+
 pub(super) async fn send_loop(
     mut receiver: tokio::sync::mpsc::Receiver<SendPeerTask>,
     factory: Arc<dyn ProtocolFactory>,
@@ -90,17 +134,22 @@ pub(super) async fn send_loop(
         peer_count,
         transport_active_capacity,
         context.control_send_reserve,
+        context.local_node_id,
     );
     let mut workers = tokio::task::JoinSet::new();
     let mut capacity_waiters = tokio::task::JoinSet::new();
     let (worker_shutdown, _) = tokio::sync::watch::channel(false);
-    let mut reservation_blocked = BTreeSet::new();
     let mut source_open = true;
     let result = async {
         loop {
             while let Some((peer, (task, send), control)) =
-                queue.pop_ready(context.local_node_id, &reservation_blocked)
+                queue.pop_ready()
             {
+                if complete_known_send(&context, &task, &send.canonical, diagnostics.as_deref()).await?
+                {
+                    queue.complete(peer, control);
+                    continue;
+                }
                 let reservation = if peer == context.local_node_id {
                     None
                 } else {
@@ -110,7 +159,7 @@ pub(super) async fn send_loop(
                             runtime_transport::TransportError::WouldBlock,
                         )) => {
                             queue.defer(peer, (task, send), control);
-                            if reservation_blocked.insert((peer, control)) {
+                            if queue.block(peer, control) {
                                 let p2p = context.p2p.clone();
                                 capacity_waiters.spawn(async move {
                                     (
@@ -168,14 +217,27 @@ pub(super) async fn send_loop(
                 available = capacity_waiters.join_next(), if !capacity_waiters.is_empty() => {
                     let (peer, control, result) = available.expect("active SEND capacity waiter")?;
                     result?;
-                    reservation_blocked.remove(&(peer, control));
+                    queue.unblock(peer, control);
                 }
-                task = receiver.recv(), if source_open && queue.has_capacity() => {
+                task = receiver.recv(), if source_open => {
                     let Some(task) = task else { source_open = false; continue; };
                     let codec = factory.verifier_bundle();
-                    let core: types::ProtocolMessageCore = types::strict_decode(
-                        &task.message_core_borsh, task.message_core_borsh.len(),
-                    )?;
+                    if prepared.as_ref().is_none_or(|send| !send.canonical.shares_bytes(&task.message_core_borsh, &task.payload_borsh)) {
+                        prepared = Some(PreparedSend {
+                            canonical: context.local_auth.prepare(
+                                Arc::clone(&task.message_core_borsh),
+                                Arc::clone(&task.payload_borsh),
+                                codec.codec(),
+                            )?,
+                            with_sidecar: Arc::new(tokio::sync::OnceCell::new()),
+                        });
+                    }
+                    let send = prepared.as_ref().expect("prepared send");
+                    // Known echoes consume no resident slot, even when the queue is full or blocked.
+                    if complete_known_send(&context, &task, &send.canonical, diagnostics.as_deref()).await? {
+                        continue;
+                    }
+                    let core = send.canonical.core();
                     let control = task.recipient == context.local_node_id
                         || core.consensus_position.position_kind == types::ConsensusPositionKind::Control
                         || codec.codec().is_priority_payload(core.payload_kind);
@@ -190,17 +252,7 @@ pub(super) async fn send_loop(
                         }).await?;
                         continue;
                     }
-                    if prepared.as_ref().is_none_or(|send| !send.canonical.shares_bytes(&task.message_core_borsh, &task.payload_borsh)) {
-                        prepared = Some(PreparedSend {
-                            canonical: context.local_auth.prepare(
-                                Arc::clone(&task.message_core_borsh),
-                                Arc::clone(&task.payload_borsh),
-                                codec.codec(),
-                            )?,
-                            with_sidecar: Arc::new(tokio::sync::OnceCell::new()),
-                        });
-                    }
-                    queue.push(task.recipient, (task, prepared.as_ref().expect("prepared send").clone()), control);
+                    queue.push(task.recipient, (task, send.clone()), control);
                 }
             }
         }
@@ -285,17 +337,7 @@ async fn send_one(
         control_send_reserve: _,
     } = context;
     let mut send = send;
-    let core = send.core();
-    ensure!(
-        core.sender == local_node_id,
-        "SEND core sender is not the local validator"
-    );
-    ensure!(
-        core.auth_kind as u8 == task.auth_kind,
-        "SEND authentication kind mismatch"
-    );
     let expected_id = MessageId(task.message_id.0);
-    ensure!(send.message_id() == expected_id, "SEND message ID mismatch");
     let leased_refs = match coordinator
         .acquire_content(
             task.context.ticket.lifecycle_generation,
@@ -461,6 +503,10 @@ impl SidecarPushes {
 
 struct PeerSendQueue<T> {
     waiting: BTreeMap<NodeId, PeerWaiting<T>>,
+    ready: BTreeSet<NodeId>,
+    blocked: BTreeSet<(NodeId, bool)>,
+    local_node_id: NodeId,
+    cursor: Option<NodeId>,
     active: BTreeMap<NodeId, PeerActive>,
     resident: usize,
     capacity: usize,
@@ -471,16 +517,16 @@ struct PeerSendQueue<T> {
 }
 
 struct PeerWaiting<T> {
-    entries: VecDeque<(T, bool)>,
-    non_control: usize,
+    entries: [VecDeque<(u64, T)>; 2],
+    next_order: u64,
     control_streak: usize,
 }
 
 impl<T> Default for PeerWaiting<T> {
     fn default() -> Self {
         Self {
-            entries: VecDeque::new(),
-            non_control: 0,
+            entries: [VecDeque::new(), VecDeque::new()],
+            next_order: 0,
             control_streak: 0,
         }
     }
@@ -488,33 +534,21 @@ impl<T> Default for PeerWaiting<T> {
 
 impl<T> PeerWaiting<T> {
     fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.iter().map(VecDeque::len).sum()
     }
-
     fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.iter().all(VecDeque::is_empty)
     }
 
-    fn push_back(&mut self, item: T, control: bool) {
-        self.entries.push_back((item, control));
-        if !control {
-            self.non_control += 1;
+    fn insert(&mut self, item: T, control: bool, front: bool) {
+        let order = self.next_order;
+        self.next_order = order.checked_add(1).expect("SEND queue order exhausted");
+        let queue = &mut self.entries[usize::from(control)];
+        if front {
+            queue.push_front((order, item));
+        } else {
+            queue.push_back((order, item));
         }
-    }
-
-    fn push_front(&mut self, item: T, control: bool) {
-        self.entries.push_front((item, control));
-        if !control {
-            self.non_control += 1;
-        }
-    }
-
-    fn remove(&mut self, index: usize) -> Option<(T, bool)> {
-        let (item, control) = self.entries.remove(index)?;
-        if !control {
-            self.non_control -= 1;
-        }
-        Some((item, control))
     }
 }
 
@@ -530,6 +564,7 @@ impl<T> PeerSendQueue<T> {
         peer_count: usize,
         transport_active_capacity: usize,
         progress_reserve: usize,
+        local_node_id: NodeId,
     ) -> Self {
         assert!(
             transport_active_capacity > 0,
@@ -541,6 +576,10 @@ impl<T> PeerSendQueue<T> {
         let resident_reserve = progress_reserve.min(peer_resident_capacity / 4);
         Self {
             waiting: BTreeMap::new(),
+            ready: BTreeSet::new(),
+            blocked: BTreeSet::new(),
+            local_node_id,
+            cursor: None,
             active: BTreeMap::new(),
             resident: 0,
             capacity,
@@ -568,7 +607,7 @@ impl<T> PeerSendQueue<T> {
     fn peer_non_control_resident(&self, peer: NodeId) -> usize {
         self.waiting
             .get(&peer)
-            .map_or(0, |waiting| waiting.non_control)
+            .map_or(0, |waiting| waiting.entries[0].len())
             + self
                 .active
                 .get(&peer)
@@ -588,56 +627,77 @@ impl<T> PeerSendQueue<T> {
             "SEND lane read requires peer capacity"
         );
         let waiting = self.waiting.entry(peer).or_default();
-        waiting.push_back(item, control);
+        waiting.insert(item, control, false);
         self.resident += 1;
+        self.refresh_ready(peer);
     }
 
-    fn pop_ready(
-        &mut self,
-        local_node_id: NodeId,
-        reservation_blocked: &BTreeSet<(NodeId, bool)>,
-    ) -> Option<(NodeId, T, bool)> {
-        let (peer, index) = self.waiting.iter().find_map(|(peer, waiting)| {
-            let active_total = self.active.get(peer).map_or(0, |active| active.total);
-            let active_capacity = if *peer == local_node_id {
-                1
-            } else {
-                self.peer_active_capacity
-            };
-            if active_total >= active_capacity {
-                return None;
-            }
-            let non_control_active = self.active.get(peer).map_or(0, |active| active.non_control);
-            let eligible = |control: bool| {
-                !reservation_blocked.contains(&(*peer, control))
-                    && (control
-                        || *peer == local_node_id
-                        || non_control_active < self.peer_non_control_active_capacity)
-            };
-            let ordinary = waiting
-                .entries
-                .iter()
-                .position(|(_, control)| !*control && eligible(*control));
-            let priority = waiting
-                .entries
-                .iter()
-                .position(|(_, control)| *control && eligible(*control));
-            let index = if *peer == local_node_id {
-                waiting
-                    .entries
-                    .iter()
-                    .position(|(_, control)| eligible(*control))
-            } else if waiting.control_streak < 3 {
-                priority.or(ordinary)
-            } else {
-                ordinary.or(priority)
-            };
-            index.map(|index| (*peer, index))
-        })?;
-        let waiting = self.waiting.get_mut(&peer).expect("queued peer");
-        let (item, control) = waiting.remove(index).expect("ready peer SEND");
+    fn class_ready(&self, peer: NodeId, control: bool) -> bool {
+        let Some(waiting) = self.waiting.get(&peer) else {
+            return false;
+        };
+        let active = self.active.get(&peer);
+        let capacity = if peer == self.local_node_id {
+            1
+        } else {
+            self.peer_active_capacity
+        };
+        !waiting.entries[usize::from(control)].is_empty()
+            && !self.blocked.contains(&(peer, control))
+            && active.is_none_or(|active| active.total < capacity)
+            && (control
+                || peer == self.local_node_id
+                || active.is_none_or(|active| {
+                    active.non_control < self.peer_non_control_active_capacity
+                }))
+    }
+
+    fn refresh_ready(&mut self, peer: NodeId) {
+        if self.class_ready(peer, false) || self.class_ready(peer, true) {
+            self.ready.insert(peer);
+        } else {
+            self.ready.remove(&peer);
+        }
+    }
+
+    fn block(&mut self, peer: NodeId, control: bool) -> bool {
+        let changed = self.blocked.insert((peer, control));
+        self.refresh_ready(peer);
+        changed
+    }
+
+    fn unblock(&mut self, peer: NodeId, control: bool) {
+        self.blocked.remove(&(peer, control));
+        self.refresh_ready(peer);
+    }
+
+    fn pop_ready(&mut self) -> Option<(NodeId, T, bool)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let peer = self
+            .cursor
+            .and_then(|last| {
+                self.ready
+                    .range((Excluded(last), Unbounded))
+                    .next()
+                    .copied()
+            })
+            .or_else(|| self.ready.first().copied())?;
+        let ordinary = self.class_ready(peer, false);
+        let priority = self.class_ready(peer, true);
+        let waiting = self.waiting.get_mut(&peer).expect("ready peer");
+        let control = if peer == self.local_node_id && ordinary && priority {
+            waiting.entries[1].front().expect("priority").0
+                < waiting.entries[0].front().expect("ordinary").0
+        } else if waiting.control_streak < 3 {
+            priority
+        } else {
+            !ordinary
+        };
+        let (_, item) = waiting.entries[usize::from(control)]
+            .pop_front()
+            .expect("ready SEND class");
         waiting.control_streak = if control {
-            waiting.control_streak.saturating_add(1).min(3)
+            (waiting.control_streak + 1).min(3)
         } else {
             0
         };
@@ -649,18 +709,22 @@ impl<T> PeerSendQueue<T> {
         if !control {
             active.non_control += 1;
         }
+        self.cursor = Some(peer);
+        self.refresh_ready(peer);
         Some((peer, item, control))
     }
 
     fn defer(&mut self, peer: NodeId, item: T, control: bool) {
         self.finish_active(peer, control);
         let waiting = self.waiting.entry(peer).or_default();
-        waiting.push_front(item, control);
+        waiting.insert(item, control, true);
+        self.refresh_ready(peer);
     }
 
     fn complete(&mut self, peer: NodeId, control: bool) {
         self.finish_active(peer, control);
         self.resident -= 1;
+        self.refresh_ready(peer);
     }
 
     fn finish_active(&mut self, peer: NodeId, control: bool) {
@@ -685,20 +749,18 @@ fn is_content_collision(error: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeSet, ContentInsertError, NodeId, PeerSendQueue, send_resident_capacity};
+    use super::{ContentInsertError, NodeId, PeerSendQueue, send_resident_capacity};
 
     #[test]
     fn priority_sends_bypass_bulk_but_preserve_bulk_progress_and_class_order() {
-        let mut queue = PeerSendQueue::new(64, 1, 8, 2);
+        let mut queue = PeerSendQueue::new(64, 1, 8, 2, NodeId(1));
         let peer = NodeId(2);
-        let local = NodeId(1);
         for item in 0..2 {
             queue.push(peer, item, false);
         }
         for item in 10..20 {
             queue.push(peer, item, true);
         }
-        let blocked = BTreeSet::new();
         for (item, priority) in [
             (10, true),
             (11, true),
@@ -709,27 +771,22 @@ mod tests {
             (15, true),
             (1, false),
         ] {
-            assert_eq!(
-                queue.pop_ready(local, &blocked),
-                Some((peer, item, priority))
-            );
+            assert_eq!(queue.pop_ready(), Some((peer, item, priority)));
             queue.complete(peer, priority);
         }
-        let blocked = BTreeSet::from([(peer, true)]);
+        queue.block(peer, true);
         queue.push(peer, 2, false);
-        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 2, false)));
+        assert_eq!(queue.pop_ready(), Some((peer, 2, false)));
     }
 
     #[test]
     fn disconnected_peer_cannot_exhaust_healthy_peers_or_control_capacity() {
-        let mut queue = PeerSendQueue::new(336, 21, 128, 21);
+        let mut queue = PeerSendQueue::new(336, 21, 128, 21, NodeId(9));
         let slow = NodeId(1);
         let healthy = NodeId(2);
-        let local = NodeId(9);
-        let blocked = BTreeSet::new();
         for item in 0..12 {
             queue.push(slow, item, false);
-            assert_eq!(queue.pop_ready(local, &blocked), Some((slow, item, false)));
+            assert_eq!(queue.pop_ready(), Some((slow, item, false)));
         }
         // Never complete the failed peer's active bulk SENDs. Sustained input
         // beyond the entire global capacity must still leave other peers live.
@@ -739,18 +796,15 @@ mod tests {
             queue.push(healthy, item, false);
             assert!(queue.can_accept(slow, true));
             queue.push(slow, item, true);
-            assert_eq!(queue.pop_ready(local, &blocked), Some((slow, item, true)));
-            queue.complete(slow, true);
-            assert_eq!(
-                queue.pop_ready(local, &blocked),
-                Some((healthy, item, false))
-            );
+            assert_eq!(queue.pop_ready(), Some((healthy, item, false)));
             queue.complete(healthy, false);
+            assert_eq!(queue.pop_ready(), Some((slow, item, true)));
+            queue.complete(slow, true);
             assert_eq!(queue.resident, 12);
         }
         for item in 0..4 {
             queue.push(slow, item, true);
-            assert_eq!(queue.pop_ready(local, &blocked), Some((slow, item, true)));
+            assert_eq!(queue.pop_ready(), Some((slow, item, true)));
         }
         assert!(!queue.can_accept(slow, true));
         assert!(queue.can_accept(healthy, true));
@@ -772,9 +826,7 @@ mod tests {
 
     #[test]
     fn non_divisible_global_capacity_preserves_every_peers_resident_share() {
-        let mut queue = PeerSendQueue::new(10, 3, 8, 0);
-        let no_local_peer = NodeId(u32::MAX);
-        let blocked = BTreeSet::new();
+        let mut queue = PeerSendQueue::new(10, 3, 8, 0, NodeId(u32::MAX));
         assert_eq!(queue.peer_resident_capacity, 3);
         assert_eq!(queue.peer_active_capacity, 3);
         for sequence in 0..3 {
@@ -784,27 +836,12 @@ mod tests {
         assert!(queue.can_accept(NodeId(2), false));
         queue.push(NodeId(2), 20, false);
         queue.push(NodeId(0), 30, false);
-        assert_eq!(
-            queue.pop_ready(no_local_peer, &blocked),
-            Some((NodeId(0), 30, false))
-        );
-        assert_eq!(
-            queue.pop_ready(no_local_peer, &blocked),
-            Some((NodeId(1), 0, false))
-        );
-        assert_eq!(
-            queue.pop_ready(no_local_peer, &blocked),
-            Some((NodeId(1), 1, false))
-        );
-        assert_eq!(
-            queue.pop_ready(no_local_peer, &blocked),
-            Some((NodeId(1), 2, false))
-        );
-        assert_eq!(
-            queue.pop_ready(no_local_peer, &blocked),
-            Some((NodeId(2), 20, false))
-        );
-        assert_eq!(queue.pop_ready(no_local_peer, &blocked), None);
+        assert_eq!(queue.pop_ready(), Some((NodeId(0), 30, false)));
+        assert_eq!(queue.pop_ready(), Some((NodeId(1), 0, false)));
+        assert_eq!(queue.pop_ready(), Some((NodeId(2), 20, false)));
+        assert_eq!(queue.pop_ready(), Some((NodeId(1), 1, false)));
+        assert_eq!(queue.pop_ready(), Some((NodeId(1), 2, false)));
+        assert_eq!(queue.pop_ready(), None);
         assert_eq!(queue.peer_resident(NodeId(1)), 3);
         queue.complete(NodeId(2), false);
         queue.complete(NodeId(0), false);
@@ -817,9 +854,7 @@ mod tests {
 
     #[test]
     fn zero_control_reserve_keeps_the_full_normal_send_capacity() {
-        let mut queue = PeerSendQueue::new(10, 2, 2, 0);
-        let no_local_peer = NodeId(u32::MAX);
-        let blocked = BTreeSet::new();
+        let mut queue = PeerSendQueue::new(10, 2, 2, 0, NodeId(u32::MAX));
         assert_eq!(queue.peer_resident_capacity, 5);
         assert_eq!(queue.peer_non_control_resident_capacity, 5);
         assert_eq!(queue.peer_active_capacity, 2);
@@ -827,27 +862,16 @@ mod tests {
             queue.push(NodeId(1), sequence, false);
         }
         assert!(!queue.can_accept(NodeId(1), false));
-        assert_eq!(
-            queue.pop_ready(no_local_peer, &blocked),
-            Some((NodeId(1), 0, false))
-        );
-        assert_eq!(
-            queue.pop_ready(no_local_peer, &blocked),
-            Some((NodeId(1), 1, false))
-        );
-        assert_eq!(queue.pop_ready(no_local_peer, &blocked), None);
+        assert_eq!(queue.pop_ready(), Some((NodeId(1), 0, false)));
+        assert_eq!(queue.pop_ready(), Some((NodeId(1), 1, false)));
+        assert_eq!(queue.pop_ready(), None);
         queue.complete(NodeId(1), false);
-        assert_eq!(
-            queue.pop_ready(no_local_peer, &blocked),
-            Some((NodeId(1), 2, false))
-        );
+        assert_eq!(queue.pop_ready(), Some((NodeId(1), 2, false)));
     }
 
     #[test]
     fn control_reserve_keeps_active_capacity_and_preserves_each_class_fifo() {
-        let mut queue = PeerSendQueue::new(20, 2, 8, 4);
-        let no_local_peer = NodeId(u32::MAX);
-        let blocked = BTreeSet::new();
+        let mut queue = PeerSendQueue::new(20, 2, 8, 4, NodeId(u32::MAX));
         assert_eq!(queue.peer_resident_capacity, 10);
         assert_eq!(queue.peer_non_control_resident_capacity, 8);
         assert_eq!(queue.peer_active_capacity, 8);
@@ -857,99 +881,105 @@ mod tests {
         assert!(!queue.can_accept(NodeId(1), false));
         assert!(queue.can_accept(NodeId(1), true));
         queue.push(NodeId(1), 99, true);
-        assert_eq!(
-            queue.pop_ready(no_local_peer, &blocked),
-            Some((NodeId(1), 99, true))
-        );
+        assert_eq!(queue.pop_ready(), Some((NodeId(1), 99, true)));
         for expected in 0..6 {
-            assert_eq!(
-                queue.pop_ready(no_local_peer, &blocked),
-                Some((NodeId(1), expected, false))
-            );
+            assert_eq!(queue.pop_ready(), Some((NodeId(1), expected, false)));
         }
-        assert_eq!(queue.pop_ready(no_local_peer, &blocked), None);
+        assert_eq!(queue.pop_ready(), None);
         for expected in 6..8 {
             queue.complete(NodeId(1), false);
-            assert_eq!(
-                queue.pop_ready(no_local_peer, &blocked),
-                Some((NodeId(1), expected, false))
-            );
+            assert_eq!(queue.pop_ready(), Some((NodeId(1), expected, false)));
         }
     }
 
     #[test]
     fn self_send_remains_serial_without_remote_ack_reservations() {
         let local = NodeId(1);
-        let mut queue = PeerSendQueue::new(2, 1, 1, 0);
-        let blocked = BTreeSet::new();
+        let mut queue = PeerSendQueue::new(2, 1, 1, 0, NodeId(1));
         assert_eq!(queue.peer_non_control_resident_capacity, 2);
         queue.push(local, 1, true);
         queue.push(local, 2, true);
-        assert_eq!(queue.pop_ready(local, &blocked), Some((local, 1, true)));
-        assert_eq!(queue.pop_ready(local, &blocked), None);
+        assert_eq!(queue.pop_ready(), Some((local, 1, true)));
+        assert_eq!(queue.pop_ready(), None);
         queue.complete(local, true);
-        assert_eq!(queue.pop_ready(local, &blocked), Some((local, 2, true)));
+        assert_eq!(queue.pop_ready(), Some((local, 2, true)));
+    }
+
+    #[test]
+    fn local_classes_keep_global_order_and_blocked_peers_leave_ready_index() {
+        let local = NodeId(9);
+        let mut queue = PeerSendQueue::new(64, 4, 2, 1, local);
+        for (item, control) in [(1, false), (2, true), (3, false)] {
+            queue.push(local, item, control);
+        }
+        for (item, control) in [(1, false), (2, true), (3, false)] {
+            assert_eq!(queue.pop_ready(), Some((local, item, control)));
+            assert!(queue.pop_ready().is_none());
+            queue.complete(local, control);
+        }
+        for peer in [NodeId(1), NodeId(2), NodeId(3)] {
+            queue.push(peer, 1, false);
+            queue.block(peer, false);
+        }
+        assert!(queue.ready.is_empty());
+        queue.unblock(NodeId(2), false);
+        assert_eq!(queue.ready.len(), 1);
+        assert_eq!(queue.pop_ready(), Some((NodeId(2), 1, false)));
+        assert!(queue.ready.is_empty());
     }
 
     #[test]
     fn reservation_backpressure_allows_control_then_resumes_normal_fifo() {
         let peer = NodeId(1);
         let other_peer = NodeId(2);
-        let local = NodeId(9);
-        let mut queue = PeerSendQueue::new(20, 2, 8, 4);
-        let mut blocked = BTreeSet::new();
+        let mut queue = PeerSendQueue::new(20, 2, 8, 4, NodeId(9));
         queue.push(peer, 1, false);
         queue.push(peer, 2, false);
-        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 1, false)));
+        assert_eq!(queue.pop_ready(), Some((peer, 1, false)));
         queue.defer(peer, 1, false);
-        blocked.insert((peer, false));
+        queue.block(peer, false);
 
         queue.push(peer, 3, true);
         queue.push(peer, 4, true);
         queue.push(other_peer, 20, false);
-        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 3, true)));
-        queue.complete(peer, true);
-        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 4, true)));
-        queue.complete(peer, true);
-        assert_eq!(
-            queue.pop_ready(local, &blocked),
-            Some((other_peer, 20, false))
-        );
+        assert_eq!(queue.pop_ready(), Some((other_peer, 20, false)));
         queue.complete(other_peer, false);
-        assert_eq!(queue.pop_ready(local, &blocked), None);
+        assert_eq!(queue.pop_ready(), Some((peer, 3, true)));
+        queue.complete(peer, true);
+        assert_eq!(queue.pop_ready(), Some((peer, 4, true)));
+        queue.complete(peer, true);
+        assert_eq!(queue.pop_ready(), None);
 
-        blocked.remove(&(peer, false));
-        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 1, false)));
+        queue.unblock(peer, false);
+        assert_eq!(queue.pop_ready(), Some((peer, 1, false)));
         queue.complete(peer, false);
-        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 2, false)));
+        assert_eq!(queue.pop_ready(), Some((peer, 2, false)));
         queue.complete(peer, false);
-        assert_eq!(queue.pop_ready(local, &blocked), None);
+        assert_eq!(queue.pop_ready(), None);
     }
 
     #[test]
     fn reservation_backpressure_without_control_keeps_the_peer_blocked() {
         let peer = NodeId(1);
-        let local = NodeId(9);
-        let mut queue = PeerSendQueue::new(10, 1, 4, 1);
-        let mut blocked = BTreeSet::new();
+        let mut queue = PeerSendQueue::new(10, 1, 4, 1, NodeId(9));
         queue.push(peer, 1, false);
         queue.push(peer, 2, false);
-        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 1, false)));
+        assert_eq!(queue.pop_ready(), Some((peer, 1, false)));
         queue.defer(peer, 1, false);
-        blocked.insert((peer, false));
+        queue.block(peer, false);
 
-        assert_eq!(queue.pop_ready(local, &blocked), None);
-        blocked.remove(&(peer, false));
-        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 1, false)));
+        assert_eq!(queue.pop_ready(), None);
+        queue.unblock(peer, false);
+        assert_eq!(queue.pop_ready(), Some((peer, 1, false)));
         queue.complete(peer, false);
-        assert_eq!(queue.pop_ready(local, &blocked), Some((peer, 2, false)));
+        assert_eq!(queue.pop_ready(), Some((peer, 2, false)));
     }
 
     fn retryable_actions_for_burst(sends_per_peer: &[usize]) -> usize {
         let fanout_burst = sends_per_peer.iter().sum();
         let capacity = send_resident_capacity(fanout_burst).unwrap();
         let committee_n = sends_per_peer.len();
-        let mut queue = PeerSendQueue::new(capacity, committee_n, 128, committee_n);
+        let mut queue = PeerSendQueue::new(capacity, committee_n, 128, committee_n, NodeId(9));
         let mut retryable = 0;
         for (peer, sends) in sends_per_peer.iter().copied().enumerate() {
             for sequence in 0..sends {
@@ -966,7 +996,13 @@ mod tests {
 
     #[test]
     fn committee_reserve_leaves_bulk_capacity_at_twenty_one_nodes() {
-        let mut queue = PeerSendQueue::new(send_resident_capacity(21 * 8).unwrap(), 21, 128, 21);
+        let mut queue = PeerSendQueue::new(
+            send_resident_capacity(21 * 8).unwrap(),
+            21,
+            128,
+            21,
+            NodeId(1),
+        );
         let peer = NodeId(2);
         assert_eq!(queue.peer_non_control_resident_capacity, 12);
         for item in 0..12 {
@@ -979,7 +1015,7 @@ mod tests {
         assert!(queue.can_accept(peer, true));
         queue.push(peer, 99, true);
         for _ in 0..13 {
-            let (_, _, control) = queue.pop_ready(NodeId(1), &BTreeSet::new()).unwrap();
+            let (_, _, control) = queue.pop_ready().unwrap();
             queue.complete(peer, control);
         }
         assert!(queue.can_accept(peer, false));

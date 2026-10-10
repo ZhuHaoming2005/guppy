@@ -92,12 +92,12 @@ fn coalesced_transaction_results_use_their_explicit_allocation_bound() {
     let limits = limits();
     let accepted = TransactionFrame {
         kind: Some(2),
-        body_borsh: vec![1; limits.max_transaction_result_batch_bytes],
+        body_borsh: (vec![1; limits.max_transaction_result_batch_bytes]).into(),
     };
     assert_eq!(accepted.validate(limits), Ok(()));
     let rejected = TransactionFrame {
         kind: Some(2),
-        body_borsh: vec![1; limits.max_transaction_result_batch_bytes + 1],
+        body_borsh: (vec![1; limits.max_transaction_result_batch_bytes + 1]).into(),
     };
     assert!(matches!(
         rejected.validate(limits),

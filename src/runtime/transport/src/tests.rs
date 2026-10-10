@@ -100,7 +100,7 @@ async fn relay_ownership_requires_authenticated_receipt_and_is_scoped_to_session
             let handle = spawn_peer_session(
                 transport,
                 PeerSessionConfig {
-                    decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                    cpu_slots: Arc::new(PeerCpuSlots::new(2)),
                     genesis: Arc::clone(&fixture.genesis),
                     handshake,
                     authenticator: SessionAuthenticator::new(
@@ -283,6 +283,7 @@ async fn broadcast_content_encoding_is_shared_and_sidecar_variants_are_isolated(
         permit.send(crate::session::QueuedBody {
             body,
             content: send.shared_frame_content(),
+            delta: send.use_delta(),
         });
         let mut delivered = 0;
         while let Some(frame) = receiver.try_recv().unwrap() {
@@ -365,13 +366,23 @@ impl LocalProtocolAuthenticator {
 }
 
 impl RemotePeerSender {
-    fn test_send_protocol(
+    async fn test_send_protocol(
         &self,
         core: &ProtocolMessageCore,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
-        self.try_send_protocol_tracked(&canonical_send(core, payload, &TestCodec)?)
+        self.send_protocol_tracked(&canonical_send(core, payload, &TestCodec)?)
+            .await
             .map(drop)
+    }
+
+    fn try_send_transaction_candidates(
+        &self,
+        candidates: &[&[u8]],
+    ) -> Result<FrameWriteReceipt, TransportError> {
+        self.try_send_transaction_candidates_with(|max_item_bytes, limits| {
+            CanonicalTransactionBatch::new(candidates, max_item_bytes, limits)
+        })
     }
 }
 
@@ -547,7 +558,17 @@ impl ProtocolCodec for TestCodec {
         kind: u16,
         canonical_bytes: &[u8],
     ) -> Result<Vec<u8>, CodecError> {
-        if kind == 1 && matches!(canonical_bytes, b"payload" | b"proposal" | b"sidecar-probe") {
+        if kind == 1
+            && (matches!(canonical_bytes, b"payload" | b"proposal" | b"sidecar-probe")
+                || (canonical_bytes.len() == 3072
+                    && canonical_bytes
+                        .iter()
+                        .enumerate()
+                        .all(|(index, byte)| usize::from(*byte) == index % 251))
+                || ((canonical_bytes.len() == 3072
+                    || (15000..=16384).contains(&canonical_bytes.len()))
+                    && canonical_bytes.starts_with(b"cold-raw")))
+        {
             Ok(canonical_bytes.to_vec())
         } else {
             Err(CodecError::UnknownPayload { kind })
@@ -981,7 +1002,7 @@ async fn abort_before_first_poll_closes_all_frame_write_receipts() {
     let handle = spawn_peer_session(
         transport,
         PeerSessionConfig {
-            decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            cpu_slots: Arc::new(PeerCpuSlots::new(2)),
             genesis: Arc::clone(&fixture.genesis),
             handshake,
             authenticator,
@@ -998,12 +1019,12 @@ async fn abort_before_first_poll_closes_all_frame_write_receipts() {
         Arc::new(TestPeerIngress { sender: events }),
     )
     .unwrap();
-    // No await between spawn and abort on this single-threaded runtime: the
-    // session future cannot create an in-body guard or flush either frame.
+    // Ready queue admission does not yield on this single-threaded runtime,
+    // so the session cannot create an in-body guard or flush either frame.
     handle.activate();
     let sender = handle.sender();
     let protocol = sender
-        .try_send_protocol_tracked(
+        .send_protocol_tracked(
             &canonical_send(
                 &protocol_core(&fixture, AuthKind::Ed25519),
                 b"payload".to_vec(),
@@ -1011,6 +1032,7 @@ async fn abort_before_first_poll_closes_all_frame_write_receipts() {
             )
             .unwrap(),
         )
+        .await
         .unwrap();
     let candidate = sender
         .try_send_transaction_candidates(&[b"candidate".as_slice()])
@@ -1133,7 +1155,7 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
     let dial_handle = spawn_peer_session(
         dial_transport,
         PeerSessionConfig {
-            decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            cpu_slots: Arc::new(PeerCpuSlots::new(2)),
             genesis: Arc::clone(&fixture.genesis),
             handshake: dial_handshake,
             authenticator: dial_auth,
@@ -1151,12 +1173,12 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
     .unwrap();
     let registration_entered = Arc::new(tokio::sync::Notify::new());
     let registrations = Arc::new(AtomicUsize::new(0));
-    let decode_slots = Arc::new(tokio::sync::Semaphore::new(1));
-    let paused_decoder = decode_slots.acquire().await.unwrap();
+    let cpu_slots = Arc::new(PeerCpuSlots::new(1));
+    let paused_decoder = cpu_slots.clone().acquire_owned().await.unwrap();
     let accept_handle = spawn_peer_session(
         accept_transport,
         PeerSessionConfig {
-            decode_slots: Arc::clone(&decode_slots),
+            cpu_slots: Arc::clone(&cpu_slots),
             genesis: Arc::clone(&fixture.genesis),
             handshake: accept_handshake,
             authenticator: accept_auth,
@@ -1185,6 +1207,7 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
             &protocol_core(&fixture, AuthKind::Ed25519),
             b"payload".to_vec(),
         )
+        .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), registration_entered.notified())
         .await
@@ -1323,6 +1346,7 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
             &protocol_core(&fixture, AuthKind::Ed25519),
             b"payload".to_vec(),
         )
+        .await
         .expect("protocol behind candidates");
     let (_, event) = tokio::time::timeout(std::time::Duration::from_secs(1), accept_rx.recv())
         .await
@@ -1380,13 +1404,14 @@ async fn two_node_peer_bridge_routes_protocol_and_opaque_transaction_batch() {
     .await
     .expect("local writer completion watermark");
 
-    let paused_decoder = decode_slots.acquire().await.unwrap();
+    let paused_decoder = cpu_slots.clone().acquire_owned().await.unwrap();
     dial_handle
         .sender()
         .test_send_protocol(
             &protocol_core(&fixture, AuthKind::Ed25519),
             b"payload".to_vec(),
         )
+        .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         while registrations.load(Ordering::SeqCst) == 0 {
@@ -1523,7 +1548,7 @@ async fn protocol_dispatch_preserves_wire_fifo_and_cancels_at_its_bound() {
     let dial_handle = spawn_peer_session(
         dial_transport,
         PeerSessionConfig {
-            decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            cpu_slots: Arc::new(PeerCpuSlots::new(2)),
             genesis: Arc::clone(&fixture.genesis),
             handshake: dial_handshake,
             authenticator: dial_auth,
@@ -1542,7 +1567,7 @@ async fn protocol_dispatch_preserves_wire_fifo_and_cancels_at_its_bound() {
     let accept_handle = spawn_peer_session(
         accept_transport,
         PeerSessionConfig {
-            decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            cpu_slots: Arc::new(PeerCpuSlots::new(2)),
             genesis: Arc::clone(&fixture.genesis),
             handshake: accept_handshake,
             authenticator: accept_auth,
@@ -1570,6 +1595,7 @@ async fn protocol_dispatch_preserves_wire_fifo_and_cancels_at_its_bound() {
     dial_handle
         .sender()
         .test_send_protocol(&first_core, b"payload".to_vec())
+        .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), protocol_entered.notified())
         .await
@@ -1758,7 +1784,7 @@ async fn smaller_receiver_window_drains_monotonic_ack_chunks_across_reconnects()
         let dial_handle = spawn_peer_session(
             dial_transport,
             PeerSessionConfig {
-                decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                cpu_slots: Arc::new(PeerCpuSlots::new(2)),
                 genesis: Arc::clone(&fixture.genesis),
                 handshake: dial_handshake,
                 authenticator: dial_auth,
@@ -1777,7 +1803,7 @@ async fn smaller_receiver_window_drains_monotonic_ack_chunks_across_reconnects()
         let accept_handle = spawn_peer_session(
             accept_transport,
             PeerSessionConfig {
-                decode_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+                cpu_slots: Arc::new(PeerCpuSlots::new(2)),
                 genesis: Arc::clone(&fixture.genesis),
                 handshake: accept_handshake,
                 authenticator: accept_auth,
@@ -2467,45 +2493,87 @@ fn pairwise_keys_are_derived_once_per_direction_and_reused_for_messages() {
     );
 }
 
-#[test]
-fn full_priority_lane_skips_protocol_codec_hash_and_authentication_work() {
+#[tokio::test]
+async fn full_priority_lane_waits_for_capacity_and_cancelled_reservations_are_released() {
     let fixture = fixture();
     let (auth, _session, sender, mut receiver) = sessions(&fixture);
     let ping = control_body(&ControlEvent::Ping(types::Ping { nonce: 17 })).unwrap();
     sender.try_send(ping.clone()).expect("first priority slot");
     sender.try_send(ping).expect("second priority slot");
 
+    let send = canonical_send(
+        &protocol_core(&fixture, AuthKind::Ed25519),
+        b"payload".to_vec(),
+        &TestCodec,
+    )
+    .unwrap();
+    let mut pending = Box::pin(sender.reserve_protocol(false));
+    tokio::select! {
+        _ = &mut pending => panic!("full priority lane must wait"),
+        () = tokio::task::yield_now() => {}
+    }
+    drop(pending);
+    assert_eq!(take_session_frame(&mut receiver).frame_seq, Some(0));
+    drop(sender.reserve_protocol(false).await.unwrap());
+    sender
+        .try_send(control_body(&ControlEvent::Ping(types::Ping { nonce: 18 })).unwrap())
+        .expect("cancelled reservation releases its priority permit");
+    assert_eq!(take_session_frame(&mut receiver).frame_seq, Some(1));
+    let body = auth.protocol_body(&send).unwrap();
+    sender.validate_protocol(&body).unwrap();
+    sender
+        .reserve_protocol(false)
+        .await
+        .unwrap()
+        .send(body.into());
+    assert_eq!(take_session_frame(&mut receiver).frame_seq, Some(2));
+    assert_eq!(take_session_frame(&mut receiver).frame_seq, Some(3));
+}
+
+#[test]
+fn full_transaction_lane_does_not_build_and_failure_releases_reservation() {
+    let fixture = fixture();
+    let (_, _, sender, mut receiver) = sessions(&fixture);
     let builds = AtomicUsize::new(0);
-    let core = protocol_core(&fixture, AuthKind::Ed25519);
+    let limits = TransactionBatchLimits {
+        max_transactions: 4,
+        max_transaction_bytes: 4096,
+    };
+    let batch = || CanonicalTransactionBatch::new(&[b"candidate"], 1024, limits).unwrap();
+    let shared = batch();
+    let first = shared.queued_for(1024, limits).unwrap();
+    let second = shared.clone().queued_for(1024, limits).unwrap();
+    assert!(Arc::ptr_eq(
+        first.content.as_ref().unwrap(),
+        second.content.as_ref().unwrap()
+    ));
+    let (SessionBody::Transaction(first), SessionBody::Transaction(second)) =
+        (first.body, second.body)
+    else {
+        panic!("candidates");
+    };
+    assert_eq!(first.body_borsh.as_ptr(), second.body_borsh.as_ptr());
+    sender
+        .try_send_candidates_with(|| batch().queued_for(1024, limits))
+        .unwrap();
     assert!(matches!(
-        sender.try_send_protocol_with(false, || {
+        sender.try_send_candidates_with(|| {
             builds.fetch_add(1, Ordering::Relaxed);
-            auth.test_protocol_body(&core, b"payload".to_vec(), &TestCodec)
+            Err(TransportError::Domain("builder"))
         }),
         Err(TransportError::QueueFull)
     ));
     assert_eq!(builds.load(Ordering::Relaxed), 0);
     assert_eq!(take_session_frame(&mut receiver).frame_seq, Some(0));
     assert!(matches!(
-        sender.try_send_protocol_with(false, || {
-            builds.fetch_add(1, Ordering::Relaxed);
-            Err(TransportError::Domain("test protocol builder"))
-        }),
-        Err(TransportError::Domain("test protocol builder"))
+        sender.try_send_candidates_with(|| Err(TransportError::Domain("builder"))),
+        Err(TransportError::Domain("builder"))
     ));
     sender
-        .try_send(control_body(&ControlEvent::Ping(types::Ping { nonce: 18 })).unwrap())
-        .expect("failed builder releases its priority permit");
+        .try_send_candidates_with(|| batch().queued_for(1024, limits))
+        .unwrap();
     assert_eq!(take_session_frame(&mut receiver).frame_seq, Some(1));
-    sender
-        .try_send_protocol_with(false, || {
-            builds.fetch_add(1, Ordering::Relaxed);
-            auth.test_protocol_body(&core, b"payload".to_vec(), &TestCodec)
-        })
-        .expect("reserved protocol enqueue");
-    assert_eq!(builds.load(Ordering::Relaxed), 2);
-    assert_eq!(take_session_frame(&mut receiver).frame_seq, Some(2));
-    assert_eq!(take_session_frame(&mut receiver).frame_seq, Some(3));
+    assert!(batch().queued_for(1, limits).is_err());
 }
 
 #[test]
@@ -2640,7 +2708,7 @@ fn outbound_queue_reserves_three_lanes_and_sequences_selected_order() {
     sender
         .try_send(SessionBody::Transaction(wire::TransactionFrame {
             kind: Some(1),
-            body_borsh: vec![1],
+            body_borsh: vec![1].into(),
         }))
         .expect("bulk lane");
     sender
@@ -2691,7 +2759,7 @@ fn outbound_queue_fragments_large_frames_without_starving_other_lanes() {
     sender
         .try_send(SessionBody::Transaction(wire::TransactionFrame {
             kind: Some(1),
-            body_borsh: vec![3; 64],
+            body_borsh: vec![3; 64].into(),
         }))
         .expect("small bulk frame");
 
@@ -2732,6 +2800,9 @@ fn priority_frame_does_not_prepare_another_lanes_large_body() {
     sender
         .try_send(control_body(&ControlEvent::Ping(types::Ping { nonce: 17 })).unwrap())
         .unwrap();
+    sender
+        .try_send(control_body(&ControlEvent::Ping(types::Ping { nonce: 18 })).unwrap())
+        .unwrap();
     let frame = take_session_frame(&mut receiver);
     assert!(matches!(frame.body, Some(SessionBody::Control(_))));
     assert_eq!(
@@ -2739,9 +2810,497 @@ fn priority_frame_does_not_prepare_another_lanes_large_body() {
         0,
         "unselected large bodies must remain unencoded"
     );
+    let ready = receiver.try_recv_priority().unwrap().unwrap();
+    let Some(ConnectionBody::Session(ready)) = ready.body else {
+        panic!("session");
+    };
+    assert_eq!(ready.frame_seq, Some(1));
+    assert!(matches!(ready.body, Some(SessionBody::Control(_))));
+    assert!(receiver.try_recv_priority().unwrap().is_none());
+    assert_eq!(receiver.prepared_lane_count(), 0);
     let frame = take_session_frame(&mut receiver);
     assert!(matches!(frame.body, Some(SessionBody::Fragment(_))));
     assert_eq!(receiver.prepared_lane_count(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn large_outbound_preparation_waits_for_cpu_budget_and_keeps_exact_sequences() {
+    let fixture = fixture();
+    let (_, session, _, _) = sessions(&fixture);
+    let (sender, mut receiver) =
+        peer_outbound_queue(handshakes(&fixture).0, session.frame_limits(), 6).unwrap();
+    let large = SessionBody::Sync(wire::SyncFrame {
+        kind: Some(6),
+        body_borsh: vec![17; 48 * 1024],
+    });
+    sender.try_send(large.clone()).unwrap();
+    sender
+        .try_send(control_body(&ControlEvent::Ping(types::Ping { nonce: 42 })).unwrap())
+        .unwrap();
+    let slots = Arc::new(PeerCpuSlots::new(1));
+    let held = slots.clone().acquire_owned().await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(1), receiver.recv_with_cpu_slots(&slots))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Some(ConnectionBody::Session(first)) = first.body else {
+        unreachable!()
+    };
+    assert_eq!(first.frame_seq, Some(0));
+    assert!(matches!(first.body, Some(SessionBody::Control(_))));
+    assert!(receiver.try_recv_prepared().unwrap().is_none());
+    tokio::select! {
+        value = receiver.recv_with_cpu_slots(&slots) => panic!("large preparation bypassed its CPU budget: {value:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    drop(held);
+    let mut incoming = crate::multiplex::InboundFragments::default();
+    let mut sequence = 1;
+    loop {
+        let frame = receiver.recv_with_cpu_slots(&slots).await.unwrap().unwrap();
+        let Some(ConnectionBody::Session(frame)) = frame.body else {
+            unreachable!()
+        };
+        assert_eq!(frame.frame_seq, Some(sequence));
+        sequence += 1;
+        if let Some(body) = incoming
+            .accept(frame.body.unwrap(), session.frame_limits())
+            .unwrap()
+        {
+            assert_eq!(body, large);
+            break;
+        }
+    }
+    assert_eq!(slots.available_permits(), 1);
+    assert!(receiver.try_recv_prepared().unwrap().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_priority_frames_bypass_cpu_wait_and_closed_queues_drain_in_order() {
+    for wait_bulk in [true, false] {
+        let fixture = fixture();
+        let (_, session, _, _) = sessions(&fixture);
+        let (sender, mut receiver) =
+            peer_outbound_queue(handshakes(&fixture).0, session.frame_limits(), 6).unwrap();
+        let first = SessionBody::Sync(wire::SyncFrame {
+            kind: Some(6),
+            body_borsh: vec![17; 48 * 1024],
+        });
+        let second = SessionBody::Sync(wire::SyncFrame {
+            kind: Some(6),
+            body_borsh: vec![17; 32 * 1024],
+        });
+        let slots = Arc::new(PeerCpuSlots::new(2));
+        let held_bulk = if wait_bulk {
+            Some(slots.bulk_permit().await.unwrap())
+        } else {
+            None
+        };
+        let mut held_cpu = vec![slots.clone().acquire_owned().await.unwrap()];
+        if !wait_bulk {
+            held_cpu.push(slots.clone().acquire_owned().await.unwrap());
+        }
+        sender.try_send(first.clone()).unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(25),
+                receiver.recv_with_cpu_slots(&slots),
+            )
+            .await
+            .is_err(),
+            "preparation must wait for its CPU budget"
+        );
+        sender.try_send(second.clone()).unwrap();
+        sender
+            .try_send(control_body(&ControlEvent::Ping(types::Ping { nonce: 42 })).unwrap())
+            .unwrap();
+        let control =
+            tokio::time::timeout(Duration::from_secs(1), receiver.recv_with_cpu_slots(&slots))
+                .await
+                .expect("late control bypasses the pending CPU job")
+                .unwrap()
+                .unwrap();
+        let Some(ConnectionBody::Session(control)) = control.body else {
+            unreachable!()
+        };
+        assert_eq!(control.frame_seq, Some(0));
+        assert!(matches!(control.body, Some(SessionBody::Control(_))));
+        receiver.close();
+        drop(held_bulk);
+        drop(held_cpu);
+        let mut incoming = crate::multiplex::InboundFragments::default();
+        let mut completed = Vec::new();
+        let mut sequence = 1;
+        loop {
+            let next =
+                tokio::time::timeout(Duration::from_secs(1), receiver.recv_with_cpu_slots(&slots))
+                    .await
+                    .expect("closed queues drain with their preparation task")
+                    .unwrap();
+            let Some(next) = next else {
+                break;
+            };
+            let Some(ConnectionBody::Session(next)) = next.body else {
+                unreachable!()
+            };
+            assert_eq!(next.frame_seq, Some(sequence));
+            sequence += 1;
+            if let Some(body) = incoming
+                .accept(next.body.unwrap(), session.frame_limits())
+                .unwrap()
+            {
+                completed.push(body);
+            }
+        }
+        assert_eq!(completed, vec![first, second]);
+        assert_eq!(slots.available_permits(), 2);
+    }
+}
+
+#[test]
+fn protocol_lane_prediction_matches_complete_protobuf_body_at_quantum_boundary() {
+    let fixture = fixture();
+    let (auth, _, _, _) = sessions(&fixture);
+    for auth_kind in [AuthKind::Ed25519, AuthKind::PairwiseHmacSha256] {
+        for sidecar_bytes in [None, Some(128)] {
+            let build = |payload_bytes| {
+                let mut payload = vec![17; payload_bytes];
+                payload[..8].copy_from_slice(b"cold-raw");
+                let mut core = protocol_core(&fixture, auth_kind);
+                core.payload_hash = crypto::payload_hash(&payload).unwrap();
+                let send = CanonicalProtocolSend::new(
+                    types::strict_encode(&core).unwrap().into(),
+                    payload.into(),
+                    &TestCodec,
+                    16_384,
+                )
+                .unwrap();
+                if let Some(bytes) = sidecar_bytes {
+                    send.with_sidecar(ProtocolContentSidecar {
+                        object_ref: ActionObjectRef {
+                            object_kind: ActionObjectKind::RegularBlock,
+                            object_id: Hash32([81; 32]),
+                        },
+                        canonical_bytes: vec![7; bytes].into(),
+                    })
+                } else {
+                    send
+                }
+            };
+            let baseline = build(15000);
+            let overhead = auth.protocol_body(&baseline).unwrap().encoded_len() - 15000;
+            let boundary = crate::multiplex::MESSAGE_QUANTUM - overhead;
+            for payload_bytes in [3072, 15000, boundary - 1, boundary, boundary + 1, 16384] {
+                let send = build(payload_bytes);
+                let body = auth.protocol_body(&send).unwrap();
+                let large = body.encoded_len() > crate::multiplex::MESSAGE_QUANTUM;
+                assert_eq!(send.is_large(), large);
+                assert_eq!(crate::multiplex::lane(&body), usize::from(large));
+                if payload_bytes == boundary {
+                    assert_eq!(body.encoded_len(), crate::multiplex::MESSAGE_QUANTUM);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn boundary_sized_protocol_preparation_does_not_block_late_control() {
+    for auth_kind in [AuthKind::Ed25519, AuthKind::PairwiseHmacSha256] {
+        let mut fixture = fixture();
+        Arc::make_mut(&mut fixture.genesis)
+            .genesis
+            .consensus_critical_limits
+            .max_protocol_payload_bytes = 16_384;
+        let (auth, mut session, sender, mut receiver) = sessions(&fixture);
+        let mut payload = vec![17; 16_312];
+        payload[..8].copy_from_slice(b"cold-raw");
+        let mut core = protocol_core(&fixture, auth_kind);
+        core.payload_hash = crypto::payload_hash(&payload).unwrap();
+        let send = CanonicalProtocolSend::new(
+            types::strict_encode(&core).unwrap().into(),
+            payload.clone().into(),
+            &TestCodec,
+            16_384,
+        )
+        .unwrap();
+        let body = auth.protocol_body(&send).unwrap();
+        assert!(body.encoded_len() > crate::multiplex::MESSAGE_QUANTUM);
+        assert!(send.is_large());
+        assert_eq!(crate::multiplex::lane(&body), 1);
+        let slots = Arc::new(PeerCpuSlots::new(2));
+        let held_bulk = slots.bulk_permit().await.unwrap();
+        sender
+            .reserve_protocol(send.is_large())
+            .await
+            .unwrap()
+            .send(crate::session::QueuedBody {
+                body,
+                content: send.shared_frame_content(),
+                delta: send.use_delta(),
+            });
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(25),
+                receiver.recv_with_cpu_slots(&slots)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(slots.available_permits(), 2);
+        sender
+            .try_send(control_body(&ControlEvent::Ping(types::Ping { nonce: 42 })).unwrap())
+            .unwrap();
+        let control =
+            tokio::time::timeout(Duration::from_secs(1), receiver.recv_with_cpu_slots(&slots))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert!(matches!(
+            session.accept_inbound(control, &TestCodec).unwrap(),
+            Some(InboundEvent::Control(ControlEvent::Ping(_)))
+        ));
+        receiver.close();
+        drop(held_bulk);
+        let mut delivered = 0;
+        let mut completed = 0;
+        while let Some(frame) =
+            tokio::time::timeout(Duration::from_secs(1), receiver.recv_with_cpu_slots(&slots))
+                .await
+                .unwrap()
+                .unwrap()
+        {
+            if let Some(completion) = receiver.take_write_completion() {
+                assert!(matches!(
+                    completion,
+                    crate::multiplex::WriteCompletion::ProtocolData
+                ));
+                completed += 1;
+            }
+            if let Some(InboundEvent::Protocol(message)) =
+                session.accept_inbound(frame, &TestCodec).unwrap()
+            {
+                assert_eq!(message.message.core, core);
+                assert_eq!(message.message.payload_borsh.as_ref(), payload);
+                delivered += 1;
+            }
+        }
+        assert_eq!((delivered, completed), (1, 1));
+        assert_eq!(slots.available_permits(), 2);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropping_receiver_cancels_cpu_wait_and_releases_its_bulk_permit() {
+    let fixture = fixture();
+    let (_, session, _, _) = sessions(&fixture);
+    let (sender, mut receiver) =
+        peer_outbound_queue(handshakes(&fixture).0, session.frame_limits(), 6).unwrap();
+    let slots = Arc::new(PeerCpuSlots::new(2));
+    let held_cpu = [
+        slots.clone().acquire_owned().await.unwrap(),
+        slots.clone().acquire_owned().await.unwrap(),
+    ];
+    sender
+        .try_send(SessionBody::Sync(wire::SyncFrame {
+            kind: Some(6),
+            body_borsh: vec![17; 48 * 1024],
+        }))
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(25),
+            receiver.recv_with_cpu_slots(&slots)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), slots.bulk_permit())
+            .await
+            .is_err(),
+        "preparation owns bulk capacity while it waits for CPU"
+    );
+    drop(receiver);
+    let bulk = tokio::time::timeout(Duration::from_secs(1), slots.bulk_permit())
+        .await
+        .expect("receiver drop cancels its queued preparation")
+        .unwrap();
+    drop(bulk);
+    drop(held_cpu);
+    assert_eq!(slots.available_permits(), 2);
+}
+
+#[tokio::test]
+async fn repeated_small_evidence_uses_deltas_and_priority_payloads_stay_literal() {
+    use prost::Message;
+    let fixture = fixture();
+    let (auth, mut session, sender, mut receiver) = sessions(&fixture);
+    let payload = (0..3072)
+        .map(|index| u8::try_from(index % 251).unwrap())
+        .collect::<Vec<_>>();
+    let mut core = protocol_core(&fixture, AuthKind::Ed25519);
+    core.payload_hash = crypto::payload_hash(&payload).unwrap();
+    let mut literal_bytes = 0;
+    let mut delta_bytes = 0;
+    for round in 0..16 {
+        core.consensus_position.index = round + 1;
+        let send = canonical_send(&core, payload.clone(), &TestCodec).unwrap();
+        assert!(!send.is_large() && send.use_delta());
+        let body = auth.protocol_body(&send).unwrap();
+        literal_bytes += wire::ConnectionFrame {
+            body: Some(ConnectionBody::Session(wire::SessionFrame {
+                session_id: handshakes(&fixture).0.session_id.0.to_vec(),
+                frame_seq: Some(round),
+                body: Some(body.clone()),
+            })),
+        }
+        .encoded_len()
+            + 4;
+        sender
+            .reserve_protocol(false)
+            .await
+            .unwrap()
+            .send(crate::session::QueuedBody {
+                body,
+                content: send.shared_frame_content(),
+                delta: send.use_delta(),
+            });
+        let mut delivered = 0;
+        while let Some(frame) = receiver.try_recv().unwrap() {
+            delta_bytes += frame.encoded_len() + 4;
+            let Some(ConnectionBody::Session(wire::SessionFrame {
+                body: Some(body), ..
+            })) = &frame.body
+            else {
+                panic!("session");
+            };
+            if round == 0 {
+                assert!(matches!(body, SessionBody::Protocol(_)));
+                assert!(send.shared_frame_content().unwrap().get().is_none());
+            } else {
+                let SessionBody::Fragment(fragment) = body else {
+                    panic!("repeated evidence fragment");
+                };
+                assert_ne!(fragment.decoded_bytes, 0);
+            }
+            if let Some(InboundEvent::Protocol(received)) =
+                session.accept_inbound(frame, &TestCodec).unwrap()
+            {
+                assert_eq!(received.message.core, core);
+                assert_eq!(received.message.payload_borsh.as_ref(), payload);
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, 1);
+    }
+    assert!(
+        delta_bytes < literal_bytes / 3,
+        "literal={literal_bytes} delta={delta_bytes}"
+    );
+    let (auth, mut session, sender, mut receiver) = sessions(&fixture);
+    let send = canonical_send(&core, payload.clone(), &TestCodec).unwrap();
+    sender
+        .reserve_protocol(false)
+        .await
+        .unwrap()
+        .send(crate::session::QueuedBody {
+            body: auth.protocol_body(&send).unwrap(),
+            content: send.shared_frame_content(),
+            delta: send.use_delta(),
+        });
+    let frame = receiver.try_recv().unwrap().unwrap();
+    assert!(
+        matches!(
+            &frame.body,
+            Some(ConnectionBody::Session(wire::SessionFrame {
+                body: Some(SessionBody::Protocol(_)),
+                ..
+            }))
+        ),
+        "reconnect starts with ordinary frames"
+    );
+    assert!(matches!(
+        session.accept_inbound(frame, &TestCodec).unwrap(),
+        Some(InboundEvent::Protocol(_))
+    ));
+    core.consensus_position = ConsensusPosition {
+        position_kind: ConsensusPositionKind::Control,
+        instance: 0,
+        index: 0,
+    };
+    let priority = canonical_send(&core, payload, &TestCodec).unwrap();
+    assert!(priority.is_priority() && !priority.use_delta());
+    sender
+        .try_send(auth.protocol_body(&priority).unwrap())
+        .unwrap();
+    let frame = take_session_frame(&mut receiver);
+    assert!(matches!(frame.body, Some(SessionBody::Protocol(_))));
+}
+
+#[tokio::test]
+async fn cold_small_protocols_keep_ordinary_framing_and_skip_content_encoding() {
+    use prost::Message;
+    for payload_bytes in [3072, 15000] {
+        let mut fixture = fixture();
+        Arc::make_mut(&mut fixture.genesis)
+            .genesis
+            .consensus_critical_limits
+            .max_protocol_payload_bytes = 16_384;
+        let (auth, mut session, sender, mut receiver) = sessions(&fixture);
+        let mut core = protocol_core(&fixture, AuthKind::Ed25519);
+        for round in 0_u64..32 {
+            let mut payload = vec![0; payload_bytes];
+            payload[..8].copy_from_slice(b"cold-raw");
+            payload[payload_bytes - 8..].copy_from_slice(&round.to_le_bytes());
+            core.payload_hash = crypto::payload_hash(&payload).unwrap();
+            core.consensus_position.index = round + 1;
+            let send = CanonicalProtocolSend::new(
+                types::strict_encode(&core).unwrap().into(),
+                payload.clone().into(),
+                &TestCodec,
+                16_384,
+            )
+            .unwrap();
+            let body = auth.protocol_body(&send).unwrap();
+            let ordinary_len = wire::ConnectionFrame {
+                body: Some(ConnectionBody::Session(wire::SessionFrame {
+                    session_id: handshakes(&fixture).0.session_id.0.to_vec(),
+                    frame_seq: Some(round),
+                    body: Some(body.clone()),
+                })),
+            }
+            .encoded_len();
+            sender
+                .reserve_protocol(false)
+                .await
+                .unwrap()
+                .send(crate::session::QueuedBody {
+                    body,
+                    content: send.shared_frame_content(),
+                    delta: send.use_delta(),
+                });
+            let frame = receiver.try_recv().unwrap().unwrap();
+            assert_eq!(frame.encoded_len(), ordinary_len);
+            assert!(matches!(
+                &frame.body,
+                Some(ConnectionBody::Session(wire::SessionFrame {
+                    body: Some(SessionBody::Protocol(_)),
+                    ..
+                }))
+            ));
+            assert!(send.shared_frame_content().unwrap().get().is_none());
+            let Some(InboundEvent::Protocol(accepted)) =
+                session.accept_inbound(frame, &TestCodec).unwrap()
+            else {
+                panic!("protocol");
+            };
+            assert_eq!(accepted.message.payload_borsh.as_ref(), payload);
+            assert!(receiver.try_recv().unwrap().is_none());
+        }
+    }
 }
 
 #[test]
@@ -2846,7 +3405,7 @@ fn outbound_queue_sustains_four_two_one_byte_shares_without_starvation() {
         sender
             .try_send(SessionBody::Transaction(wire::TransactionFrame {
                 kind: Some(1),
-                body_borsh: vec![3; 1_024],
+                body_borsh: vec![3; 1_024].into(),
             }))
             .expect("bulk backlog");
     }
@@ -2911,7 +3470,8 @@ fn strict_session_boundaries_reject_malformed_structures() {
             body_borsh: borsh::to_vec(&TransactionResultBatch {
                 results: vec![result],
             })
-            .unwrap(),
+            .unwrap()
+            .into(),
         }),
         SessionBody::Sync(wire::SyncFrame {
             kind: Some(5),
@@ -3034,7 +3594,7 @@ fn malformed_inner_candidate_batch_is_rejected_only_by_the_deferred_worker() {
     sender
         .try_send(SessionBody::Transaction(TransactionFrame {
             kind: Some(1),
-            body_borsh: vec![0xff],
+            body_borsh: vec![0xff].into(),
         }))
         .expect("outer-valid raw candidate frame");
     let accepted = session

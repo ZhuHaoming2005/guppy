@@ -77,7 +77,7 @@ fn unknown_oneof_and_transport_kinds_fail_closed() {
     for frame in [
         established(SessionBody::Transaction(TransactionFrame {
             kind: Some(3),
-            body_borsh: vec![1],
+            body_borsh: (vec![1]).into(),
         })),
         established(SessionBody::Sync(SyncFrame {
             kind: Some(7),
@@ -113,7 +113,7 @@ fn semantic_body_limits_reject_oversized_material() {
 
     let transaction = established(SessionBody::Transaction(TransactionFrame {
         kind: Some(1),
-        body_borsh: vec![4; configured.max_transaction_batch_bytes + 1],
+        body_borsh: (vec![4; configured.max_transaction_batch_bytes + 1]).into(),
     }));
     assert!(matches!(
         transaction.validate(ConnectionPhase::Established, configured),
@@ -124,7 +124,7 @@ fn semantic_body_limits_reject_oversized_material() {
 
     let transaction_results = established(SessionBody::Transaction(TransactionFrame {
         kind: Some(2),
-        body_borsh: vec![4; configured.max_transaction_result_batch_bytes + 1],
+        body_borsh: (vec![4; configured.max_transaction_result_batch_bytes + 1]).into(),
     }));
     assert!(matches!(
         transaction_results.validate(ConnectionPhase::Established, configured),

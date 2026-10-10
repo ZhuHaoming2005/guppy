@@ -142,8 +142,8 @@ pub struct TransactionFrame {
     #[prost(uint32, optional, tag = "1")]
     pub kind: Option<u32>,
     /// Strict canonical body bytes for `kind`.
-    #[prost(bytes = "vec", tag = "2")]
-    pub body_borsh: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "2")]
+    pub body_borsh: prost::bytes::Bytes,
 }
 
 /// A synchronization wrapper.

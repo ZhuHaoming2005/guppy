@@ -7,7 +7,7 @@ use super::{
     HostError, LocalWorkBody, LocalWorkTask, ProposalCompletion, ProposalResult, Result,
     RuntimeTask, SnapshotExportCompletion, SnapshotExportResult, SnapshotInstallCompletion,
     TransactionWakeup, ValidationCompletion, VecDeque, anyhow, request_fresh_transaction_wakeup,
-    supervised, thread,
+    supervised,
 };
 use super::{SYNC_INITIAL_RETRY_DELAY, SYNC_MAX_RETRY_DELAY, SyncWorkerContext};
 
@@ -45,10 +45,9 @@ pub(super) fn spawn_local_work_workers(
     let proposal_receiver = Arc::new(tokio::sync::Mutex::new(proposal_receiver));
     let validation_receiver = Arc::new(tokio::sync::Mutex::new(validation_receiver));
     let checkpoint_receiver = Arc::new(tokio::sync::Mutex::new(checkpoint_receiver));
-    let validation_workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .div_ceil(2)
-        .clamp(1, 4);
+    // Each validation executes on the configured consensus pool; size the
+    // concurrent validation lanes from that budget rather than host CPUs.
+    let validation_workers = context.coordinator.consensus_verifier.workers().clamp(1, 4);
     let mut tasks = vec![
         supervised(
             "local-work-dispatch",

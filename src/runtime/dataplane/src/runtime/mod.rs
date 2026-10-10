@@ -1,5 +1,7 @@
 //! Bounded validator runtime: one data-plane owner, one ledger owner, and one consensus host.
 
+mod ingress_cache;
+
 use consensus_api::regular_block_ref;
 
 use std::{
@@ -217,6 +219,7 @@ pub enum TransactionLookup {
 pub type CompactChainBlock = store::RecentChainBlock;
 
 struct ConsensusRuntime {
+    ingress_cache: ingress_cache::IngressCache,
     host: HostHandle,
     host_abort: tokio::task::AbortHandle,
     lifecycle_generation: u64,
@@ -240,6 +243,14 @@ impl RegisteredConsensusIngress {
             !consensus.failed.load(Ordering::Acquire),
             "validator consensus input is fail-stopped"
         );
+        let _flight = consensus.ingress_cache.flight(&authenticated).await;
+        if consensus
+            .ingress_cache
+            .duplicate(&authenticated, pending_ingress.received_unix_ms())
+        {
+            return Ok(());
+        }
+        let admitted = authenticated.clone();
         let AuthenticatedProtocol {
             message_id: authenticated_id,
             message,
@@ -281,7 +292,11 @@ impl RegisteredConsensusIngress {
             )
             .await?,
             "remote protocol ingress",
-        )
+        )?;
+        consensus
+            .ingress_cache
+            .admitted(&admitted, pending_ingress.received_unix_ms());
+        Ok(())
     }
 }
 
@@ -1644,6 +1659,15 @@ async fn start_consensus(
     // Own every spawned task before the first startup await so a startup error
     // can stop and join the unpublished runtime before returning it for retry.
     let consensus = ConsensusRuntime {
+        ingress_cache: ingress_cache::IngressCache::new(
+            (genesis.manifest.expected_n as usize).saturating_mul(8),
+            (genesis
+                .genesis
+                .consensus_critical_limits
+                .max_protocol_payload_bytes as usize)
+                .saturating_mul(genesis.manifest.expected_n as usize),
+            mode.is_debug(),
+        ),
         host: host.clone(),
         host_abort,
         lifecycle_generation: startup.lifecycle_generation,

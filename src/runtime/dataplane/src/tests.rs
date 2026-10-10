@@ -1570,7 +1570,7 @@ fn admit(
     pool.admit_prepared(prepared)
 }
 
-fn prepared_transactions(count: usize) -> Vec<Arc<VerifiedTransaction>> {
+pub(super) fn prepared_transactions(count: usize) -> Vec<Arc<VerifiedTransaction>> {
     let encoded = canonical_transactions(count);
     let verifier = TransactionVerifier::new(execution_config(), 2, count).unwrap();
     let mut prepared = verifier

@@ -37,10 +37,11 @@ pub(crate) mod slow_peer;
 #[path = "tests/sync_feedback.rs"]
 mod sync_feedback;
 
-struct TestCodec {
+pub(crate) struct TestCodec {
     relay: bool,
 }
 const TEST_CODEC: TestCodec = TestCodec { relay: false };
+pub(crate) const RELAY_CODEC: TestCodec = TestCodec { relay: true };
 
 #[tokio::test]
 async fn known_relay_skips_wire_and_retires_duplicate_fifo_reservations() {
@@ -74,6 +75,28 @@ async fn known_relay_skips_wire_and_retires_duplicate_fifo_reservations() {
     })
     .await
     .unwrap();
+    assert!(peer.peers.knows_protocol_payload(NodeId(2), &relay));
+    assert!(!peer.peers.knows_protocol_payload(NodeId(3), &relay));
+    assert!(!peer.peers.knows_protocol_payload(NodeId(2), &ordinary));
+    assert!(
+        protocol_send_state_is_empty(&peer.peers, NodeId(2)),
+        "early knowledge checks allocate no FIFO/ACK slots"
+    );
+    let mut occupied = Vec::new();
+    loop {
+        match peer.peers.reserve_protocol_send(NodeId(2), &relay) {
+            Ok(reservation) => occupied.push(reservation),
+            Err(P2pSendError::Transport(TransportError::WouldBlock)) => break,
+            Err(error) => panic!("unexpected reservation failure: {error}"),
+        }
+    }
+    assert!(!occupied.is_empty());
+    assert!(
+        peer.peers.knows_protocol_payload(NodeId(2), &relay),
+        "exact knowledge remains usable when ACK capacity is full"
+    );
+    drop(occupied);
+    assert!(protocol_send_state_is_empty(&peer.peers, NodeId(2)));
     let first = peer.peers.reserve_protocol_send(NodeId(2), &relay).unwrap();
     let duplicate = peer.peers.reserve_protocol_send(NodeId(2), &relay).unwrap();
     let next_send = peer.protocol_send_variant(1);
@@ -99,9 +122,23 @@ async fn known_relay_skips_wire_and_retires_duplicate_fifo_reservations() {
     );
     drop((first, duplicate, next));
     assert!(protocol_send_state_is_empty(&peer.peers, NodeId(2)));
+    peer.peers.fail_supervisor_for_test();
+    assert!(!peer.peers.knows_protocol_payload(NodeId(2), &relay));
 }
 
 impl ProtocolCodec for TestCodec {
+    fn sidecar_policy(
+        &self,
+        _: &ProtocolMessageCore,
+        _: &[u8],
+    ) -> std::result::Result<consensus_api::SidecarPolicy, CodecError> {
+        Ok(if self.relay {
+            consensus_api::SidecarPolicy::Omit
+        } else {
+            consensus_api::SidecarPolicy::FirstDeclaredBlock
+        })
+    }
+
     fn is_relay_payload(&self, kind: u16) -> bool {
         self.relay && kind == 1
     }
@@ -361,7 +398,7 @@ fn peer_config(
         },
     )]);
     Arc::new(PeerRuntimeConfig {
-        decode_slots: Arc::new(Semaphore::new(2)),
+        cpu_slots: Arc::new(runtime_transport::PeerCpuSlots::new(2)),
         local_node_id,
         genesis: Arc::clone(&fixture.genesis),
         signing_key,

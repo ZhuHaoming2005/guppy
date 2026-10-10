@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -116,15 +116,54 @@ impl GossipConfig {
 }
 
 /// One bounded batch with an independently acknowledged sequence.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct GossipBatch {
     pub peer: NodeId,
     pub sequence: u64,
     items: Vec<GossipItem>,
     bytes: usize,
+    encoded: Arc<Mutex<Option<runtime_transport::CanonicalTransactionBatch>>>,
 }
 
+struct CachedBatchEncoding {
+    transactions: Vec<Weak<VerifiedTransaction>>,
+    encoded: Weak<Mutex<Option<runtime_transport::CanonicalTransactionBatch>>>,
+}
+
+impl PartialEq for GossipBatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.peer == other.peer
+            && self.sequence == other.sequence
+            && self.items == other.items
+            && self.bytes == other.bytes
+    }
+}
+impl Eq for GossipBatch {}
+
 impl GossipBatch {
+    pub(crate) fn prepare(
+        &self,
+        max_item_bytes: usize,
+        limits: runtime_transport::TransactionBatchLimits,
+    ) -> Result<runtime_transport::CanonicalTransactionBatch, runtime_transport::TransportError>
+    {
+        let mut encoded = self
+            .encoded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(batch) = &*encoded {
+            return Ok(batch.clone());
+        }
+        let candidates = self
+            .items
+            .iter()
+            .map(|item| item.canonical_bytes())
+            .collect::<Vec<_>>();
+        let batch =
+            runtime_transport::CanonicalTransactionBatch::new(&candidates, max_item_bytes, limits)?;
+        *encoded = Some(batch.clone());
+        Ok(batch)
+    }
     #[must_use]
     pub fn items(&self) -> &[GossipItem] {
         &self.items
@@ -218,6 +257,7 @@ pub struct GossipCoalescer {
     config: GossipConfig,
     peers: BTreeMap<NodeId, PeerQueue>,
     retry_generation: u128,
+    batch_cache: BTreeMap<(TxId, usize, usize), CachedBatchEncoding>,
 }
 
 impl GossipCoalescer {
@@ -230,6 +270,7 @@ impl GossipCoalescer {
             config: config.validate()?,
             peers: BTreeMap::new(),
             retry_generation: 0,
+            batch_cache: BTreeMap::new(),
         })
     }
 
@@ -615,12 +656,52 @@ impl GossipCoalescer {
         } else {
             queue.deadline = Some(deadline_after(now, self.config.flush_interval));
         }
+        let cache_key = (items[0].tx_id(), items.len(), bytes);
+        let cached = self
+            .batch_cache
+            .get(&cache_key)
+            .filter(|entry| {
+                entry.transactions.len() == items.len()
+                    && entry
+                        .transactions
+                        .iter()
+                        .zip(&items)
+                        .all(|(a, b)| a.as_ptr() == Arc::as_ptr(&b.transaction))
+            })
+            .and_then(|entry| entry.encoded.upgrade());
+        let fresh_encoding = cached.is_none();
+        let encoded = cached.unwrap_or_default();
         let batch = Arc::new(GossipBatch {
             peer,
             sequence,
             items,
             bytes,
+            encoded,
         });
+        let cache_capacity = self
+            .config
+            .max_peers
+            .saturating_mul(self.config.max_in_flight_batches);
+        if fresh_encoding && self.batch_cache.len() >= cache_capacity {
+            self.batch_cache
+                .retain(|_, entry| entry.encoded.strong_count() != 0);
+        }
+        if fresh_encoding
+            && (self.batch_cache.len() < cache_capacity
+                || self.batch_cache.contains_key(&cache_key))
+        {
+            self.batch_cache.insert(
+                cache_key,
+                CachedBatchEncoding {
+                    transactions: batch
+                        .items
+                        .iter()
+                        .map(|item| Arc::downgrade(&item.transaction))
+                        .collect(),
+                    encoded: Arc::downgrade(&batch.encoded),
+                },
+            );
+        }
         queue.in_flight.insert(sequence, Arc::clone(&batch));
         Ok(Some(batch))
     }
@@ -645,4 +726,101 @@ fn remember_retry_cursor(queue: &mut PeerQueue, first_rejected: TxId, generation
 
 fn deadline_after(now: Instant, interval: Duration) -> Instant {
     now.checked_add(interval).unwrap_or(now)
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    #[test]
+    fn shared_encoding_survives_fast_peer_completion_and_releases_with_last_owner() {
+        let mut gossip = GossipCoalescer::new(GossipConfig {
+            max_peers: 3,
+            max_pending_items_per_peer: 8,
+            max_pending_bytes_per_peer: 8192,
+            max_batch_items: 2,
+            max_batch_bytes: 4096,
+            max_in_flight_batches: 2,
+            flush_interval: Duration::from_millis(1),
+        })
+        .unwrap();
+        let now = Instant::now();
+        let items = crate::tests::prepared_transactions(2);
+        for peer in [NodeId(1), NodeId(2), NodeId(3)] {
+            gossip
+                .try_enqueue(peer, items.iter().cloned(), now)
+                .unwrap();
+        }
+        let slow = gossip.poll_peer(NodeId(1), now).unwrap().unwrap();
+        let fast = gossip.poll_peer(NodeId(2), now).unwrap().unwrap();
+        slow.prepare(
+            4096,
+            runtime_transport::TransactionBatchLimits {
+                max_transactions: 2,
+                max_transaction_bytes: 4096,
+            },
+        )
+        .unwrap();
+        gossip
+            .complete(NodeId(2), fast.sequence, GossipDisposition::Delivered)
+            .unwrap();
+        drop(fast);
+        let later = gossip.poll_peer(NodeId(3), now).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&slow.encoded, &later.encoded));
+        assert!(later.encoded.lock().unwrap().is_some());
+        let key = (items[0].tx_id(), items.len(), slow.bytes);
+        gossip
+            .complete(NodeId(1), slow.sequence, GossipDisposition::Delivered)
+            .unwrap();
+        gossip
+            .complete(NodeId(3), later.sequence, GossipDisposition::Delivered)
+            .unwrap();
+        drop(slow);
+        drop(later);
+        assert!(gossip.batch_cache[&key].encoded.upgrade().is_none());
+        assert!(items.iter().all(|item| Arc::strong_count(item) == 1));
+    }
+
+    #[test]
+    fn peers_share_only_exact_ordered_batches_and_keep_independent_completion() {
+        let mut gossip = GossipCoalescer::new(GossipConfig {
+            max_peers: 3,
+            max_pending_items_per_peer: 8,
+            max_pending_bytes_per_peer: 8192,
+            max_batch_items: 2,
+            max_batch_bytes: 4096,
+            max_in_flight_batches: 2,
+            flush_interval: Duration::from_millis(1),
+        })
+        .unwrap();
+        let now = Instant::now();
+        let items = crate::tests::prepared_transactions(4);
+        for peer in [NodeId(1), NodeId(2)] {
+            gossip
+                .try_enqueue(peer, items.iter().cloned(), now)
+                .unwrap();
+        }
+        let first = gossip.poll_peer(NodeId(1), now).unwrap().unwrap();
+        let later = gossip.poll_peer(NodeId(1), now).unwrap().unwrap();
+        let second = gossip.poll_peer(NodeId(2), now).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first.encoded, &second.encoded));
+        assert!(!Arc::ptr_eq(&first.encoded, &later.encoded));
+        let limits = runtime_transport::TransactionBatchLimits {
+            max_transactions: 2,
+            max_transaction_bytes: 4096,
+        };
+        first.prepare(4096, limits).unwrap();
+        assert!(second.encoded.lock().unwrap().is_some());
+        gossip
+            .complete(NodeId(1), first.sequence, GossipDisposition::Delivered)
+            .unwrap();
+        assert_eq!(gossip.held_items(NodeId(2)), 4);
+        assert_eq!(gossip.held_items(NodeId(1)), 2);
+        gossip
+            .try_enqueue(NodeId(3), items[..2].iter().rev().cloned(), now)
+            .unwrap();
+        let reversed = gossip.poll_peer(NodeId(3), now).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&second.encoded, &reversed.encoded));
+        assert!(gossip.batch_cache.len() <= 6);
+    }
 }

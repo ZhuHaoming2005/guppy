@@ -179,7 +179,6 @@ impl TransactionVerifier {
     }
 
     #[must_use]
-    #[cfg(test)]
     pub(crate) fn workers(&self) -> usize {
         self.verifier.workers()
     }
