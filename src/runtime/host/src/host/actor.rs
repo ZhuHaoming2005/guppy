@@ -210,14 +210,21 @@ impl HostActor {
                 }
                 Ok(false)
             }
-            PriorityCommand::Complete { completion, reply } => {
+            PriorityCommand::Complete {
+                completion,
+                ingress,
+                reply,
+            } => {
                 let ticket = completion.ticket();
                 let result = if self.snapshot_claimed()
                     && self.durable_claim.is_some_and(|claimed| claimed != ticket)
                 {
                     Err(durable_claim_backpressure())
                 } else {
-                    self.handle_completion(*completion, lanes).await
+                    let received = ingress
+                        .as_ref()
+                        .map_or_else(super::event_unix_ms, |i| Ok(i.received_unix_ms()))?;
+                    self.handle_completion(*completion, lanes, received).await
                 };
                 if self.durable_claim == Some(ticket)
                     && !matches!(
@@ -338,6 +345,7 @@ impl HostActor {
         &mut self,
         completion: ActionCompletion,
         lanes: &LaneSenders,
+        received_unix_ms: u64,
     ) -> Result<CompletionDisposition, HostError> {
         let ticket = completion.ticket();
         let nonterminal = matches!(completion, ActionCompletion::ValidationAvailability { .. });
@@ -392,7 +400,7 @@ impl HostActor {
             self.retire(ticket.action_id, &pending);
         }
         let result = self
-            .apply_admitted_event(event, lanes, false, super::event_unix_ms()?)
+            .apply_admitted_event(event, lanes, false, received_unix_ms)
             .await;
         if !nonterminal && result.as_ref().is_err_and(|error| !error.is_fatal()) {
             self.restore(ticket.action_id, pending);

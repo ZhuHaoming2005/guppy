@@ -10,7 +10,11 @@ Proposal, validation and delivery capture immutable inputs asynchronously,
 compute on CPU workers, then check generation and authorization on completion.
 These workers also run Default state-index reads and writes; they never wait
 on coordinator or ledger queues. Snapshot/SYNC materialization uses bounded
-blocking work.
+blocking work. SYNC completions register their logical delivery time before
+entering the host mailbox and retain that registration across capacity retries
+and caller cancellation. Timed engines cannot close an input prefix while a
+registered result still awaits dispatch. Other completion kinds keep their
+existing scheduling semantics.
 
 Admission has two bounded preparation slots using the existing ingress verification
 pool. Its installation queue is separate from consensus work; eight priority

@@ -385,10 +385,27 @@ impl HostHandle {
         &self,
         completion: ActionCompletion,
     ) -> Result<CompletionDisposition, HostError> {
+        let ingress = matches!(&completion, ActionCompletion::Sync { .. })
+            .then(|| self.begin_ingress())
+            .transpose()?;
+        self.complete_registered(completion, ingress.as_ref()).await
+    }
+
+    pub(crate) async fn complete_registered(
+        &self,
+        completion: ActionCompletion,
+        ingress: Option<&PendingIngress>,
+    ) -> Result<CompletionDisposition, HostError> {
+        if ingress.is_some_and(|i| !i.belongs_to(&self.ingress)) {
+            return Err(HostError::InvalidExternalEvent(
+                "completion registration belongs to another host".into(),
+            ));
+        }
         let (reply, response) = oneshot::channel();
         self.priority_mailbox
             .send(PriorityCommand::Complete {
                 completion: Box::new(completion),
+                ingress: ingress.cloned(),
                 reply,
             })
             .await
@@ -623,6 +640,7 @@ enum PriorityCommand {
     Local(ExternalCommand),
     Complete {
         completion: Box<ActionCompletion>,
+        ingress: Option<PendingIngress>,
         reply: oneshot::Sender<Result<CompletionDisposition, HostError>>,
     },
     RetireSync {

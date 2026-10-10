@@ -44,9 +44,15 @@ impl HostHandle {
         &self,
         completion: ActionCompletion,
     ) -> Result<CompletionDisposition, HostError> {
+        let ingress = matches!(&completion, ActionCompletion::Sync { .. })
+            .then(|| self.begin_ingress())
+            .transpose()?;
         loop {
             let capacity_changed = self.capacity_changed();
-            match self.complete(completion.clone()).await {
+            match self
+                .complete_registered(completion.clone(), ingress.as_ref())
+                .await
+            {
                 Ok(disposition) => return Ok(disposition),
                 Err(
                     HostError::Backpressured { .. }

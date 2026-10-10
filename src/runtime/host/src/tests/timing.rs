@@ -387,3 +387,128 @@ async fn ingress_registration_cannot_cross_host_lifetimes() {
     first.task.await.unwrap().unwrap();
     second.task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn queued_sync_completion_retains_receipt_time_and_open_prefix() {
+    struct SyncTimingEngine(Arc<Mutex<Vec<(bool, EngineEventTiming)>>>);
+    impl ConsensusEngine for SyncTimingEngine {
+        fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
+            vec![sync_active_authorization()]
+        }
+        fn on_event_with_admission(
+            &mut self,
+            _: EngineEvent,
+            _: &mut dyn FnMut(&EngineTransition, &[WorkAuthorization]) -> bool,
+        ) -> Result<Option<EngineTransition>, EngineError> {
+            unreachable!()
+        }
+        fn on_event_with_timing(
+            &mut self,
+            event: EngineEvent,
+            timing: EngineEventTiming,
+            admit: &mut dyn FnMut(&EngineTransition, &[WorkAuthorization]) -> bool,
+        ) -> Result<Option<EngineTransition>, EngineError> {
+            let sync = matches!(event.body, EngineEventBody::DataAvailable { .. });
+            let mut transition = EngineTransition::empty();
+            if matches!(event.body, EngineEventBody::TransactionAvailable { .. }) {
+                transition.action_intents = all_action_intents()
+                    .into_iter()
+                    .filter(|i| {
+                        matches!(
+                            i,
+                            EngineActionIntent::Direct {
+                                body: CanonicalActionBody::Sync { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .collect();
+            }
+            if !admit(&transition, &self.active_work_authorizations()) {
+                return Ok(None);
+            }
+            self.0.lock().unwrap().push((sync, timing));
+            Ok(Some(transition))
+        }
+    }
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let mut running = spawn_host(
+        host_config(RunMode::Debug, false),
+        Box::new(SyncTimingEngine(Arc::clone(&records))),
+        Arc::new(DisabledProtocolStateJournal),
+    )
+    .unwrap();
+    running
+        .handle
+        .submit_external(transaction_event(7))
+        .await
+        .unwrap();
+    let sync = running.lanes.sync.recv().await.unwrap();
+    let pause = running.handle.guard_block_cache().await.unwrap();
+    // Queue a local turn first; the later SYNC registration must also hold its prefix open.
+    let local = tokio::spawn({
+        let handle = running.handle.clone();
+        async move {
+            handle
+                .submit_local_shared(Arc::new(EngineEvent {
+                    lifecycle_generation: 7,
+                    body: EngineEventBody::Lifecycle {
+                        lifecycle_kind: 1,
+                        recovery_session_id: None,
+                    },
+                }))
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while running.handle.priority_capacity() == 8 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = crate::event_unix_ms().unwrap();
+    let completed = tokio::spawn({
+        let handle = running.handle.clone();
+        async move {
+            handle
+                .complete_with_backpressure(ActionCompletion::Sync {
+                    ticket: sync.context.ticket,
+                    source: DataSource::PublicLedger,
+                    objects: Vec::new().into(),
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while running.handle.priority_capacity() > 6 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let queued_at = crate::event_unix_ms().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    drop(pause);
+    local.await.unwrap().unwrap();
+    completed.await.unwrap().unwrap();
+    let recorded = records.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3);
+    let (_, timing) = recorded[2];
+    assert!(recorded[2].0);
+    assert!((before..=queued_at).contains(&timing.received_unix_ms));
+    assert!(timing.observed_unix_ms > queued_at);
+    assert!(
+        recorded[1]
+            .1
+            .ingress_closed_through_unix_ms
+            .is_none_or(|closed| closed < timing.received_unix_ms)
+    );
+    assert!(
+        timing
+            .ingress_closed_through_unix_ms
+            .is_none_or(|closed| closed < timing.received_unix_ms)
+    );
+    running.handle.shutdown().await.unwrap();
+    running.task.await.unwrap().unwrap();
+}
