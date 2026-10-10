@@ -1,5 +1,5 @@
 ```text
-GOLDFISH WITH OPTIMISTIC FAST CONFIRMATION FOR REPLICA p_i
+GOLDFISH WITH OPTIMISTIC FAST CONFIRMATION AND EQUIVOCATION DISCOUNTING FOR REPLICA p_i
 
 SYSTEM
     LET P = {1, ..., n} identify a fixed, equally weighted committee
@@ -44,10 +44,14 @@ BLOCKS, MESSAGES, AND NOTATION
     LET view(PROPOSE) = U and block(PROPOSE) = B
     LET a block-vote tree contain GENESIS, valid blocks and votes,
         every block's parent, and every vote's target
-    LET CONTENT(M) contain all blocks and votes in M, unpacking pieces and proposals
+    LET CONTENT(M) contain all blocks and votes in M, unpacking pieces
+    LET CLOSURE(M) contain GENESIS, CONTENT(M), and every recursively resolved
+        block parent and vote target, using verified blocks available locally
     LET VALIDATION_BLOCKS contain verified blocks in T and Buffer
         without admitting buffered votes into T
-    LET all ties use a fixed common order on canonical encodings
+    LET VOTES(S, j, q) contain the distinct valid votes in S by j in slot q
+    LET EQUIVOCATORS(S, q) = {j : VOTES(S, j, q) contains votes for different targets}
+    LET all ties use a fixed common order
 
 VALIDITY
     FUNCTION OPEN_i(tag, q)
@@ -77,23 +81,32 @@ VALIDITY
 
     VALID_PROPOSAL(m = <PROPOSE, U, B>_j)
         IFF j = proposer(B) AND m has a valid signature by j
-            AND U union {B} is a block-vote tree
-            AND every block and vote verifies using references within U union {B}
-            AND slot(x) < slot(B) for every x in U
+            AND CLOSURE(m) is a block-vote tree
+            AND every block and vote verifies against CLOSURE(m)
+            AND slot(x) < slot(B) for every x in CLOSURE(U) except GENESIS
+            AND slot(v) = slot(B) - 1 for every vote v in U
+            AND |VOTES(U, h, slot(B) - 1)| <= 2 for every h in P
 
 LOCAL STATE
     mode <- AWAKE
     T <- {GENESIS}; Buffer <- empty set
     fast <- GENESIS; confirmed <- GENESIS
+    vote_floor <- 1; proposal_floor <- 1
     relayed messages and pieces <- empty set
 
 HELPERS
     FUNCTION MERGE(S, M)
-        RETURN the largest block-vote tree contained in S union CONTENT(M)
+        U <- the largest block-vote tree contained in S union CLOSURE(M)
+        FOR every voter j and voting slot q represented in U DO
+            RETAIN one vote if all targets agree, otherwise two valid votes for different targets,
+                preserving already known equivocation evidence
+        END FOR
+        RETURN U
     END FUNCTION
 
     FUNCTION SUPPORT(S, B, q)
-        RETURN |{j : S contains a valid vote v with voter(v) = j,
+        RETURN |{j not in EQUIVOCATORS(S, q) :
+                     S contains a valid vote v with voter(v) = j,
                      slot(v) = q, and B <= target(v)}|
     END FUNCTION
 
@@ -118,25 +131,49 @@ HELPERS
         UNTIL no reception handler enabled by those messages remains unprocessed
     END PROCEDURE
 
+    PROCEDURE BUFFER_VOTE(v)
+        REQUIRE max(t - 1, vote_floor) <= slot(v) <= t
+        S <- T union CONTENT(Buffer)
+        IF |VOTES(S, voter(v), slot(v))| < 2
+            AND no vote in VOTES(S, voter(v), slot(v)) has target(v) THEN
+            Buffer <- Buffer union {<PIECE, v>}
+            FORWARD <PIECE, v> once
+        END IF
+    END PROCEDURE
+
 MESSAGE RECEPTION
     UPON receiving m = <PIECE, x> while mode != ASLEEP DO
         REQUIRE x has valid syntax, membership, signature, and lottery proof
         WAIT until slot(x) <= t
+        REQUIRE x is a block OR
+            (slot(x) >= max(t - 1, vote_floor)
+             AND |VOTES(T union CONTENT(Buffer), voter(x), slot(x))| < 2)
         WAIT until the parent or target of x is available in VALIDATION_BLOCKS
         REQUIRE x verifies against VALIDATION_BLOCKS
-        Buffer <- Buffer union {m}
-        FORWARD m once
+        IF x is a block THEN
+            Buffer <- Buffer union {m}
+            FORWARD m once
+        ELSE
+            BUFFER_VOTE(x)
+        END IF
     END UPON
 
     UPON receiving m = <PROPOSE, U, B>_j while mode != ASLEEP DO
-        REQUIRE VALID_PROPOSAL(m)
+        REQUIRE m and its contents have valid syntax, membership, signatures and lotteries
         WAIT until slot(B) <= t
-        Buffer <- Buffer union {m}
+        WAIT until all parent and target dependencies have completed validation
+        REQUIRE VALID_PROPOSAL(m)
         FORWARD m once
-        FOR x in U union {B} DO
-            Buffer <- Buffer union {<PIECE, x>}
-            FORWARD <PIECE, x> once
+        FOR every block X in CLOSURE(m) except GENESIS, in ancestor-first order, DO
+            Buffer <- Buffer union {<PIECE, X>}
+            FORWARD <PIECE, X> once
         END FOR
+        FOR every vote v in U with max(t - 1, vote_floor) <= slot(v) <= t DO
+            BUFFER_VOTE(v)
+        END FOR
+        IF slot(B) = t AND slot(B) >= proposal_floor THEN
+            Buffer <- Buffer union {m}
+        END IF
     END UPON
 
 PROPOSE
@@ -144,11 +181,13 @@ PROPOSE
         PROCESS_AVAILABLE(tau_q)
         rho_b <- OPEN_i(BLOCK, q)
         IF WINS(i, BLOCK, q, rho_b, p_b) THEN
-            U <- MERGE(T, Buffer)
-            U <- {x in U : slot(x) < q}
-            parent <- FORK_CHOICE(U, q - 1)
+            S <- MERGE(T, Buffer)
+            S <- {x in S : x is a block AND slot(x) < q
+                          OR x is a vote AND slot(x) = q - 1}
+            parent <- FORK_CHOICE(S, q - 1)
             CREATE signed valid block B extending parent in slot q with rho_b,
                 including pending valid transactions
+            U <- {v in S : v is a vote AND slot(v) = q - 1}
             BROADCAST <PROPOSE, U, B>_i
         END IF
     END UPON
@@ -161,6 +200,8 @@ VOTE
             m <- a proposal in C minimizing block(m).rho_b.y
             T <- MERGE(T, view(m) union {block(m)})
         END IF
+        proposal_floor <- max(proposal_floor, q + 1)
+        REMOVE proposals with slot <= q from Buffer
         rho_v <- OPEN_i(VOTE, q)
         IF WINS(i, VOTE, q, rho_v, p_v) THEN
             head <- FORK_CHOICE(T, q - 1)
@@ -191,6 +232,10 @@ CONFIRM
         candidate <- ADVANCE(fast, slow)
         confirmed <- ADVANCE(confirmed, candidate)
         OUTPUT CHAIN(confirmed) as the confirmed ledger
+        proposal_floor <- max(proposal_floor, q + 1)
+        vote_floor <- max(vote_floor, q)
+        REMOVE proposals with slot <= q from Buffer
+        REMOVE votes with slot < q from T and Buffer
     END UPON
 
 SLEEP AND REJOIN

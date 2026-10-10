@@ -640,9 +640,9 @@ async fn retained_sleep_cluster(protocol: u16, n: usize, f: usize, paused_consol
             assert!(scheduled < awake, "{output}");
         }
     }
-    // The two-member sleep case can finish before both peers publish another
-    // proposal with multi-vote evidence. The larger awake set forces partitions.
-    if n > 2 && !paused_console {
+    // Four-vote Goldfish references fit the 822-byte frame; larger/inline views
+    // exercise partitions in its adapter tests. Guppy's larger awake set partitions.
+    if protocol != 8 && n > 2 && !paused_console {
         for event in [
             "broadcast PROPOSAL_PART",
             "received PROPOSAL_PART from node",

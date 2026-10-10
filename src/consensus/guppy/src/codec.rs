@@ -205,6 +205,21 @@ impl Codec {
         kind: u16,
         bytes: &[u8],
     ) -> Result<Arc<WirePayload>, CodecError> {
+        let hashed = self.hash_payload(kind, bytes)?;
+        self.decode_hashed_payload(kind, &hashed)
+            .map(|(_, value)| value)
+    }
+
+    fn hash_payload<'a>(
+        &self,
+        kind: u16,
+        bytes: &'a [u8],
+    ) -> Result<crypto::HashedProtocolPayload<'a>, CodecError> {
+        self.check_payload_bounds(kind, bytes)?;
+        crypto::HashedProtocolPayload::new(bytes).map_err(bad)
+    }
+
+    fn check_payload_bounds(&self, kind: u16, bytes: &[u8]) -> Result<(), CodecError> {
         if !self.payloads.iter().any(|p| p.kind == kind) {
             return Err(CodecError::UnknownPayload { kind });
         }
@@ -219,7 +234,17 @@ impl Codec {
                 maximum,
             });
         }
-        self.decoded_payloads.get_or_verify(kind, bytes, || {
+        Ok(())
+    }
+
+    fn decode_hashed_payload(
+        &self,
+        kind: u16,
+        hashed: &crypto::HashedProtocolPayload<'_>,
+    ) -> Result<(Arc<[u8]>, Arc<WirePayload>), CodecError> {
+        let bytes = hashed.bytes();
+        self.check_payload_bounds(kind, bytes)?;
+        self.decoded_payloads.get_or_verify(kind, hashed, || {
             let payload: WirePayload = decode(
                 bytes,
                 self.context
@@ -250,10 +275,24 @@ impl Codec {
         })
     }
 
+    #[cfg(feature = "engine")]
     pub(crate) fn authenticate_message(
         &self,
         message: &ProtocolMessage,
         signature: Option<&crypto::VerifiedProtocolSignature>,
+    ) -> Result<Arc<WirePayload>, CodecError> {
+        self.authenticate_decoded_message(message, signature, || {
+            let hashed = self.hash_payload(message.core.payload_kind, &message.payload_borsh)?;
+            let (_, value) = self.decode_hashed_payload(message.core.payload_kind, &hashed)?;
+            Ok((hashed.hash(), value))
+        })
+    }
+
+    fn authenticate_decoded_message(
+        &self,
+        message: &ProtocolMessage,
+        signature: Option<&crypto::VerifiedProtocolSignature>,
+        decode: impl FnOnce() -> Result<(Hash32, Arc<WirePayload>), CodecError>,
     ) -> Result<Arc<WirePayload>, CodecError> {
         self.authenticated_messages.get_or_verify(message, || {
             message.validate()?;
@@ -271,10 +310,9 @@ impl Codec {
                     types::Ed25519Signature(message.auth_tag.as_slice().try_into().map_err(bad)?);
                 crypto::verify_ed25519(key, id.as_bytes(), &signature).map_err(bad)?;
             }
-            let payload =
-                self.decode_shared_payload(message.core.payload_kind, &message.payload_borsh)?;
-            self.validate_projection(&message.core, &message.payload_borsh, &payload)?;
-            Ok(payload)
+            let (hash, value) = decode()?;
+            self.validate_projection(&message.core, hash, &value)?;
+            Ok(value)
         })
     }
 
@@ -304,7 +342,7 @@ impl Codec {
     pub(crate) fn validate_projection(
         &self,
         core: &ProtocolMessageCore,
-        bytes: &[u8],
+        payload_hash: Hash32,
         payload: &WirePayload,
     ) -> Result<(), CodecError> {
         if core.chain_id != self.domain.chain_id
@@ -321,7 +359,7 @@ impl Codec {
                     instance: 0,
                     index: payload.slot(),
                 })
-            || core.payload_hash != crypto::payload_hash(bytes).map_err(bad)?
+            || core.payload_hash != payload_hash
         {
             return Err(bad("Guppy message domain/projection mismatch"));
         }
@@ -418,16 +456,30 @@ impl ProtocolCodec for Codec {
     }
     fn validate_received_message(
         &self,
-        message: &ProtocolMessage,
+        core: ProtocolMessageCore,
+        hashed: &crypto::HashedProtocolPayload<'_>,
+        auth_tag: Vec<u8>,
         signature: Option<&crypto::VerifiedProtocolSignature>,
         extract: bool,
-    ) -> Result<Vec<ActionObjectRef>, CodecError> {
-        let payload = self.authenticate_message(message, signature)?;
-        Ok(if extract {
-            object_refs(&payload)
+    ) -> Result<(ProtocolMessage, Vec<ActionObjectRef>), CodecError> {
+        if core.payload_hash != hashed.hash() {
+            return Err(bad("Guppy payload hash mismatch"));
+        }
+        let (canonical, value) = self.decode_hashed_payload(core.payload_kind, hashed)?;
+        let message = ProtocolMessage {
+            message_id: crypto::message_id(&core).map_err(bad)?,
+            core,
+            payload_borsh: canonical,
+            auth_tag,
+        };
+        let value =
+            self.authenticate_decoded_message(&message, signature, || Ok((hashed.hash(), value)))?;
+        let refs = if extract {
+            object_refs(&value)
         } else {
             Vec::new()
-        })
+        };
+        Ok((message, refs))
     }
     fn validate_authenticated_payload(
         &self,
@@ -435,8 +487,9 @@ impl ProtocolCodec for Codec {
         bytes: &[u8],
         extract_object_refs: bool,
     ) -> Result<Vec<ActionObjectRef>, CodecError> {
-        let payload = self.decode_shared_payload(core.payload_kind, bytes)?;
-        self.validate_projection(core, bytes, &payload)?;
+        let hashed = self.hash_payload(core.payload_kind, bytes)?;
+        let (_, payload) = self.decode_hashed_payload(core.payload_kind, &hashed)?;
+        self.validate_projection(core, hashed.hash(), &payload)?;
         Ok(if extract_object_refs {
             object_refs(&payload)
         } else {
@@ -462,7 +515,8 @@ impl ProtocolCodec for Codec {
         core: &ProtocolMessageCore,
         bytes: &[u8],
     ) -> Result<(), CodecError> {
-        let payload = self.decode_shared_payload(core.payload_kind, bytes)?;
-        self.validate_projection(core, bytes, &payload)
+        let hashed = self.hash_payload(core.payload_kind, bytes)?;
+        let (_, payload) = self.decode_hashed_payload(core.payload_kind, &hashed)?;
+        self.validate_projection(core, hashed.hash(), &payload)
     }
 }

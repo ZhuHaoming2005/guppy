@@ -1,5 +1,6 @@
 use crate::{
-    Authentication, Block, Params, Piece, Proposal, ProposalPart, WirePayload, authentication::bad,
+    Authentication, Block, Params, Piece, Proposal, ProposalEvidence, ProposalPart, Vote,
+    WirePayload, authentication::bad,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
 use consensus_api::{
@@ -49,11 +50,11 @@ fn proposal_sizes() -> Result<(usize, usize, usize), CodecError> {
             pi: [0; 96],
             signature: [0; 96],
         },
-        view: Arc::from([]),
+        view: Arc::new(Vec::new()),
         signature: [0; 96],
     };
     let piece = Piece::Block(proposal.block.clone());
-    let base = borsh::object_length(&WirePayload::Propose(proposal.clone())).map_err(bad)?;
+    let base = borsh::object_length(&WirePayload::Propose(proposal.clone().into())).map_err(bad)?;
     let part = WirePayload::ProposalPart(ProposalPart {
         block: proposal.block,
         signature: proposal.signature,
@@ -156,7 +157,7 @@ impl Codec {
                 domain.members.len().saturating_mul(2),
             ),
             decoded_payloads: PayloadVerificationCache::new(
-                domain.members.len().saturating_mul(4),
+                domain.members.len().saturating_mul(8),
                 (maximum as usize)
                     .checked_mul(domain.members.len())
                     .ok_or_else(|| bad("Goldfish payload cache byte bound overflow"))?,
@@ -201,6 +202,21 @@ impl Codec {
     }
 
     fn decode_shared_payload(&self, kind: u16, bytes: &[u8]) -> Result<DecodedPayload, CodecError> {
+        let hashed = self.hash_payload(kind, bytes)?;
+        self.decode_hashed_payload(kind, &hashed)
+            .map(|(_, value)| value)
+    }
+
+    fn hash_payload<'a>(
+        &self,
+        kind: u16,
+        bytes: &'a [u8],
+    ) -> Result<crypto::HashedProtocolPayload<'a>, CodecError> {
+        self.check_payload_bounds(kind, bytes)?;
+        crypto::HashedProtocolPayload::new(bytes).map_err(bad)
+    }
+
+    fn check_payload_bounds(&self, kind: u16, bytes: &[u8]) -> Result<(), CodecError> {
         if !self.payloads.iter().any(|p| p.kind == kind) {
             return Err(CodecError::UnknownPayload { kind });
         }
@@ -215,7 +231,17 @@ impl Codec {
                 maximum,
             });
         }
-        self.decoded_payloads.get_or_verify(kind, bytes, || {
+        Ok(())
+    }
+
+    fn decode_hashed_payload(
+        &self,
+        kind: u16,
+        hashed: &crypto::HashedProtocolPayload<'_>,
+    ) -> Result<(Arc<[u8]>, DecodedPayload), CodecError> {
+        let bytes = hashed.bytes();
+        self.check_payload_bounds(kind, bytes)?;
+        self.decoded_payloads.get_or_verify(kind, hashed, || {
             let payload: WirePayload = decode(
                 bytes,
                 self.context
@@ -226,31 +252,87 @@ impl Codec {
             if payload.kind() != kind {
                 return Err(bad("Goldfish payload kind mismatch"));
             }
-            match &payload {
-                WirePayload::ProposalPart(part) => self.verify_part(part)?,
-                WirePayload::Propose(p) => self.authentication.verify_proposal(p)?,
-                WirePayload::Block(b) => self.authentication.prevalidate_block(b)?,
-                WirePayload::Vote(v) => self.authentication.verify_vote(v)?,
-            }
-            let proposal_id = if let WirePayload::Propose(p) = &payload {
-                Some(crate::Authentication::proposal_id(
-                    &p.block,
-                    u32::try_from(p.view.len()).map_err(bad)?,
-                    crate::Authentication::view_hash(&p.view)?,
-                    &p.signature,
-                )?)
-            } else {
-                None
+            let proposal_id = match &payload {
+                WirePayload::Propose(p) => {
+                    self.authentication.verify_proposal_commitment(
+                        &p.block,
+                        u32::try_from(p.view.len()).map_err(bad)?,
+                        p.view_hash,
+                        &p.signature,
+                    )?;
+                    let mut previous = None;
+                    let mut voters = std::collections::BTreeMap::<NodeId, usize>::new();
+                    for evidence in &p.view {
+                        let encoded = encode(evidence)?;
+                        if previous
+                            .as_ref()
+                            .is_some_and(|previous| previous >= &encoded)
+                        {
+                            return Err(bad("noncanonical proposal references"));
+                        }
+                        previous = Some(encoded);
+                        match evidence {
+                            ProposalEvidence::Block(block) => {
+                                self.authentication.prevalidate_block(block)?;
+                                if block.slot >= p.block.slot {
+                                    return Err(bad("nonhistorical inline block"));
+                                }
+                            }
+                            ProposalEvidence::Vote { voter, id } => {
+                                let count = voters.entry(*voter).or_default();
+                                *count += 1;
+                                if id.is_zero()
+                                    || self.domain.members.binary_search(voter).is_err()
+                                    || *count > 2
+                                {
+                                    return Err(bad("invalid proposal vote references"));
+                                }
+                            }
+                        }
+                    }
+                    Some(Authentication::proposal_id(
+                        &p.block,
+                        u32::try_from(p.view.len()).map_err(bad)?,
+                        p.view_hash,
+                        &p.signature,
+                    )?)
+                }
+                WirePayload::ProposalPart(part) => {
+                    self.verify_part(part)?;
+                    None
+                }
+                WirePayload::Block(b) => {
+                    self.authentication.prevalidate_block(b)?;
+                    None
+                }
+                WirePayload::Vote(v) => {
+                    self.authentication.verify_vote(v)?;
+                    None
+                }
             };
             Ok((Arc::new(payload), proposal_id))
         })
     }
 
+    #[cfg(feature = "engine")]
     pub(crate) fn authenticate_message(
         &self,
         message: &ProtocolMessage,
         signature: Option<&crypto::VerifiedProtocolSignature>,
-    ) -> Result<(Arc<WirePayload>, Option<Hash32>), CodecError> {
+    ) -> Result<DecodedPayload, CodecError> {
+        self.authenticate_decoded_message(message, signature, || {
+            let hashed = self.hash_payload(message.core.payload_kind, &message.payload_borsh)?;
+            let (_, value) = self.decode_hashed_payload(message.core.payload_kind, &hashed)?;
+            Ok((hashed.hash(), value))
+        })
+    }
+
+    fn authenticate_decoded_message(
+        &self,
+        message: &ProtocolMessage,
+        signature: Option<&crypto::VerifiedProtocolSignature>,
+        decode: impl FnOnce() -> Result<(Hash32, DecodedPayload), CodecError>,
+    ) -> Result<DecodedPayload, CodecError> {
         self.authenticated_messages.get_or_verify(message, || {
             message.validate()?;
             let id = crypto::message_id(&message.core).map_err(bad)?;
@@ -267,10 +349,9 @@ impl Codec {
                     types::Ed25519Signature(message.auth_tag.as_slice().try_into().map_err(bad)?);
                 crypto::verify_ed25519(key, id.as_bytes(), &signature).map_err(bad)?;
             }
-            let (payload, proposal_id) =
-                self.decode_shared_payload(message.core.payload_kind, &message.payload_borsh)?;
-            self.validate_projection(&message.core, &message.payload_borsh, &payload)?;
-            Ok((payload, proposal_id))
+            let (hash, value) = decode()?;
+            self.validate_projection(&message.core, hash, &value.0)?;
+            Ok(value)
         })
     }
 
@@ -291,7 +372,7 @@ impl Codec {
             return Err(bad("invalid Goldfish proposal partition"));
         }
         let mut previous = None;
-        let verified = self.authentication.verified_piece_sets();
+        let verified = self.authentication.verified_pieces();
         for piece in &part.pieces {
             let bytes = borsh::to_vec(piece).map_err(bad)?;
             if previous.as_ref().is_some_and(|p| *p >= bytes) {
@@ -301,6 +382,11 @@ impl Codec {
             if piece.slot() >= part.block.slot {
                 return Err(bad("partition contains nonhistorical piece"));
             }
+            if let Piece::Vote(v) = piece
+                && v.slot != part.block.slot - 1
+            {
+                return Err(bad("partition vote outside previous slot"));
+            }
             self.authentication
                 .verify_historical_piece(piece, &verified)?;
         }
@@ -309,7 +395,7 @@ impl Codec {
     pub(crate) fn validate_projection(
         &self,
         core: &ProtocolMessageCore,
-        bytes: &[u8],
+        payload_hash: Hash32,
         payload: &WirePayload,
     ) -> Result<(), CodecError> {
         if core.chain_id != self.domain.chain_id
@@ -326,7 +412,7 @@ impl Codec {
                     instance: 0,
                     index: payload.slot(),
                 })
-            || core.payload_hash != crypto::payload_hash(bytes).map_err(bad)?
+            || core.payload_hash != payload_hash
         {
             return Err(bad("Goldfish message domain/projection mismatch"));
         }
@@ -336,33 +422,30 @@ impl Codec {
 }
 
 pub(crate) fn object_refs(payload: &WirePayload) -> Vec<ActionObjectRef> {
-    let mut blocks = Vec::new();
     match payload {
-        WirePayload::Block(b) => blocks.push(b),
-        WirePayload::Propose(p) => {
-            blocks.push(&p.block);
-            blocks.extend(p.view.iter().filter_map(|piece| {
-                if let Piece::Block(b) = piece {
-                    Some(b)
-                } else {
-                    None
-                }
-            }));
-        }
-        WirePayload::ProposalPart(p) => {
-            blocks.push(&p.block);
-            blocks.extend(p.pieces.iter().filter_map(|piece| {
-                if let Piece::Block(b) = piece {
-                    Some(b)
-                } else {
-                    None
-                }
-            }));
-        }
-        WirePayload::Vote(_) => {}
+        WirePayload::Block(b) => block_refs(std::iter::once(b)),
+        WirePayload::Propose(p) => block_refs(std::iter::once(&p.block).chain(
+            p.view.iter().filter_map(|piece| match piece {
+                ProposalEvidence::Block(block) => Some(block.as_ref()),
+                ProposalEvidence::Vote { .. } => None,
+            }),
+        )),
+        WirePayload::ProposalPart(p) => proposal_refs(&p.block, &p.pieces),
+        WirePayload::Vote(_) => Vec::new(),
     }
+}
+
+pub(crate) fn proposal_refs(block: &Block, pieces: &[Piece]) -> Vec<ActionObjectRef> {
+    block_refs(
+        std::iter::once(block).chain(pieces.iter().filter_map(|piece| match piece {
+            Piece::Block(block) => Some(block),
+            Piece::Vote(_) => None,
+        })),
+    )
+}
+
+fn block_refs<'a>(blocks: impl Iterator<Item = &'a Block>) -> Vec<ActionObjectRef> {
     let mut refs = blocks
-        .into_iter()
         .map(|b| ActionObjectRef {
             object_kind: ActionObjectKind::RegularBlock,
             object_id: Hash32(b.value.block_id.0),
@@ -440,16 +523,30 @@ impl ProtocolCodec for Codec {
     }
     fn validate_received_message(
         &self,
-        message: &ProtocolMessage,
+        core: ProtocolMessageCore,
+        hashed: &crypto::HashedProtocolPayload<'_>,
+        auth_tag: Vec<u8>,
         signature: Option<&crypto::VerifiedProtocolSignature>,
         extract: bool,
-    ) -> Result<Vec<ActionObjectRef>, CodecError> {
-        let (payload, _) = self.authenticate_message(message, signature)?;
-        Ok(if extract {
-            object_refs(&payload)
+    ) -> Result<(ProtocolMessage, Vec<ActionObjectRef>), CodecError> {
+        if core.payload_hash != hashed.hash() {
+            return Err(bad("Goldfish payload hash mismatch"));
+        }
+        let (canonical, value) = self.decode_hashed_payload(core.payload_kind, hashed)?;
+        let message = ProtocolMessage {
+            message_id: crypto::message_id(&core).map_err(bad)?,
+            core,
+            payload_borsh: canonical,
+            auth_tag,
+        };
+        let value =
+            self.authenticate_decoded_message(&message, signature, || Ok((hashed.hash(), value)))?;
+        let refs = if extract {
+            object_refs(&value.0)
         } else {
             Vec::new()
-        })
+        };
+        Ok((message, refs))
     }
     fn validate_authenticated_payload(
         &self,
@@ -457,8 +554,9 @@ impl ProtocolCodec for Codec {
         bytes: &[u8],
         extract_object_refs: bool,
     ) -> Result<Vec<ActionObjectRef>, CodecError> {
-        let (payload, _) = self.decode_shared_payload(core.payload_kind, bytes)?;
-        self.validate_projection(core, bytes, &payload)?;
+        let hashed = self.hash_payload(core.payload_kind, bytes)?;
+        let (_, (payload, _)) = self.decode_hashed_payload(core.payload_kind, &hashed)?;
+        self.validate_projection(core, hashed.hash(), &payload)?;
         Ok(if extract_object_refs {
             object_refs(&payload)
         } else {
@@ -466,6 +564,21 @@ impl ProtocolCodec for Codec {
         })
     }
     fn identify_protocol_object(&self, id: Hash32, bytes: &[u8]) -> Result<u16, CodecError> {
+        // Votes and blocks have distinct fixed canonical lengths (268 and 340).
+        if bytes.len() == 268 {
+            let vote: Vote = decode(
+                bytes,
+                self.context
+                    .genesis
+                    .consensus_critical_limits
+                    .max_protocol_payload_bytes as usize,
+            )?;
+            self.authentication.verify_vote(&vote)?;
+            if Authentication::vote_id(&vote)? != id {
+                return Err(CodecError::UnknownProtocolObject);
+            }
+            return Ok(crate::VOTE);
+        }
         let block: Block = decode(
             bytes,
             self.context
@@ -484,7 +597,8 @@ impl ProtocolCodec for Codec {
         core: &ProtocolMessageCore,
         bytes: &[u8],
     ) -> Result<(), CodecError> {
-        let (payload, _) = self.decode_shared_payload(core.payload_kind, bytes)?;
-        self.validate_projection(core, bytes, &payload)
+        let hashed = self.hash_payload(core.payload_kind, bytes)?;
+        let (_, (payload, _)) = self.decode_hashed_payload(core.payload_kind, &hashed)?;
+        self.validate_projection(core, hashed.hash(), &payload)
     }
 }

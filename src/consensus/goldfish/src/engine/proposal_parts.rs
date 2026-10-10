@@ -33,6 +33,7 @@ pub(super) struct ProposalAssembly {
     received: usize,
     canonical_piece_bytes: usize,
     complete_arrival: Option<u64>,
+    pub(super) retained_sleep: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +51,12 @@ impl Engine {
         now: u64,
     ) -> Result<(), EngineError> {
         // The codec has authenticated this frame and its signed commitment.
+        if let WirePayload::Propose(proposal) = payload.as_ref() {
+            return self.receive_referenced_proposal(sender, proposal, arrival, now);
+        }
+        if let WirePayload::Vote(vote) = payload.as_ref() {
+            self.remember_vote(vote, arrival, false)?;
+        }
         let WirePayload::ProposalPart(p) = payload.as_ref() else {
             return self.apply_protocol(
                 now,
@@ -72,6 +79,7 @@ impl Engine {
             .proposal_assemblies
             .get_mut(&key)
             .expect("admitted assembly");
+        assembly.retained_sleep |= !self.protocol.awake();
         if let Some((pending, at, _)) = &mut assembly.pending
             && pending.offset == p.offset
         {
@@ -109,6 +117,20 @@ impl Engine {
     }
 
     pub(super) fn drive_proposal_parts(&mut self, now: u64) -> Result<(), EngineError> {
+        if self.protocol.awake() {
+            let expired = self
+                .proposal_assemblies
+                .iter()
+                .filter_map(|(key, assembly)| {
+                    (!assembly.retained_sleep
+                        && self.protocol.proposal_expired(assembly.block.slot))
+                    .then_some(*key)
+                })
+                .collect::<Vec<_>>();
+            for key in expired {
+                self.remove_proposal_assembly(key)?;
+            }
+        }
         self.release_orphaned_fragments(now)?;
         if !self.protocol.awake() {
             return Ok(());
@@ -221,11 +243,20 @@ impl Engine {
             self.remove_proposal_assembly((sender, id))?;
             return Ok(());
         }
+        self.remember_payload_votes(&Payload::Propose(proposal.clone()), arrival_ms)?;
+        let retained_sleep = self.proposal_assemblies[&(sender, id)].retained_sleep;
         self.apply_protocol(
             now,
-            Event::Receive {
-                arrival_ms,
-                payload: Payload::Propose(proposal),
+            if retained_sleep {
+                Event::ReceiveRetainedProposal {
+                    proposal,
+                    arrival_ms,
+                }
+            } else {
+                Event::Receive {
+                    arrival_ms,
+                    payload: Payload::Propose(proposal),
+                }
             },
         )
     }
@@ -251,14 +282,9 @@ impl Engine {
         let end = offset
             .saturating_add(self.codec.part_piece_capacity)
             .min(proposal.view.len());
-        let part = ProposalPart {
-            block: proposal.block.clone(),
-            signature: proposal.signature,
-            piece_count: u32::try_from(proposal.view.len()).map_err(input)?,
-            view_hash,
-            offset: u32::try_from(offset).map_err(input)?,
-            pieces: proposal.view[offset..end].to_vec(),
-        };
+        let bytes = encode_part(&proposal, view_hash, offset, end)?;
+        let refs = crate::codec::proposal_refs(&proposal.block, &proposal.view[offset..end]);
+        let slot = proposal.block.slot;
         if end < proposal.view.len() {
             self.outbox.insert(
                 0,
@@ -269,8 +295,33 @@ impl Engine {
                 },
             );
         }
-        self.broadcast(&WirePayload::ProposalPart(part), transition)
+        self.send_encoded(
+            (crate::PROPOSAL_PART, slot),
+            &bytes.into(),
+            &refs,
+            None,
+            transition,
+        )
     }
+}
+
+fn encode_part(
+    proposal: &Proposal,
+    view_hash: types::Hash32,
+    offset: usize,
+    end: usize,
+) -> Result<Vec<u8>, EngineError> {
+    // The enum tag and borrowed slice retain the exact ProposalPart Vec encoding.
+    crate::codec::encode(&(
+        u8::try_from(crate::PROPOSAL_PART).expect("wire payload tag"),
+        &proposal.block,
+        proposal.signature,
+        u32::try_from(proposal.view.len()).map_err(input)?,
+        view_hash,
+        u32::try_from(offset).map_err(input)?,
+        &proposal.view[offset..end],
+    ))
+    .map_err(input)
 }
 
 fn ensure_assembly(
@@ -301,6 +352,7 @@ fn ensure_assembly(
             received: 0,
             canonical_piece_bytes: 0,
             complete_arrival: None,
+            retained_sleep: false,
         },
     );
     Ok(())
@@ -453,6 +505,59 @@ mod tests {
     use super::*;
     use crate::{Codec, PROPOSAL_PART};
     use types::{BlockId, BlockValue, Hash32, NodeId};
+
+    #[test]
+    fn borrowed_part_encoding_preserves_wire_bytes_and_object_refs() {
+        let (_, bundle, keys) = crate::tests::setup(822);
+        let codec = bundle.codec();
+        let auth = codec.authentication();
+        let root = codec.genesis_block;
+        let block = auth
+            .sign_block(
+                &keys[3],
+                NodeId(4),
+                2,
+                Hash32(root.0),
+                BlockValue {
+                    block_id: BlockId([81; 32]),
+                    parent_block_id: root,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let view = Authentication::canonical_view(vec![
+            Piece::Vote(
+                auth.sign_vote(&keys[1], NodeId(2), 1, Hash32(root.0))
+                    .unwrap(),
+            ),
+            Piece::Block(block.clone()),
+        ])
+        .unwrap();
+        let proposal = Proposal {
+            block,
+            view: view.into(),
+            signature: [7; 96],
+        };
+        let hash = Authentication::view_hash(&proposal.view).unwrap();
+        for (offset, end) in [(0, 1), (1, 2), (0, 2)] {
+            let owned = WirePayload::ProposalPart(ProposalPart {
+                block: proposal.block.clone(),
+                signature: proposal.signature,
+                piece_count: 2,
+                view_hash: hash,
+                offset: u32::try_from(offset).unwrap(),
+                pieces: proposal.view[offset..end].to_vec(),
+            });
+            assert_eq!(
+                encode_part(&proposal, hash, offset, end).unwrap(),
+                borsh::to_vec(&owned).unwrap()
+            );
+            assert_eq!(
+                crate::codec::proposal_refs(&proposal.block, &proposal.view[offset..end]),
+                crate::codec::object_refs(&owned)
+            );
+        }
+    }
 
     fn receive(
         assemblies: &mut CandidateMap<(NodeId, Hash32), ProposalAssembly>,
@@ -694,7 +799,7 @@ mod tests {
                 view_hash,
                 offset: 0,
                 pieces: vec![Piece::Vote(
-                    auth.sign_vote(&keys[1], NodeId(2), slot, Hash32(root.0))
+                    auth.sign_vote(&keys[1], NodeId(2), 128, Hash32(root.0))
                         .unwrap(),
                 )],
             };
@@ -709,7 +814,7 @@ mod tests {
                 .unwrap();
             part.offset = 1;
             part.pieces = vec![Piece::Vote(
-                auth.sign_vote(&keys[3], NodeId(4), slot, Hash32([202; 32]))
+                auth.sign_vote(&keys[3], NodeId(4), 128, Hash32([202; 32]))
                     .unwrap(),
             )];
             engine.codec.verify_part(&part).unwrap();
@@ -723,7 +828,7 @@ mod tests {
                 .unwrap();
             let mut next = engine.clone();
             part.pieces = vec![Piece::Vote(
-                auth.sign_vote(&keys[3], NodeId(4), slot, Hash32([203; 32]))
+                auth.sign_vote(&keys[3], NodeId(4), 128, Hash32([203; 32]))
                     .unwrap(),
             )];
             engine.codec.verify_part(&part).unwrap();
@@ -764,9 +869,19 @@ mod tests {
             .unwrap();
         let view = (1..=64)
             .map(|slot| {
-                Piece::Vote(
-                    auth.sign_vote(&keys[1], NodeId(2), slot, Hash32(root.0))
-                        .unwrap(),
+                Piece::Block(
+                    auth.sign_block(
+                        &keys[1],
+                        NodeId(2),
+                        slot,
+                        Hash32(root.0),
+                        BlockValue {
+                            block_id: BlockId([u8::try_from(slot).unwrap(); 32]),
+                            parent_block_id: root,
+                            height: 1,
+                        },
+                    )
+                    .unwrap(),
                 )
             })
             .collect();

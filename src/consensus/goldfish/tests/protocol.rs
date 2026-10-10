@@ -320,17 +320,26 @@ fn buffering_vote_expiry_zero_weight_children_and_distinct_subtree_support() {
     net.phase(2, Phase::FastConfirm);
     assert_eq!(
         net.replicas[0].support(net.genesis, 2),
-        4,
-        "equivocations count once per subtree"
+        3,
+        "Appendix E excludes the equivocal voter from every subtree"
     );
     assert_eq!(
         net.replicas[0].support(net.genesis, 3),
         0,
         "only the requested slot counts"
     );
+    let chosen = net.replicas[0].ghost(2);
     for target in targets {
-        assert!(net.replicas[0].support(target, 2) >= 1);
+        assert_eq!(
+            net.replicas[0].support(target, 2),
+            if target == chosen { 3 } else { 0 }
+        );
     }
+    assert_eq!(
+        net.replicas[0].fast_head(),
+        net.genesis,
+        "three supporters do not meet the fast quorum of four"
+    );
 }
 
 #[test]
@@ -434,7 +443,7 @@ fn either_sampled_lottery_requires_the_joint_pseudocode_budget() {
 }
 
 #[test]
-fn proposals_require_their_own_complete_historical_tree() {
+fn proposals_authenticate_previous_votes_without_serializing_historical_blocks() {
     let mut net = Network::new(4, 1, 64);
     net.round(2);
     net.phase(3, Phase::Propose);
@@ -446,8 +455,12 @@ fn proposals_require_their_own_complete_historical_tree() {
             _ => None,
         })
         .unwrap();
-    assert!(p.view.iter().any(|piece| matches!(piece, Piece::Block(_))));
-    assert!(p.view.iter().any(|piece| matches!(piece, Piece::Vote(_))));
+    assert_eq!(p.view.len(), 4);
+    assert!(
+        p.view
+            .iter()
+            .all(|piece| matches!(piece, Piece::Vote(v) if v.slot == 2))
+    );
     assert!(
         net.auth
             .sign_proposal(
@@ -455,7 +468,8 @@ fn proposals_require_their_own_complete_historical_tree() {
                 p.block.clone(),
                 vec![]
             )
-            .is_err()
+            .is_ok(),
+        "empty evidence is valid when the parent chain resolves separately"
     );
     let mut forged = p.clone();
     std::sync::Arc::make_mut(&mut forged.view).reverse();

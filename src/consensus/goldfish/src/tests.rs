@@ -92,7 +92,7 @@ fn proposal_sidecar_selects_the_current_block_before_sorted_historical_refs() {
         .authentication
         .sign_proposal(&keys[0], block, vec![Piece::Block(historical)])
         .unwrap();
-    let payload = WirePayload::Propose(proposal);
+    let payload = WirePayload::Propose(proposal.into());
     let EngineEventBody::PeerMessage { mut core, .. } = peer_payload(&bundle, payload.clone(), 1)
     else {
         unreachable!()
@@ -267,7 +267,7 @@ fn canonical_codec_binds_nested_signatures_and_rejects_foreign_proofs() {
         .authentication
         .sign_proposal(&keys[0], block, Vec::new())
         .unwrap();
-    let payload = Payload::Propose(proposal.clone());
+    let payload = WirePayload::Propose(proposal.clone().into());
     let bytes = borsh::to_vec(&payload).unwrap();
     assert_eq!(
         codec
@@ -291,7 +291,10 @@ fn canonical_codec_binds_nested_signatures_and_rejects_foreign_proofs() {
     forged.block.pi[0] ^= 1;
     assert!(
         codec
-            .decode_payload(PROPOSE, &borsh::to_vec(&Payload::Propose(forged)).unwrap())
+            .decode_payload(
+                PROPOSE,
+                &borsh::to_vec(&WirePayload::from(Payload::Propose(forged))).unwrap()
+            )
             .is_err()
     );
     assert!(codec.strict_decode_and_reencode_proof(1, &[]).is_err());
@@ -608,10 +611,15 @@ fn ingress_and_validation_ignore_send_backpressure() {
             },
         )
         .unwrap();
-    let votes = (1..=16)
+    let votes = (0..8)
         .map(|slot| {
-            auth.sign_vote(&keys[2], NodeId(3), slot, Hash32(root.0))
-                .unwrap()
+            auth.sign_vote(
+                &keys[(slot % 4) as usize],
+                NodeId(u32::try_from(slot % 4 + 1).unwrap()),
+                16 + slot / 4,
+                Hash32(root.0),
+            )
+            .unwrap()
         })
         .collect::<Vec<_>>();
     let proposal = auth
@@ -740,7 +748,7 @@ fn ingress_and_validation_ignore_send_backpressure() {
             "rejected publication must lose no sends"
         );
         let second = tick(&mut *engine, 7415);
-        assert_eq!(sends(&second).len(), 24);
+        assert_eq!(sends(&second), []);
         assert!(sends(&second).iter().all(|pair| !attempted.contains(pair)));
         let forwarded = validate(&mut *engine, &validation.unwrap(), &block.value, 7416);
         assert_eq!(
@@ -751,10 +759,10 @@ fn ingress_and_validation_ignore_send_backpressure() {
                     EngineActionIntent::Direct { body: CanonicalActionBody::SendPeer {
                         payload_borsh, ..
                     }, .. } if matches!(borsh::from_slice::<WirePayload>(payload_borsh).unwrap(),
-                        WirePayload::ProposalPart(_))
+                        WirePayload::Propose(_))
                 ))
                 .count(),
-            6,
+            3,
             "validated proposal must resume forwarding"
         );
     }
@@ -777,14 +785,14 @@ fn continuation_coalesces_ingress_and_rolls_back_rejected_admission() {
         ingress_closed_through_unix_ms: Some(7498),
     };
     let mut timers = Vec::new();
-    for slot in 1..=16 {
+    for slot in 1..=7 {
         let vote = bundle
             .codec
             .authentication()
             .sign_vote(
-                &keys[1],
-                NodeId(2),
-                slot,
+                &keys[((slot - 1) % 4) as usize],
+                NodeId(u32::try_from((slot - 1) % 4 + 1).unwrap()),
+                16 + (slot - 1) / 4,
                 Hash32(bundle.codec.genesis_block.0),
             )
             .unwrap();
@@ -844,11 +852,16 @@ fn continuation_coalesces_ingress_and_rolls_back_rejected_admission() {
         timers = next;
     }
     assert_eq!(fired, 10);
-    assert_eq!(sent, 16, "coalescing must retain every queued broadcast");
+    assert_eq!(sent, 7, "coalescing must retain every queued broadcast");
     let vote = bundle
         .codec
         .authentication()
-        .sign_vote(&keys[2], NodeId(3), 1, Hash32(bundle.codec.genesis_block.0))
+        .sign_vote(
+            &keys[3],
+            NodeId(4),
+            17,
+            Hash32(bundle.codec.genesis_block.0),
+        )
         .unwrap();
     assert!(
         engine
@@ -884,14 +897,14 @@ fn continuation_survives_sleep_and_shares_send_retries() {
             7410,
         );
         let mut pending = Vec::new();
-        for slot in 1..=16 {
+        for slot in 1..=8 {
             let vote = bundle
                 .codec
                 .authentication()
                 .sign_vote(
-                    &keys[1],
-                    NodeId(2),
-                    slot,
+                    &keys[((slot - 1) % 4) as usize],
+                    NodeId(u32::try_from((slot - 1) % 4 + 1).unwrap()),
+                    16 + (slot - 1) / 4,
                     Hash32(bundle.codec.genesis_block.0),
                 )
                 .unwrap();
@@ -932,18 +945,11 @@ fn continuation_survives_sleep_and_shares_send_retries() {
             7412,
         );
         assert_eq!(frames(&wake).len(), 8);
-        let mut after_wake = continuations(&wake);
-        assert_eq!(after_wake.len(), usize::from(fires_asleep));
-        let current = if fires_asleep {
+        assert_eq!(continuations(&wake), []);
+        if fires_asleep {
             let stale = apply(&mut *engine, original.clone(), 7412);
-            assert_eq!(
-                stale.action_intents,
-                [] as [consensus_api::EngineActionIntent; 0]
-            );
-            after_wake.remove(0)
-        } else {
-            original
-        };
+            assert_eq!(stale.action_intents, []);
+        }
         let (recipient, message_id) = wake
             .action_intents
             .iter()
@@ -970,12 +976,19 @@ fn continuation_survives_sleep_and_shares_send_retries() {
             },
             7412,
         );
-        assert!(
-            feedback.action_intents.is_empty(),
-            "SEND retry must share the pending continuation"
-        );
+        let current = if fires_asleep {
+            let mut timers = continuations(&feedback);
+            assert_eq!(timers.len(), 1);
+            timers.remove(0)
+        } else {
+            assert!(
+                feedback.action_intents.is_empty(),
+                "SEND retry shares the pending continuation"
+            );
+            original
+        };
         let output = apply(&mut *engine, current, 7413);
-        assert_eq!(frames(&output).len(), 8);
+        assert_eq!(frames(&output).len(), 1);
         let retry_intent = output
             .action_intents
             .iter()
@@ -988,13 +1001,10 @@ fn continuation_survives_sleep_and_shares_send_retries() {
             })
             .expect("due retries share the first publication budget after wake")
             .clone();
-        let mut retry_timer = continuations(&output);
-        assert_eq!(retry_timer.len(), 1);
-        let retried = apply(&mut *engine, retry_timer.remove(0), 7414);
-        assert_eq!(frames(&retried).len(), 1);
-        assert_eq!(
-            continuations(&retried),
-            [] as [consensus_api::EngineEventBody; 0]
+        let retry_timer = continuations(&output);
+        assert!(
+            retry_timer.is_empty(),
+            "all eight valid votes were already published"
         );
         let feedback = apply(
             &mut *engine,
@@ -1045,9 +1055,19 @@ fn unrelated_votes_do_not_rescan_proposal_message_history() {
             let view = [1, i + 2]
                 .into_iter()
                 .map(|slot| {
-                    Piece::Vote(
-                        auth.sign_vote(&keys[1], NodeId(2), slot, Hash32(root.0))
-                            .unwrap(),
+                    Piece::Block(
+                        auth.sign_block(
+                            &keys[1],
+                            NodeId(2),
+                            slot,
+                            Hash32(root.0),
+                            BlockValue {
+                                block_id: BlockId([u8::try_from(slot).unwrap(); 32]),
+                                parent_block_id: root,
+                                height: 1,
+                            },
+                        )
+                        .unwrap(),
                     )
                 })
                 .collect();
@@ -1251,7 +1271,16 @@ fn proposal_receipts_preserve_cutoffs_across_duplicate_dispatch_order() {
             })
             .collect();
         let proposal = auth.sign_proposal(&keys[1], block.clone(), view).unwrap();
-        let mut packets = vec![WirePayload::Propose(proposal.clone())];
+        for piece in proposal.view.iter() {
+            if let Piece::Vote(vote) = piece {
+                apply(
+                    &mut *engine,
+                    peer_payload(&bundle, WirePayload::Vote(vote.clone()), 2),
+                    1490,
+                );
+            }
+        }
+        let mut packets = vec![WirePayload::Propose(proposal.clone().into())];
         packets.extend(proposal.view.iter().enumerate().map(|(offset, piece)| {
             WirePayload::ProposalPart(ProposalPart {
                 block: proposal.block.clone(),
@@ -1731,7 +1760,9 @@ fn partitions_are_bounded_isolate_forwarders_and_authenticate_the_whole_view() {
             } if *block_id == child.value.block_id)) { assert!(complete.replace(t).is_none()); }
         }
         let t = complete.expect("all retried valid fragments complete the untruncated cold view");
-        let t = validate(&mut *engine, &t, &child.value, 1415);
+        let mut t = validate(&mut *engine, &t, &child.value, 1415);
+        t.action_intents
+            .extend(tick(&mut *engine, 1416).action_intents);
         assert!(
             frames(&t)
                 .iter()
@@ -1980,6 +2011,40 @@ fn verified_frame_reuse_rechecks_changed_envelopes_and_payloads() {
     assert_ne!(message.message_id, forwarded.message_id);
     let reused = bundle.codec.authenticate_message(&forwarded, None).unwrap();
     assert!(std::sync::Arc::ptr_eq(&verified.0, &reused.0));
+    let receive = |original: &types::ProtocolMessage| {
+        let hash = crypto::HashedProtocolPayload::new(&original.payload_borsh).unwrap();
+        bundle
+            .codec
+            .validate_received_message(
+                original.core.clone(),
+                &hash,
+                original.auth_tag.clone(),
+                None,
+                false,
+            )
+            .unwrap()
+            .0
+    };
+    let first = receive(&message);
+    let second = receive(&forwarded);
+    assert!(std::sync::Arc::ptr_eq(
+        &first.payload_borsh,
+        &second.payload_borsh
+    ));
+    let mut wrong_hash = message.clone();
+    wrong_hash.core.payload_hash.0[0] ^= 1;
+    assert!(
+        bundle
+            .codec
+            .validate_received_message(
+                wrong_hash.core,
+                &crypto::HashedProtocolPayload::new(&message.payload_borsh).unwrap(),
+                wrong_hash.auth_tag,
+                None,
+                false
+            )
+            .is_err()
+    );
     let mut forged_forwarder = forwarded;
     forged_forwarder.auth_tag[0] ^= 1;
     assert!(
@@ -2015,9 +2080,19 @@ fn forwarded_proposal_reuses_history_but_rechecks_signed_projection() {
     let root = bundle.codec.genesis_block;
     let view = (1..=128)
         .map(|slot| {
-            Piece::Vote(
-                auth.sign_vote(&keys[1], NodeId(2), slot, Hash32(root.0))
-                    .unwrap(),
+            Piece::Block(
+                auth.sign_block(
+                    &keys[1],
+                    NodeId(2),
+                    slot,
+                    Hash32(root.0),
+                    BlockValue {
+                        block_id: BlockId([u8::try_from(slot).unwrap(); 32]),
+                        parent_block_id: root,
+                        height: 1,
+                    },
+                )
+                .unwrap(),
             )
         })
         .collect();
@@ -2055,9 +2130,12 @@ fn forwarded_proposal_reuses_history_but_rechecks_signed_projection() {
     };
     let first = bundle
         .codec
-        .authenticate_message(&message(WirePayload::Propose(proposal.clone()), 3), None)
+        .authenticate_message(
+            &message(WirePayload::Propose(proposal.clone().into()), 3),
+            None,
+        )
         .unwrap();
-    let forwarded = message(WirePayload::Propose(proposal.clone()), 4);
+    let forwarded = message(WirePayload::Propose(proposal.clone().into()), 4);
     let second = bundle.codec.authenticate_message(&forwarded, None).unwrap();
     assert!(std::sync::Arc::ptr_eq(&first.0, &second.0));
     assert_eq!(first.1, second.1);
@@ -2082,7 +2160,7 @@ fn forwarded_proposal_reuses_history_but_rechecks_signed_projection() {
     assert!(
         bundle
             .codec
-            .authenticate_message(&message(WirePayload::Propose(altered), 4), None)
+            .authenticate_message(&message(WirePayload::Propose(altered.into()), 4), None)
             .is_err()
     );
     assert!(
@@ -2226,7 +2304,7 @@ fn cached_unbuffered_vote_target_requests_protocol_sync() {
         .unwrap();
     let t = apply(
         engine.as_mut(),
-        peer_payload(&bundle, WirePayload::Propose(proposal), 2),
+        peer_payload(&bundle, WirePayload::Propose(proposal.into()), 2),
         1401,
     );
     let validating = validate(engine.as_mut(), &t, &parent.value, 1402);

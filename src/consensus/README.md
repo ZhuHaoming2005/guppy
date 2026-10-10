@@ -56,6 +56,14 @@ Received messages use `validate_received_message` after session authentication
 and the actual payload-hash check. Ed25519 verification produces an opaque
 capability bound to the exact key, message ID and signature.
 Protocol codecs validate payloads and nested evidence after session authentication.
+`HashedProtocolPayload` binds the computed digest to borrowed immutable bytes;
+codecs return the authenticated message with interned canonical payload bytes.
+Payload and statement misses coordinate by exact cache key within fixed bounds.
+Failures, eviction, poisoning and saturated coordination still verify inputs;
+dynamic engine eligibility and application validity remain outside these caches.
+
+Protocol-specific evidence caches and dependency validation are described in
+the [Goldfish authentication contract](goldfish/README.md#authentication-and-configuration).
 
 Guppy and Goldfish verifier bundles use the shared `MatchingBlockReceiptPolicy`
 for adapter-only slot-block receipts. It binds the validated genesis domain,

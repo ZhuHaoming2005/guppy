@@ -75,6 +75,19 @@ fn forwarded_payloads_share_validation_without_reusing_envelope_authority() {
         let mut forwarded = message(payload, 3);
         let second = codec.authenticate_message(&forwarded, None).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &second));
+        let mut received = Vec::new();
+        for forwarder in [2, 3] {
+            let original = message(second.as_ref().clone(), forwarder);
+            let hash = crypto::HashedProtocolPayload::new(&original.payload_borsh).unwrap();
+            let (canonical, _) = codec
+                .validate_received_message(original.core, &hash, original.auth_tag, None, false)
+                .unwrap();
+            received.push(canonical);
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &received[0].payload_borsh,
+            &received[1].payload_borsh
+        ));
         forwarded.auth_tag[0] ^= 1;
         assert!(codec.authenticate_message(&forwarded, None).is_err());
     }

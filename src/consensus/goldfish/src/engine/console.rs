@@ -55,12 +55,12 @@ impl ConsoleEvent {
         }
     }
 
-    pub(super) fn broadcast(id: MessageId, payload: &WirePayload) -> Self {
+    pub(super) fn broadcast(id: MessageId, kind: u16, slot: u64) -> Self {
         Self::Message {
             id,
             direction: ConsoleDirection::Broadcast,
-            kind: payload.kind(),
-            slot: payload.slot(),
+            kind,
+            slot,
         }
     }
 }

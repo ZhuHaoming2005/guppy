@@ -3,7 +3,7 @@ use borsh::BorshSerialize;
 use consensus_api::CodecError;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 use types::{BlockValue, Hash32, NodeId, Validate};
 
@@ -23,18 +23,48 @@ pub struct Authentication {
     genesis: BlockValue,
     verified: crypto::VerifiedStatementCache,
     verified_proposals: crypto::VerifiedStatementCache,
-    verified_views: Arc<Mutex<BTreeMap<NodeId, VerifiedView>>>,
+    verified_piece_cache: Arc<Mutex<VerifiedPieces>>,
+    view_hashes: Arc<Mutex<BTreeMap<usize, CachedViewHash>>>,
     #[cfg(test)]
     verifications: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-#[derive(Clone, Debug)]
-struct VerifiedView {
-    slot: u64,
-    pieces: Arc<BTreeSet<Hash32>>,
+#[derive(Debug)]
+struct CachedViewHash {
+    // Weak slices pin their whole allocation; Vec drops its buffer with the last owner.
+    view: Weak<Vec<Piece>>,
+    hash: Hash32,
+}
+
+#[derive(Debug, Default)]
+struct VerifiedPieces {
+    pieces: im::OrdSet<Hash32>,
+    order: std::collections::VecDeque<Hash32>,
+}
+
+impl VerifiedPieces {
+    fn install(&mut self, ids: &BTreeSet<Hash32>, capacity: usize) {
+        for id in ids {
+            if self.pieces.contains(id) {
+                continue;
+            }
+            if self.pieces.len() >= capacity
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.pieces.remove(&oldest);
+            }
+            self.pieces.insert(*id);
+            self.order.push_back(*id);
+        }
+    }
 }
 
 impl Authentication {
+    /// # Errors
+    /// Returns an encoding/hash failure for the complete signed vote.
+    pub fn vote_id(vote: &Vote) -> Result<Hash32, CodecError> {
+        crypto::hash_borsh("GOLDFISH_VOTE_OBJECT", vote).map_err(bad)
+    }
     /// # Errors
     /// Rejects non-canonical membership and invalid key commitments.
     pub fn new(
@@ -65,7 +95,8 @@ impl Authentication {
             verified_proposals: crypto::VerifiedStatementCache::new(
                 members.len().saturating_mul(64),
             ),
-            verified_views: Arc::default(),
+            verified_piece_cache: Arc::default(),
+            view_hashes: Arc::default(),
             #[cfg(test)]
             verifications: std::sync::Arc::default(),
             domain,
@@ -294,7 +325,7 @@ impl Authentication {
     }
 
     /// # Errors
-    /// Rejects a foreign key or invalid self-contained proposal view.
+    /// Rejects a foreign key or invalid signed proposal evidence.
     pub fn sign_proposal(
         &self,
         key: &crypto::ThresholdSecretShare,
@@ -305,18 +336,18 @@ impl Authentication {
     }
 
     // Reuses the engine's immutable canonical view. Whole-view verification
-    // below still rejects noncanonical order and incomplete ancestry.
+    // below still rejects noncanonical order and invalid inline coordinates.
     pub(crate) fn sign_canonical_proposal(
         &self,
         key: &crypto::ThresholdSecretShare,
         block: Block,
-        view: Arc<[Piece]>,
+        view: Arc<Vec<Piece>>,
     ) -> Result<Proposal, CodecError> {
         self.check_secret(block.proposer, key)?;
         let digest = self.proposal_digest(
             &block,
             u32::try_from(view.len()).map_err(bad)?,
-            Self::view_hash(&view)?,
+            self.shared_view_hash(&view)?,
         )?;
         let signature = key.sign(digest.as_bytes());
         let proposal = Proposal {
@@ -334,7 +365,7 @@ impl Authentication {
         match payload {
             Payload::Block(b) => self.prevalidate_block(b),
             Payload::Vote(v) => self.verify_vote(v),
-            Payload::Propose(p) => self.verify_proposal(p),
+            Payload::Propose(p) => self.verify_proposal(p).map(drop),
         }
     }
 
@@ -342,6 +373,36 @@ impl Authentication {
     /// Rejects views that cannot be canonically encoded.
     pub fn view_hash(view: &[Piece]) -> Result<Hash32, CodecError> {
         crypto::hash_borsh("GOLDFISH_VIEW", &view).map_err(bad)
+    }
+
+    pub(crate) fn shared_view_hash(&self, view: &Arc<Vec<Piece>>) -> Result<Hash32, CodecError> {
+        let key = Arc::as_ptr(view) as usize;
+        if let Ok(hashes) = self.view_hashes.lock()
+            && let Some(cached) = hashes.get(&key)
+            && cached
+                .view
+                .upgrade()
+                .is_some_and(|cached| Arc::ptr_eq(&cached, view))
+        {
+            return Ok(cached.hash);
+        }
+        let hash = Self::view_hash(view)?;
+        if let Ok(mut hashes) = self.view_hashes.lock() {
+            let capacity = self.members.len().saturating_mul(64);
+            if hashes.len() >= capacity {
+                hashes.retain(|_, cached| cached.view.strong_count() != 0);
+            }
+            if hashes.len() < capacity || hashes.contains_key(&key) {
+                hashes.insert(
+                    key,
+                    CachedViewHash {
+                        view: Arc::downgrade(view),
+                        hash,
+                    },
+                );
+            }
+        }
+        Ok(hash)
     }
 
     fn proposal_digest(
@@ -383,39 +444,32 @@ impl Authentication {
 
     /// Checks the complete view once per exact signed commitment. The bounded
     /// caches store verdicts, never historical payload copies or application validity.
-    /// One latest complete view per fixed member retains exact piece verdicts;
-    /// their hashes may grow with valid history, independently of the small
-    /// transient signature cache. Every new view still checks ordering and ancestry.
+    /// A bounded FIFO retains exact piece verdicts. Every new view still
+    /// checks ordering and inline coordinates; the protocol resolves external references.
     /// # Errors
-    /// Rejects invalid signatures, lotteries, ordering or self-contained ancestry.
-    pub fn verify_proposal(&self, p: &Proposal) -> Result<(), CodecError> {
-        let digest = self.proposal_digest(
-            &p.block,
-            u32::try_from(p.view.len()).map_err(bad)?,
-            Self::view_hash(&p.view)?,
-        )?;
-        self.verify_proposal_digest(p, digest)
+    /// Rejects invalid signatures, lotteries, ordering or inline coordinates.
+    pub fn verify_proposal(&self, p: &Proposal) -> Result<Hash32, CodecError> {
+        let count = u32::try_from(p.view.len()).map_err(bad)?;
+        let view_hash = self.shared_view_hash(&p.view)?;
+        let digest = self.proposal_digest(&p.block, count, view_hash)?;
+        self.verify_proposal_digest(p, digest)?;
+        Self::proposal_id(&p.block, count, view_hash, &p.signature)
     }
 
-    pub(crate) fn verified_piece_sets(&self) -> Vec<Arc<BTreeSet<Hash32>>> {
-        self.verified_views
+    pub(crate) fn verified_pieces(&self) -> im::OrdSet<Hash32> {
+        self.verified_piece_cache
             .lock()
-            .map(|views| {
-                views
-                    .values()
-                    .map(|view| Arc::clone(&view.pieces))
-                    .collect()
-            })
+            .map(|views| views.pieces.clone())
             .unwrap_or_default()
     }
 
     pub(crate) fn verify_historical_piece(
         &self,
         piece: &Piece,
-        verified: &[Arc<BTreeSet<Hash32>>],
+        verified: &im::OrdSet<Hash32>,
     ) -> Result<(), CodecError> {
         let id = self.digest("GOLDFISH_VERIFIED_PIECE", piece)?;
-        if verified.iter().any(|pieces| pieces.contains(&id)) {
+        if verified.contains(&id) {
             return Ok(());
         }
         match piece {
@@ -430,10 +484,11 @@ impl Authentication {
             .verify(p.block.proposer, digest, p.signature, || {
                 self.prevalidate_block(&p.block)?;
                 self.verify(p.block.proposer, digest, &p.signature)?;
-                let verified_views = self.verified_piece_sets();
+                let verified_pieces_snapshot = self.verified_pieces();
                 let mut verified_pieces = BTreeSet::new();
                 let genesis = Hash32(self.genesis.block_id.0);
                 let mut blocks = BTreeMap::new();
+                let mut votes = BTreeMap::<NodeId, BTreeSet<Hash32>>::new();
                 // The common domain prefix preserves piece ordering and also
                 // supplies the exact bytes for the authentication-cache digest.
                 let mut previous =
@@ -451,7 +506,7 @@ impl Authentication {
                     // never target availability or application validity.
                     let piece_id =
                         crypto::domain_hash("GOLDFISH_VERIFIED_PIECE", &bytes).map_err(bad)?;
-                    let authenticated = verified_views.iter().any(|view| view.contains(&piece_id));
+                    let authenticated = verified_pieces_snapshot.contains(&piece_id);
                     match piece {
                         Piece::Block(b) => {
                             if !authenticated {
@@ -460,6 +515,13 @@ impl Authentication {
                             blocks.insert(Self::block_id(b)?, b);
                         }
                         Piece::Vote(v) => {
+                            let targets = votes.entry(v.sender).or_default();
+                            if v.slot != p.block.slot - 1
+                                || !targets.insert(v.target)
+                                || targets.len() > 2
+                            {
+                                return Err(bad("proposal vote window or equivocation quota"));
+                            }
                             if !authenticated {
                                 self.verify_vote(v)?;
                             }
@@ -477,7 +539,7 @@ impl Authentication {
                 };
                 for b in blocks.values().copied().chain(std::iter::once(&p.block)) {
                     let Some((parent, slot)) = reference(b.parent) else {
-                        return Err(bad("proposal omits parent"));
+                        continue;
                     };
                     if b.value.parent_block_id != parent.block_id
                         || parent.height.checked_add(1) != Some(b.value.height)
@@ -488,23 +550,13 @@ impl Authentication {
                 }
                 for piece in p.view.iter() {
                     if let Piece::Vote(v) = piece
-                        && reference(v.target).is_none_or(|(_, slot)| slot > v.slot)
+                        && reference(v.target).is_some_and(|(_, slot)| slot > v.slot)
                     {
-                        return Err(bad("proposal omits vote target or votes before it exists"));
+                        return Err(bad("proposal votes before target exists"));
                     }
                 }
-                if let Ok(mut views) = self.verified_views.lock()
-                    && views
-                        .get(&p.block.proposer)
-                        .is_none_or(|view| view.slot < p.block.slot)
-                {
-                    views.insert(
-                        p.block.proposer,
-                        VerifiedView {
-                            slot: p.block.slot,
-                            pieces: Arc::new(verified_pieces),
-                        },
-                    );
+                if let Ok(mut views) = self.verified_piece_cache.lock() {
+                    views.install(&verified_pieces, self.members.len().saturating_mul(128));
                 }
                 Ok(())
             })
@@ -513,6 +565,68 @@ impl Authentication {
 #[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn piece_verdict_cache_is_bounded_and_preserves_snapshots() {
+        let mut cache = VerifiedPieces::default();
+        let a = Hash32([1; 32]);
+        let b = Hash32([2; 32]);
+        let c = Hash32([3; 32]);
+        cache.install(&BTreeSet::from([a, b]), 2);
+        let snapshot = cache.pieces.clone();
+        cache.install(&BTreeSet::from([b, c]), 2);
+        assert_eq!(cache.pieces.len(), 2);
+        assert!(!cache.pieces.contains(&a));
+        assert!(cache.pieces.contains(&b));
+        assert!(snapshot.contains(&a));
+    }
+
+    #[test]
+    fn shared_view_hash_matches_canonical_bytes_and_invalidates_on_mutation() {
+        let (context, keys) = crate::tests::fixture();
+        let bundle = crate::VerifierBundle::new(context).unwrap();
+        let auth = bundle.codec().authentication();
+        let vote = auth
+            .sign_vote(&keys[0], NodeId(1), 1, Hash32(auth.genesis.block_id.0))
+            .unwrap();
+        let mut view: Arc<Vec<Piece>> = vec![Piece::Vote(vote)].into();
+        let expected = Authentication::view_hash(&view).unwrap();
+        for _ in 0..3 {
+            assert_eq!(auth.shared_view_hash(&view).unwrap(), expected);
+        }
+        assert_eq!(
+            Arc::strong_count(&view),
+            1,
+            "hash cache must not retain views"
+        );
+        let previous = Arc::downgrade(&view);
+        let Piece::Vote(vote) = &mut Arc::make_mut(&mut view)[0] else {
+            unreachable!()
+        };
+        vote.signature[0] ^= 1;
+        assert!(previous.upgrade().is_none());
+        assert_ne!(auth.shared_view_hash(&view).unwrap(), expected);
+        assert_eq!(
+            auth.shared_view_hash(&view).unwrap(),
+            Authentication::view_hash(&view).unwrap()
+        );
+        for slot in 2..=600 {
+            let Piece::Vote(vote) = &mut Arc::make_mut(&mut view)[0] else {
+                unreachable!()
+            };
+            vote.slot = slot;
+            auth.shared_view_hash(&view).unwrap();
+            assert!(auth.view_hashes.lock().unwrap().len() <= auth.members.len() * 64);
+        }
+        let key = Arc::as_ptr(&view) as usize;
+        drop(view);
+        assert!(
+            auth.view_hashes.lock().unwrap()[&key]
+                .view
+                .upgrade()
+                .is_none()
+        );
+    }
 
     #[test]
     fn growing_views_reuse_exact_history_without_trusting_changed_pieces() {
@@ -589,17 +703,10 @@ mod tests {
                 forged.signature = keys[0].sign(digest.as_bytes());
                 assert!(auth.verify_proposal(&forged).is_err());
                 auth.verify_proposal(&proposal).unwrap();
-                let views = auth.verified_views.lock().unwrap();
-                assert_eq!(views.len(), 1);
-                assert_eq!(views[&NodeId(1)].slot, slot);
-                assert_eq!(views[&NodeId(1)].pieces.len(), view.len());
-                assert_eq!(
-                    *views[&NodeId(1)].pieces,
-                    view.iter()
-                        .map(|piece| auth.digest("GOLDFISH_VERIFIED_PIECE", piece).unwrap())
-                        .collect(),
-                );
+                let views = auth.verified_piece_cache.lock().unwrap();
+                assert!(views.pieces.len() <= auth.members.len() * 128);
             }
+            view.retain(|p| matches!(p, Piece::Block(_)));
             let previous_parent = block.parent;
             value = block.value.clone();
             parent = Authentication::block_id(&block).unwrap();
@@ -682,7 +789,8 @@ mod tests {
                 };
                 block.signature[0] ^= 1;
             } else {
-                forged.view = forged.view[1..].into();
+                let duplicate = forged.view[0].clone();
+                Arc::make_mut(&mut forged.view).push(duplicate);
             }
             let count = u32::try_from(forged.view.len()).unwrap();
             let hash = Authentication::view_hash(&forged.view).unwrap();

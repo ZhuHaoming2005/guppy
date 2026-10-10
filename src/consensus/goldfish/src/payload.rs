@@ -43,11 +43,11 @@ impl Piece {
     }
 }
 
-/// Genesis is implicit; the remaining view is a canonical, self-contained tree.
+/// Canonical signed evidence; block references are resolved before protocol admission.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Proposal {
     pub block: Block,
-    pub view: Arc<[Piece]>,
+    pub view: Arc<Vec<Piece>>,
     pub signature: crypto::ThresholdSignature,
 }
 

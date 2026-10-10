@@ -452,6 +452,7 @@ dependencies = [
  "consensus-api",
  "crypto",
  "hex",
+ "im",
  "runtime-host",
  "serde",
  "serde_json",

@@ -2,6 +2,231 @@ use super::*;
 use types::BlockId;
 
 #[test]
+fn appendix_e_discounts_every_subtree_for_all_target_orders_and_rejects_expired_waiters() {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let (mut p, auth, keys) = fixture();
+        p.apply(1000, Event::Wake).unwrap();
+        let mut targets = Vec::new();
+        for (index, key) in keys.iter().enumerate().take(4).skip(1) {
+            let b = auth
+                .sign_block(
+                    key,
+                    NodeId(u32::try_from(index + 1).unwrap()),
+                    1,
+                    p.genesis,
+                    BlockValue {
+                        block_id: BlockId([u8::try_from(index + 40).unwrap(); 32]),
+                        parent_block_id: p.genesis_value.block_id,
+                        height: 1,
+                    },
+                )
+                .unwrap();
+            let id = Authentication::block_id(&b).unwrap();
+            p.apply(
+                1000,
+                Event::Receive {
+                    payload: Payload::Block(b),
+                    arrival_ms: 1000,
+                },
+            )
+            .unwrap();
+            p.apply(
+                1000,
+                Event::Validated {
+                    block: id,
+                    valid: true,
+                },
+            )
+            .unwrap();
+            targets.push(id);
+        }
+        let votes = targets
+            .iter()
+            .map(|id| auth.sign_vote(&keys[0], NodeId(1), 1, *id).unwrap())
+            .collect::<Vec<_>>();
+        let mut invalid = votes[order[0]].clone();
+        invalid.signature[0] ^= 1;
+        p.apply(
+            1000,
+            Event::Receive {
+                payload: Payload::Vote(invalid),
+                arrival_ms: 1000,
+            },
+        )
+        .unwrap();
+        assert!(p.buffer_votes.is_empty());
+        for (step, index) in order.into_iter().enumerate() {
+            p.apply(
+                1000,
+                Event::Receive {
+                    payload: Payload::Vote(votes[index].clone()),
+                    arrival_ms: 1000,
+                },
+            )
+            .unwrap();
+            p.merge_all();
+            let distinct_targets = order[..=step]
+                .iter()
+                .map(|i| targets[*i])
+                .collect::<BTreeSet<_>>();
+            for id in std::iter::once(p.genesis).chain(targets.iter().copied()) {
+                let expected = usize::from(
+                    distinct_targets.len() == 1
+                        && (id == p.genesis || distinct_targets.contains(&id)),
+                );
+                assert_eq!(p.support(id, 1), expected);
+            }
+            p.apply(
+                1000,
+                Event::Receive {
+                    payload: Payload::Vote(votes[index].clone()),
+                    arrival_ms: 1000,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(p.buffer_votes.len(), 2);
+        assert_ne!(
+            p.ghost(1),
+            p.genesis,
+            "zero-weight branches remain eligible"
+        );
+        p.run_phase(1, Phase::FastConfirm, &mut Vec::new()).unwrap();
+        assert_eq!(p.fast, p.genesis);
+        let block = child(&auth, &keys[1], p.genesis, &p.genesis_value, 2);
+        let id = Authentication::block_id(&block).unwrap();
+        let proposal = auth
+            .sign_proposal(
+                &keys[1],
+                block,
+                [p.genesis, targets[order[2]]]
+                    .into_iter()
+                    .map(|target| {
+                        Piece::Vote(auth.sign_vote(&keys[0], NodeId(1), 1, target).unwrap())
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        p.apply(
+            1400,
+            Event::Receive {
+                payload: Payload::Propose(proposal.clone()),
+                arrival_ms: 1400,
+            },
+        )
+        .unwrap();
+        p.apply(
+            1400,
+            Event::Validated {
+                block: id,
+                valid: true,
+            },
+        )
+        .unwrap();
+        p.merge_proposal(&proposal).unwrap();
+        assert_eq!(p.buffer_votes.len(), 2);
+        assert_eq!(
+            p.votes.len(),
+            2,
+            "a different nested pair cannot replace known equivocation with one vote"
+        );
+        assert_eq!(p.support(p.genesis, 1), 0);
+        p.apply(
+            1400,
+            Event::Receive {
+                payload: Payload::Vote(
+                    auth.sign_vote(&keys[1], NodeId(2), 1, Hash32([99; 32]))
+                        .unwrap(),
+                ),
+                arrival_ms: 1400,
+            },
+        )
+        .unwrap();
+        assert!(!p.missing_blocks().is_empty());
+        p.apply(
+            1700,
+            Event::Phase {
+                slot: 2,
+                phase: Phase::Confirm,
+                ingress_complete: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(p.vote_floor, 2);
+        assert!(p.buffer_votes.is_empty());
+        assert!(
+            p.missing_blocks().is_empty(),
+            "expired votes do not retain target fetches"
+        );
+        let stale = auth.sign_vote(&keys[2], NodeId(3), 1, targets[0]).unwrap();
+        assert!(
+            p.apply(
+                1700,
+                Event::Receive {
+                    payload: Payload::Vote(stale),
+                    arrival_ms: 1700
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(p.blocks.len(), 4, "expiry preserves historical blocks");
+    }
+}
+
+#[test]
+fn proposal_rejects_old_votes_and_third_targets_but_preserves_two_target_evidence() {
+    let (p, auth, keys) = fixture();
+    let a = child(&auth, &keys[1], p.genesis, &p.genesis_value, 1);
+    let aid = Authentication::block_id(&a).unwrap();
+    let b = auth
+        .sign_block(
+            &keys[2],
+            NodeId(3),
+            1,
+            p.genesis,
+            BlockValue {
+                block_id: BlockId([72; 32]),
+                parent_block_id: p.genesis_value.block_id,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let bid = Authentication::block_id(&b).unwrap();
+    let block = child(&auth, &keys[1], aid, &a.value, 2);
+    let mut view = vec![Piece::Block(a), Piece::Block(b)];
+    for target in [aid, bid] {
+        view.push(Piece::Vote(
+            auth.sign_vote(&keys[0], NodeId(1), 1, target).unwrap(),
+        ));
+    }
+    auth.sign_proposal(&keys[1], block.clone(), view.clone())
+        .unwrap();
+    view.push(Piece::Vote(
+        auth.sign_vote(&keys[0], NodeId(1), 1, p.genesis).unwrap(),
+    ));
+    assert!(auth.sign_proposal(&keys[1], block, view).is_err());
+    let later = child(&auth, &keys[1], p.genesis, &p.genesis_value, 3);
+    assert!(
+        auth.sign_proposal(
+            &keys[1],
+            later,
+            vec![Piece::Vote(
+                auth.sign_vote(&keys[0], NodeId(1), 1, p.genesis).unwrap()
+            )]
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn suspended_replays_preserve_earliest_arrival_and_distinct_statements() {
     let (mut p, auth, keys) = fixture();
     let votes = [p.genesis, Hash32([63; 32])]
@@ -23,7 +248,7 @@ fn suspended_replays_preserve_earliest_arrival_and_distinct_statements() {
 }
 
 #[test]
-fn incremental_views_preserve_canonical_encoding_cutoffs_and_shared_signing() {
+fn live_vote_views_preserve_canonical_encoding_cutoffs_and_shared_signing() {
     let (mut p, auth, keys) = fixture();
     let mut head = p.genesis;
     let mut value = p.genesis_value.clone();
@@ -43,29 +268,40 @@ fn incremental_views_preserve_canonical_encoding_cutoffs_and_shared_signing() {
     let original = p.clone();
     let future = Piece::Vote(auth.sign_vote(&keys[0], NodeId(1), 20, head).unwrap());
     p.buffer_piece(future).unwrap();
-    assert_eq!(original.buffered_view.len(), pieces.len());
-    let encodings = p.view_encodings;
+    assert_eq!(
+        original.buffer_votes.len(),
+        pieces
+            .iter()
+            .filter(|p| matches!(p, Piece::Vote(_)))
+            .count()
+    );
+    let votes = p.buffer_votes.len();
     for piece in pieces.iter().rev() {
         p.buffer_piece(piece.clone()).unwrap();
     }
     assert_eq!(
-        p.view_encodings, encodings,
-        "duplicates do not re-encode history"
+        p.buffer_votes.len(),
+        votes,
+        "duplicates do not retain additional votes"
     );
     for cutoff in [1, 8, 17, 20] {
         let expected = Authentication::canonical_view(
             pieces
                 .iter()
-                .filter(|piece| piece.slot() < cutoff)
+                .filter(|piece| match piece {
+                    Piece::Block(_) => false,
+                    Piece::Vote(v) => v.slot == cutoff - 1,
+                })
                 .cloned()
                 .collect(),
         )
         .unwrap();
-        assert_eq!(&*p.merged_view(cutoff), expected);
+        assert_eq!(p.merged_view(cutoff).as_ref(), &expected);
     }
     assert_eq!(
-        p.view_encodings, encodings,
-        "view construction does not re-sort or re-encode history"
+        p.buffer_votes.len(),
+        votes,
+        "view construction does not mutate the vote buffer"
     );
     let view = p.merged_view(17);
     let block = child(&auth, &keys[1], head, &value, 17);
@@ -77,7 +313,8 @@ fn incremental_views_preserve_canonical_encoding_cutoffs_and_shared_signing() {
         .sign_proposal(&keys[1], block.clone(), view.to_vec())
         .unwrap();
     assert_eq!(proposal, reference, "the signed wire contract is unchanged");
-    let reversed = view.iter().rev().cloned().collect::<Vec<_>>();
+    let mut reversed = view.iter().rev().cloned().collect::<Vec<_>>();
+    reversed.push(reversed[0].clone());
     assert!(
         auth.sign_canonical_proposal(&keys[1], block, reversed.into())
             .is_err()
@@ -254,6 +491,179 @@ fn child(
         },
     )
     .unwrap()
+}
+
+#[test]
+fn vote_only_proposal_waits_for_validated_target_chain_and_rejects_future_targets() {
+    let (mut p, auth, keys) = fixture();
+    let mut parent = p.genesis;
+    let mut value = p.genesis_value.clone();
+    let mut chain = Vec::new();
+    for slot in 1..=12 {
+        let block = child(&auth, &keys[1], parent, &value, slot);
+        parent = Authentication::block_id(&block).unwrap();
+        value = block.value.clone();
+        chain.push(block);
+    }
+    let block = child(&auth, &keys[1], parent, &value, 13);
+    let id = Authentication::block_id(&block).unwrap();
+    let proposal = auth
+        .sign_proposal(
+            &keys[1],
+            block,
+            vec![Piece::Vote(
+                auth.sign_vote(&keys[0], NodeId(1), 12, parent).unwrap(),
+            )],
+        )
+        .unwrap();
+    let now = p.params.phase_time(13, Phase::Propose as u8).unwrap();
+    p.apply(now, Event::Wake).unwrap();
+    p.apply(
+        now,
+        Event::Receive {
+            payload: Payload::Propose(proposal.clone()),
+            arrival_ms: now,
+        },
+    )
+    .unwrap();
+    assert!(p.proposals.is_empty());
+    assert_eq!(p.missing_blocks(), BTreeSet::from([parent]));
+    for block in chain.iter().rev() {
+        p.apply(
+            now,
+            Event::Receive {
+                payload: Payload::Block(block.clone()),
+                arrival_ms: now,
+            },
+        )
+        .unwrap();
+        assert!(
+            p.proposals.is_empty(),
+            "unvalidated targets cannot select a leader"
+        );
+    }
+    for block in &chain {
+        let block = Authentication::block_id(block).unwrap();
+        assert!(p.validation_pending(block));
+        p.apply(now, Event::Validated { block, valid: true })
+            .unwrap();
+        assert!(
+            p.proposals.is_empty(),
+            "the proposed block also needs validation"
+        );
+    }
+    assert!(p.validation_pending(id));
+    p.apply(
+        now,
+        Event::Validated {
+            block: id,
+            valid: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(p.proposals.len(), 1);
+    assert!(p.missing_blocks().is_empty());
+    assert_eq!(p.buffer_votes.len(), 1);
+    p.merge_proposal(&proposal).unwrap();
+    assert_eq!(
+        p.tree.len(),
+        14,
+        "the resolved tree includes all ancestors and genesis"
+    );
+    assert_eq!(p.support(parent, 12), 1);
+
+    let invalid_target = child(&auth, &keys[1], parent, &value, 13);
+    let target_id = Authentication::block_id(&invalid_target).unwrap();
+    let invalid = auth
+        .sign_proposal(
+            &keys[1],
+            child(&auth, &keys[1], p.genesis, &p.genesis_value, 13),
+            vec![Piece::Vote(
+                auth.sign_vote(&keys[2], NodeId(3), 12, target_id).unwrap(),
+            )],
+        )
+        .unwrap();
+    assert!(
+        auth.verify_proposal(&invalid).is_ok(),
+        "static authentication does not resolve external targets"
+    );
+    let effects = p
+        .apply(
+            now,
+            Event::Receive {
+                payload: Payload::Propose(invalid),
+                arrival_ms: now,
+            },
+        )
+        .unwrap();
+    for effect in effects {
+        if let Effect::ValidateBlock { id, .. } = effect {
+            p.apply(
+                now,
+                Event::Validated {
+                    block: id,
+                    valid: true,
+                },
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(
+        p.proposals.len(),
+        1,
+        "a validated future target still invalidates the proposal"
+    );
+    assert_eq!(p.buffer_votes.len(), 1);
+}
+
+#[test]
+fn generated_view_excludes_history_and_borsh_budget_is_constant() {
+    let (mut p, auth, keys) = fixture();
+    let mut parent = p.genesis;
+    let mut value = p.genesis_value.clone();
+    for slot in 1..=500 {
+        let block = child(&auth, &keys[1], parent, &value, slot);
+        parent = Authentication::block_id(&block).unwrap();
+        value = block.value.clone();
+        p.make_block_available(parent, block.clone());
+        p.buffer_piece(Piece::Block(block)).unwrap();
+        p.buffer_piece(Piece::Vote(
+            auth.sign_vote(&keys[0], NodeId(1), slot, parent).unwrap(),
+        ))
+        .unwrap();
+        p.run_phase(slot, Phase::Confirm, &mut Vec::new()).unwrap();
+        if [1, 26, 100, 500].contains(&slot) {
+            let votes = p.buffer_votes.len();
+            let view = p.merged_view(slot + 1);
+            assert_eq!(view.len(), 1);
+            assert!(matches!(&view[0], Piece::Vote(v) if v.slot == slot));
+            assert_eq!(p.buffer_votes.len(), 1);
+            assert_eq!(
+                p.buffer_votes.len(),
+                votes,
+                "building a view does not mutate the vote buffer"
+            );
+            assert_eq!(p.blocks.len(), usize::try_from(slot).unwrap());
+        }
+    }
+    // Encoding-only committee-size probe; signer validity is tested separately.
+    let vote = auth.sign_vote(&keys[0], NodeId(1), 500, parent).unwrap();
+    let block = child(&auth, &keys[1], parent, &value, 501);
+    for count in [41_usize, 82] {
+        let proposal = Proposal {
+            block: block.clone(),
+            view: vec![Piece::Vote(vote.clone()); count].into(),
+            signature: vote.signature,
+        };
+        let bytes = borsh::to_vec(&Payload::Propose(proposal.clone()))
+            .unwrap()
+            .len();
+        assert_eq!(bytes, 441 + 269 * count);
+        let wire_bytes = borsh::to_vec(&crate::WirePayload::Propose(proposal.into()))
+            .unwrap()
+            .len();
+        assert_eq!(wire_bytes, 473 + 37 * count);
+    }
 }
 
 #[test]
@@ -899,7 +1309,11 @@ fn voting_releases_proposal_views_but_keeps_history_and_forwarding_identity() {
     }
     assert_eq!(p.buffered_blocks.len(), 64);
     assert_eq!(p.blocks.len(), 64);
-    assert!(p.merged_view(66).len() >= 64);
+    assert!(
+        p.merged_view(66)
+            .iter()
+            .all(|p| matches!(p, Piece::Vote(v) if v.slot == 65))
+    );
     let first = first.unwrap();
     assert!(p.has_message(Protocol::message_id(&Payload::Propose(first.clone())).unwrap()));
     let now = p.now;
@@ -971,8 +1385,6 @@ fn conflicting_advance_rejects_only_the_phase_and_preserves_delivery_heads() {
     assert_eq!((p.fast, p.confirmed), (aid, aid));
     // Later compatible votes still advance the same live protocol.
     p.buffer_votes.clear();
-    p.buffered_view
-        .retain(|_, piece| matches!(piece, Piece::Block(_)));
     for (index, key) in keys.iter().enumerate() {
         let sender = NodeId(u32::try_from(index).unwrap() + 1);
         let vote = auth.sign_vote(key, sender, 3, aid).unwrap();
@@ -1344,4 +1756,83 @@ fn rejection_propagates_through_future_queued_and_late_proposal_branches() {
         .unwrap();
         assert!(p.buffered_blocks.contains(&valid_id));
     }
+}
+
+#[test]
+fn proposal_merge_uses_signed_votes_without_importing_late_equivocation() {
+    let (mut p, auth, keys) = fixture();
+    let block = child(&auth, &keys[1], p.genesis, &p.genesis_value, 2);
+    let first = auth.sign_vote(&keys[0], NodeId(1), 1, p.genesis).unwrap();
+    let late = auth
+        .sign_vote(
+            &keys[0],
+            NodeId(1),
+            1,
+            Authentication::block_id(&block).unwrap(),
+        )
+        .unwrap();
+    p.buffer_piece(Piece::Vote(first.clone())).unwrap();
+    p.buffer_piece(Piece::Vote(late.clone())).unwrap();
+    let proposal = auth
+        .sign_proposal(&keys[1], block.clone(), vec![Piece::Vote(first.clone())])
+        .unwrap();
+    p.merge_proposal(&proposal).unwrap();
+    assert_eq!(p.votes.len(), 1);
+    assert_eq!(
+        p.support(p.genesis, 1),
+        1,
+        "late Buffer evidence must wait for MERGE_ALL"
+    );
+    p.merge_all();
+    assert_eq!(p.votes.len(), 2);
+    assert_eq!(p.support(p.genesis, 1), 0);
+
+    // A full Buffer must not reject the signed evidence in the selected view.
+    p.votes.clear();
+    let third = auth
+        .sign_vote(&keys[0], NodeId(1), 1, Hash32([87; 32]))
+        .unwrap();
+    p.tree.insert(third.target);
+    assert!(!p.buffer_piece(Piece::Vote(third.clone())).unwrap());
+    let proposal = auth
+        .sign_proposal(&keys[1], block, vec![Piece::Vote(third.clone())])
+        .unwrap();
+    p.merge_proposal(&proposal).unwrap();
+    assert!(p.votes.contains_key(&(1, NodeId(1), third.target)));
+    p.merge_all();
+    assert_eq!(p.votes.len(), 2);
+    assert_eq!(p.support(p.genesis, 1), 0);
+}
+
+#[test]
+fn expired_unresolved_proposals_release_only_their_dependency_ownership() {
+    let (mut p, auth, keys) = fixture();
+    p.apply(900, Event::Wake).unwrap();
+    let ancestor = child(&auth, &keys[1], p.genesis, &p.genesis_value, 1);
+    let parent = Authentication::block_id(&ancestor).unwrap();
+    for slot in [2, 3] {
+        let block = child(&auth, &keys[1], parent, &ancestor.value, slot);
+        let proposal = auth
+            .sign_proposal(&keys[1], block, vec![Piece::Block(ancestor.clone())])
+            .unwrap();
+        p.apply(
+            1800,
+            Event::Receive {
+                payload: Payload::Propose(proposal),
+                arrival_ms: 1800,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(p.proposal_waiters[&parent].len(), 2);
+    p.retire_proposals(2);
+    assert_eq!(p.proposal_waiters[&parent].len(), 1);
+    assert_eq!(p.messages.len(), 1);
+    assert!(p.waiting_blocks.contains_key(&parent));
+    p.retire_proposals(3);
+    assert!(p.messages.is_empty());
+    assert!(p.proposal_waiters.is_empty());
+    assert!(p.waiting_blocks.is_empty());
+    assert!(p.missing_blocks().is_empty());
+    assert!(p.value(p.genesis).is_some());
 }

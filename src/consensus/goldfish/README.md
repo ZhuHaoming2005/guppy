@@ -3,14 +3,18 @@
 Protocol ID **8**, name `goldfish`. This implements the optimistic fast
 confirmation variant in [the checked-in pseudocode](../../../docs/consensus/goldfish.md)
 and [Goldfish, FC 2024, Algorithms 1–4](https://fc24.ifca.ai/preproceedings/7.pdf).
-Fork choice retains zero-weight children and counts each voter once per
-subtree, including a voter who also voted on another branch.
+It also uses the [paper §5 and Appendix E](https://arxiv.org/html/2209.03255v4):
+proposals carry previous-slot votes and referenced block ancestry, and a voter
+with two different targets contributes zero to every subtree. Zero-weight
+children remain eligible under GHOST.
 
 ## Protocol and host
 
 Slots last `4 * delta_ms`. At the boundary a winning proposer temporarily
-merges T and Buffer and proposes a full historical block-vote tree. At delta,
-replicas merge the minimum-VRF proposal and eligible voters vote using the
+merges T and Buffer for parent selection, then proposes a new block with only
+the previous slot's signed votes. Missing targets, ancestors and referenced
+votes resolve through existing BLOCK/VOTE objects and SYNC; no message kinds
+are added. At delta, replicas merge the minimum-VRF proposal and eligible voters vote using the
 previous slot's votes. At 2 delta they merge Buffer and advance the fast head
 using `ceil(n * (3/4 + epsilon/2) * p_v)` distinct subtree supporters. At
 3 delta they merge again and output the longer compatible prefix of the fast
@@ -42,43 +46,63 @@ each class retains FIFO order and proposals retain their publication gate.
 The last scheduled phase is retained across sleep, so waking before its boundary
 reuses the host timer and late callbacks cannot schedule that phase again.
 
-Full proposal views are self-contained, canonically ordered and signed. Proposal
-views share one immutable allocation across candidate snapshots, signing and forwarding;
-the Borsh view encoding remains the canonical sequence. An incremental index
-orders admitted Buffer pieces by their exact encoding, avoiding repeated
-historical encoding and sorting when constructing a view. This index grows
-with retained history; it does not shorten the signed view. Proposal fork choice
-reads the eligible buffered tree and votes directly without rebuilding a temporary
-protocol state or rehashing its historical blocks. Large
-views use bounded `PROPOSAL_PART` frames. The proposer signs the block,
-piece count and canonical view hash; this commitment is verified before assembly.
-A forwarding peer cannot allocate assemblies with invented signature/count pairs.
-Received fragments are retained until completion or a detected inconsistency;
-the transport has no missing-fragment acknowledgement or automatic replay after
-receiver-side eviction. Silently evicting an incomplete view can lose a proposal
-even when all of its valid frames are delivered.
-Received ranges must preserve strict canonical order, including across gaps.
-Parts remain isolated per forwarder until their complete view matches the signed
-hash and passes structural validation. A complete copy queued beyond a phase
-cutoff retains other copies and each part's earliest receipt time. Reception or
-rejection releases that proposal's assemblies by committee member. Unrelated
-events inspect only committee-bounded pending fragments. Repeated parts cannot
-recreate an already received proposal. Genesis is implicit in the view. Individual
-frame limits never truncate a chain, view or quorum. Historical and future
-partitions have no slot-age cutoff. The payload minimum is
-822 bytes, enough for a partition containing one block. Complete history is
-retained as required by the pseudocode. Full proposal views are released after
-their slot's vote; their distinct blocks/votes and forwarding identities remain.
-Subtree support is computed once per phase using only that slot's votes, and
-confirmation emits only the new suffix. Complete history remains unbounded with
-run duration, as required by the pseudocode; assembly and verification must fit
-the declared timing budget.
+Locally generated proposal views contain only previous-slot signed votes, with
+at most two distinct targets per voter. Construction canonically sorts the live
+votes merged from T and Buffer; encoding and view hashing do not traverse
+historical blocks. At Confirm(q), votes older than q are removed; pending
+handlers recheck expiry and the two-target limit before admission. Every equivocal voter is
+excluded from subtree support, including optimistic fast confirmation. Historical
+blocks and zero-weight branches remain available locally; this is the paper §5
+view projection, not a claim of identical internal state for every adversarial
+input to a full-history implementation.
+
+Vote-only proposals use `441 + 269 * vote_count` logical bytes and
+`473 + 37 * vote_count` wire bytes, excluding envelopes, application content,
+partitions, SYNC and retries. Wire votes are tagged `(voter, vote_hash)` references;
+optional inline blocks remain fully validated and may grow with valid history.
+
+The proposer signature binds the complete canonical U, its count and hash. The
+codec checks the signed commitment, membership and canonical references; the
+engine resolves exact verified votes, reconstructs U, and checks the complete
+hash and nested evidence before ordinary proposal admission.
+
+The reference vote pool is independent of Buffer's two-target quota, so Buffer
+refusal cannot prevent a referenced vote from being fetched. Ordinary gossip
+retains at most two targets per voter in the current and previous slots; extra
+votes are retained only for accepted references or verified proposal views and
+are released with an invalid reference. Missing votes use SYNC, first to the
+supplying forwarder and then the existing peer retry schedule. An unresolved
+reference never enters T or holds a timed phase open. Its logical receipt time
+is the latest of the frame's earliest receipt and each required vote's earliest
+verified receipt, so a vote fetched after the Vote cutoff cannot backdate the
+proposal into leader selection. All participating nodes must use this encoding.
+
+Proposal snapshots, signing and forwarding share one immutable view. Existing
+`PROPOSAL_PART` frames sign the block, piece count and canonical view hash.
+Canonical ranges remain isolated per forwarder until the entire commitment and
+static evidence verify. Parent/target closure and external application validation
+must complete before leader selection, Buffer admission or proposal forwarding.
+Cached static verdicts cannot establish block availability or application validity.
+Genesis is implicit; frame limits never truncate valid ancestry or evidence.
+The four wire kinds and 822-byte minimum payload capacity are unchanged.
+Assemblies retain accepted fragments through sleep and retry overloaded admission;
+views needed for selection are released after Vote; ordinary unresolved assemblies
+and proposal handlers retire at Confirm or the next awake slot. Sleep-retained
+references, ranges and handlers instead complete their reception and validation
+across slot boundaries, without becoming old-slot leader candidates. Reference
+replay keeps its forwarder/proposer ownership until reception finishes, so waiting
+sleep traffic cannot accumulate new commitments through repeated slot changes.
+Retired waiters and orphaned validation/fetch ownership release together, retaining
+shared dependencies and sleep traffic. Unknown dependencies use public-object SYNC.
+Subtree support is computed once per phase using that slot's discounted votes,
+and confirmation emits only the newly confirmed suffix.
 
 Each authenticated forwarder/proposer pair owns at most one unfinished commitment,
 so a committee of `n` members admits at most `n²` assemblies. Each assembly retains
-at most one unverified bounded frame. Unknown block dependencies undergo external
+at most one unverified bounded frame. Fragment block dependencies undergo external
 validation in quarantine: neither those pieces nor their votes enter Buffer, T,
-leader selection or forwarding before whole-view validation. Incomplete quarantine
+leader selection or forwarding before whole-view validation. Independently fetched
+valid BLOCK messages follow their own normal reception path. Incomplete quarantine
 does not hold a timed phase open. A complete signed view transfers to the ordinary
 atomic proposal handler, preserving receipt cutoffs and its validation drain.
 Fetched dependencies are checked against signed parent/child coordinates and
@@ -103,8 +127,8 @@ dependencies are registered once, and each validated parent enables only its
 waiting children. Successful block validation does not rescan the entire
 historical proposal; the complete view enters Buffer only after all its blocks
 pass application validation. Rejection still traces descendants across pending
-messages. This does not remove the cost of retaining and transmitting the full
-historical view.
+messages. Optional inline history still incurs its own validation and retention
+cost; ordinary outgoing proposals do not serialize it.
 
 In Default, Debug and Performance, sleep retains the same engine and queued
 messages. Wake processes input in DREAMY mode, including forwarding, but cannot
@@ -124,27 +148,23 @@ interpolate another member's signing key. There is no threshold finality proof.
 
 Successful payload decoding is shared across forwarders within one immutable
 genesis context. The cache checks kind and exact canonical bytes, retains at most
-`4 * n` entries and `n * max_protocol_payload_bytes` encoded bytes, and evicts
+`8 * n` entries and `n * max_protocol_payload_bytes` encoded bytes, and evicts
 oldest entries. Envelope signatures, domain and slot projections are still
 checked for each distinct authenticated frame; eviction only adds verification work.
 
-The common peer pipeline skips echoing an identical authenticated relay payload
-back to the peer that supplied it in the same session. All four Goldfish wire
-kinds permit forwarding; sidecars are always delivered. Session knowledge is
-bounded and resets on reconnect. The engine reserves six of eight publication
-turns for votes when ordinary evidence is ready, retaining two for that evidence;
-fresh work and retries alternate within these classes. Proposal gates, complete
-historical views and DREAMY forwarding through Confirm are preserved.
+All four Goldfish wire kinds permit forwarding. The
+[shared peer pipeline](../../runtime/README.md#scheduling-and-ownership) suppresses
+session-known echoes and successfully admitted relay duplicates. Earlier receipts,
+sidecars and directed payloads still reach the engine.
 
-Exact authenticated frames reuse the shared message verification cache. A
-separate bounded cache retains successful whole-proposal verification verdicts,
-and the latest complete view per fixed member retains exact authenticated piece
-hashes. New views reuse those historical signature verdicts while rechecking
-canonical order, every parent and vote target, and the new signed commitment.
-Piece hashes grow with retained valid history; old proposals cannot replace a
-newer member's view. These verdicts never substitute for application validation
-or mutable protocol eligibility. A failed ADVANCE ancestry requirement ends only
-its phase handler, preserving fast and confirmed heads and future timers.
+Exact authenticated frames reuse the shared message verification cache. A bounded
+FIFO retains at most `128n` successful piece verdicts without retaining whole
+views; eviction only adds verification work. Static checks still recheck
+canonical order, coordinates, previous-slot/two-target constraints and the complete
+commitment. Weak view-hash entries remain bounded and cannot retain vector buffers.
+These verdicts never substitute for application validation or mutable eligibility.
+A failed ADVANCE ancestry requirement ends only its phase handler, preserving fast
+and confirmed heads and future timers.
 Client acceptance uses **f+1 matching post-finalization receipts**, distinct
 from a local fast or depth confirmation. The native proof catalog is empty.
 
@@ -205,7 +225,8 @@ latency coverage.
 ## Evidence
 
 Protocol tests exercise the four phases, minimum-VRF selection, buffer isolation,
-vote expiry, subtree support, full-view validation, exact lottery boundaries,
+vote expiry, global equivocation discount, constant-sized generated evidence,
+missing target/ancestor validation, optional inline views, exact lottery boundaries,
 fast and depth paths, transactional admission and retained sleep/rejoin.
 Adapter tests cover deadline closure, DREAMY readiness, unavailable/stale work
 completion, bounded/reordered/duplicate partitions and authentication.

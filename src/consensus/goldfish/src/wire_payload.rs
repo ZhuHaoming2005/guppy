@@ -1,7 +1,46 @@
-use crate::{Block, Payload, Piece, Proposal, Vote};
+use crate::{Authentication, Block, Payload, Piece, Proposal, Vote};
 use borsh::{BorshDeserialize, BorshSerialize};
+use types::{Hash32, NodeId};
 
 pub const PROPOSAL_PART: u16 = 4;
+
+/// References change transport bytes, never the complete view signed by the proposer.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum ProposalEvidence {
+    Block(Box<Block>),
+    Vote { voter: NodeId, id: Hash32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ReferencedProposal {
+    pub block: Block,
+    pub signature: crypto::ThresholdSignature,
+    pub view_hash: Hash32,
+    pub view: Vec<ProposalEvidence>,
+}
+
+impl From<Proposal> for ReferencedProposal {
+    fn from(proposal: Proposal) -> Self {
+        let mut view = proposal
+            .view
+            .iter()
+            .map(|piece| match piece {
+                Piece::Block(block) => ProposalEvidence::Block(Box::new(block.clone())),
+                Piece::Vote(vote) => ProposalEvidence::Vote {
+                    voter: vote.sender,
+                    id: Authentication::vote_id(vote).expect("fixed vote encoding"),
+                },
+            })
+            .collect::<Vec<_>>();
+        view.sort_by_cached_key(|piece| borsh::to_vec(piece).expect("fixed evidence encoding"));
+        Self {
+            block: proposal.block,
+            signature: proposal.signature,
+            view_hash: Authentication::view_hash(&proposal.view).expect("fixed view encoding"),
+            view,
+        }
+    }
+}
 
 /// The proposer signs `(block, piece_count, view_hash)` before any assembly is
 /// allocated. Only received pieces are retained; the complete view must still
@@ -20,7 +59,7 @@ pub struct ProposalPart {
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum WirePayload {
-    Propose(Proposal) = 1,
+    Propose(ReferencedProposal) = 1,
     Vote(Vote) = 2,
     Block(Block) = 3,
     ProposalPart(ProposalPart) = 4,
@@ -48,10 +87,9 @@ impl WirePayload {
     #[cfg(feature = "engine")]
     pub(crate) fn complete(self) -> Option<Payload> {
         Some(match self {
-            Self::Propose(p) => Payload::Propose(p),
             Self::Vote(v) => Payload::Vote(v),
             Self::Block(b) => Payload::Block(b),
-            Self::ProposalPart(_) => return None,
+            Self::Propose(_) | Self::ProposalPart(_) => return None,
         })
     }
 }
@@ -59,7 +97,7 @@ impl WirePayload {
 impl From<Payload> for WirePayload {
     fn from(payload: Payload) -> Self {
         match payload {
-            Payload::Propose(p) => Self::Propose(p),
+            Payload::Propose(p) => Self::Propose(p.into()),
             Payload::Vote(v) => Self::Vote(v),
             Payload::Block(b) => Self::Block(b),
         }

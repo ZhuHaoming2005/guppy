@@ -47,6 +47,10 @@ pub enum Event {
         payload: Payload,
         arrival_ms: u64,
     },
+    ReceiveRetainedProposal {
+        proposal: Proposal,
+        arrival_ms: u64,
+    },
     // Quarantined transport fragments never enter Buffer, T or forwarding.
     StageFragment {
         id: Hash32,
@@ -118,6 +122,7 @@ pub(crate) struct Message {
     payload: Arc<Payload>,
     arrival: u64,
     pending_blocks: Option<CandidateSet<Hash32>>,
+    retained_sleep: bool,
 }
 
 impl Message {
@@ -126,6 +131,7 @@ impl Message {
             payload: Arc::new(payload),
             arrival,
             pending_blocks: None,
+            retained_sleep: false,
         }
     }
 }
@@ -157,15 +163,13 @@ pub struct Protocol {
     #[cfg(test)]
     validation_steps: std::cell::Cell<usize>,
     slot: u64,
+    vote_floor: u64,
     mode: Mode,
     pending: Option<Turn>,
     processed: CandidateSet<(u64, Phase)>,
     blocks: CandidateMap<Hash32, Block>,
     buffered_blocks: CandidateSet<Hash32>,
     buffer_votes: CandidateMap<VoteKey, Vote>,
-    buffered_view: CandidateMap<Arc<[u8]>, Piece>,
-    #[cfg(test)]
-    view_encodings: usize,
     proposals: CandidateMap<Hash32, Proposal>,
     tree: CandidateSet<Hash32>,
     votes: CandidateMap<VoteKey, Vote>,
@@ -184,7 +188,7 @@ pub struct Protocol {
     fast: Hash32,
     confirmed: Hash32,
     canonical: Arc<[Hash32]>,
-    build: Option<(u64, Hash32, Arc<[Piece]>)>,
+    build: Option<(u64, Hash32, Arc<Vec<Piece>>)>,
 }
 
 impl Protocol {
@@ -223,15 +227,13 @@ impl Protocol {
             #[cfg(test)]
             validation_steps: std::cell::Cell::new(0),
             slot: 0,
+            vote_floor: 1,
             mode: Mode::Asleep,
             pending: None,
             processed: CandidateSet::new(),
             blocks: CandidateMap::new(),
             buffered_blocks: CandidateSet::new(),
             buffer_votes: CandidateMap::new(),
-            buffered_view: CandidateMap::new(),
-            #[cfg(test)]
-            view_encodings: 0,
             proposals: CandidateMap::new(),
             tree: CandidateSet::from(vec![genesis]),
             votes: CandidateMap::new(),
@@ -316,7 +318,18 @@ impl Protocol {
                 Payload::Vote(v) => {
                     missing.insert(v.target);
                 }
-                Payload::Propose(_) => {}
+                Payload::Propose(p) => {
+                    missing.insert(p.block.parent);
+                    received.extend(
+                        Self::payload_blocks(&message.payload)
+                            .filter_map(|b| Authentication::block_id(b).ok()),
+                    );
+                    for piece in p.view.iter() {
+                        if let Piece::Vote(v) = piece {
+                            missing.insert(v.target);
+                        }
+                    }
+                }
             }
         }
         missing.retain(|id| {
@@ -369,6 +382,16 @@ impl Protocol {
         if now < self.now {
             return Err(input("Goldfish clock moved backwards"));
         }
+        if matches!(&event, Event::Sleep) {
+            for messages in [&mut self.messages, &mut self.queued] {
+                for id in messages.keys().copied().collect::<Vec<_>>() {
+                    messages
+                        .get_mut(&id)
+                        .expect("retained message")
+                        .retained_sleep = true;
+                }
+            }
+        }
         self.now = now;
         let previous_slot = self.slot;
         self.slot = if now < self.params.schedule_origin_unix_ms {
@@ -380,6 +403,9 @@ impl Protocol {
             // Full views are needed only for this slot's leader selection. Their
             // individual pieces and forwarding identities remain retained.
             self.proposals.clear();
+            if self.awake() {
+                self.retire_proposals(self.slot.saturating_sub(1));
+            }
         }
         let mut out = Vec::new();
         if self.pending.is_some_and(|t| now > t.expires) {
@@ -451,13 +477,32 @@ impl Protocol {
                 if let Payload::Block(block) = &payload {
                     self.observe_dependency(block)?;
                 }
-                let message = Message::new(payload, arrival_ms);
+                let mut message = Message::new(payload, arrival_ms);
+                message.retained_sleep = !self.awake();
                 if self.awake() && self.pending.is_none_or(|t| arrival_ms <= t.cutoff) {
                     self.receive(message)?;
                 } else {
                     let id = Self::message_id(&message.payload)?;
                     let queued = self.queued.entry(id).or_insert(message);
                     queued.arrival = queued.arrival.min(arrival_ms);
+                }
+            }
+            Event::ReceiveRetainedProposal {
+                proposal,
+                arrival_ms,
+            } => {
+                if arrival_ms > now {
+                    return Err(input("Goldfish arrival is in the future"));
+                }
+                let mut message = Message::new(Payload::Propose(proposal), arrival_ms);
+                message.retained_sleep = true;
+                if self.awake() && self.pending.is_none_or(|t| arrival_ms <= t.cutoff) {
+                    self.receive(message)?;
+                } else {
+                    let id = Self::message_id(&message.payload)?;
+                    let queued = self.queued.entry(id).or_insert(message);
+                    queued.arrival = queued.arrival.min(arrival_ms);
+                    queued.retained_sleep = true;
                 }
             }
             Event::StageFragment { id, pieces } => {
@@ -540,6 +585,12 @@ impl Protocol {
     }
     pub(crate) fn has_queued_message(&self, id: Hash32) -> bool {
         self.queued.contains_key(&id)
+    }
+    pub(crate) fn reception_pending(&self, id: Hash32) -> bool {
+        self.messages.contains_key(&id) || self.queued.contains_key(&id)
+    }
+    pub(crate) fn proposal_expired(&self, slot: u64) -> bool {
+        slot < self.slot || self.processed.contains(&(slot, Phase::Confirm))
     }
     pub(crate) fn queued_messages(&self) -> &CandidateMap<Hash32, Message> {
         &self.queued
@@ -670,6 +721,12 @@ impl Protocol {
             .any(|b| b.timed && b.block.parent == id)
     }
     fn receive(&mut self, message: Message) -> Result<(), EngineError> {
+        if let Payload::Vote(v) = message.payload.as_ref()
+            && v.slot <= self.slot
+            && !self.vote_admissible(v)
+        {
+            return Ok(());
+        }
         let id = Self::message_id(&message.payload)?;
         if self.relayed.contains(&id) || self.messages.contains_key(&id) {
             return Ok(());
@@ -878,6 +935,25 @@ impl Protocol {
             }
         }
     }
+    fn retire_proposals(&mut self, through: u64) {
+        let expired = self
+            .messages
+            .iter()
+            .filter_map(|(id, m)| {
+                (!m.retained_sleep
+                    && matches!(m.payload.as_ref(), Payload::Propose(p) if p.block.slot <= through))
+                .then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        for id in expired {
+            self.remove_message(id);
+        }
+        self.queued.retain(|_, m| {
+            m.retained_sleep
+                || !matches!(m.payload.as_ref(), Payload::Propose(p) if p.block.slot <= through)
+        });
+        self.retire_orphaned_validations();
+    }
     fn validated(&mut self, id: Hash32, valid: bool) {
         if !self.waiting_blocks.get(&id).is_some_and(|b| b.requested) {
             return;
@@ -1005,6 +1081,10 @@ impl Protocol {
                         }
                     }
                     Payload::Vote(v) => {
+                        if !self.vote_admissible(v) {
+                            progressed = true;
+                            continue;
+                        }
                         if let Some(slot) = self
                             .block_slot(v.target)
                             .filter(|_| self.has_validation_block(v.target))
@@ -1029,6 +1109,17 @@ impl Protocol {
                                     self.proposal_waiters.entry(block).or_default().insert(id);
                                 }
                             }
+                            for piece in p.view.iter() {
+                                if let Piece::Vote(v) = piece
+                                    && self.value(v.target).is_none()
+                                {
+                                    pending.insert(v.target);
+                                    self.proposal_waiters
+                                        .entry(v.target)
+                                        .or_default()
+                                        .insert(id);
+                                }
+                            }
                             message.pending_blocks = Some(pending);
                         }
                         let ready = message
@@ -1037,6 +1128,29 @@ impl Protocol {
                             .expect("prepared proposal")
                             .is_empty();
                         if ready {
+                            if p.view.iter().any(|piece| matches!(piece, Piece::Vote(v) if self.block_slot(v.target).is_none_or(|s| s > v.slot))) {
+                                progressed = true;
+                                continue;
+                            }
+                            let mut required = vec![p.block.parent];
+                            required.extend(p.view.iter().map(|piece| match piece {
+                                Piece::Block(b) => b.parent,
+                                Piece::Vote(v) => v.target,
+                            }));
+                            for mut ancestor in required {
+                                while ancestor != self.genesis
+                                    && !self.buffered_blocks.contains(&ancestor)
+                                {
+                                    let block = self
+                                        .blocks
+                                        .get(&ancestor)
+                                        .expect("validated proposal ancestry")
+                                        .clone();
+                                    ancestor = block.parent;
+                                    self.buffer_piece(Piece::Block(block.clone()))?;
+                                    self.forward(Payload::Block(block), out)?;
+                                }
+                            }
                             if p.block.slot == self.slot
                                 && !self.processed.contains(&(self.slot, Phase::Vote))
                             {
@@ -1048,8 +1162,14 @@ impl Protocol {
                                 .cloned()
                                 .chain(std::iter::once(Piece::Block(p.block.clone())))
                             {
-                                self.buffer_piece(piece.clone())?;
-                                self.forward(piece.into(), out)?;
+                                if let Piece::Vote(v) = &piece
+                                    && !self.vote_admissible(v)
+                                {
+                                    continue;
+                                }
+                                if self.buffer_piece(piece.clone())? {
+                                    self.forward(piece.into(), out)?;
+                                }
                             }
                         }
                         ready
@@ -1110,61 +1230,102 @@ impl Protocol {
         self.drain_queued(out)?;
         self.resume(out)
     }
-    fn buffer_piece(&mut self, piece: Piece) -> Result<(), EngineError> {
-        match &piece {
+    fn vote_admissible(&self, v: &Vote) -> bool {
+        v.slot >= self.vote_floor.max(self.slot.saturating_sub(1))
+            && v.slot <= self.slot
+            && self.vote_room(v)
+    }
+    fn vote_room(&self, v: &Vote) -> bool {
+        !self
+            .buffer_votes
+            .contains_key(&(v.slot, v.sender, v.target))
+            && self
+                .buffer_votes
+                .range((v.slot, v.sender, Hash32::ZERO)..=(v.slot, v.sender, Hash32([255; 32])))
+                .count()
+                < 2
+    }
+    fn buffer_piece(&mut self, piece: Piece) -> Result<bool, EngineError> {
+        match piece {
             Piece::Block(block) => {
-                let id = Authentication::block_id(block).map_err(input)?;
+                let id = Authentication::block_id(&block).map_err(input)?;
                 if self.buffered_blocks.insert(id).is_some() {
-                    return Ok(());
+                    return Ok(false);
                 }
+                return Ok(true);
             }
             Piece::Vote(vote) => {
-                let key = (vote.slot, vote.sender, vote.target);
-                if let Some(previous) = self.buffer_votes.get(&key) {
-                    if previous == vote {
-                        return Ok(());
-                    }
-                    let encoded = borsh::to_vec(&Piece::Vote(previous.clone())).map_err(input)?;
-                    self.buffered_view.remove_discard(encoded.as_slice());
+                if !self.vote_room(&vote) {
+                    return Ok(false);
                 }
-                self.buffer_votes.insert_discard(key, vote.clone());
+                let key = (vote.slot, vote.sender, vote.target);
+                self.buffer_votes.insert_discard(key, vote);
             }
         }
-        // Preserve exact Borsh ordering incrementally. Only admitted pieces
-        // enter this index; duplicates and proposal snapshots share its nodes.
-        let encoded: Arc<[u8]> = borsh::to_vec(&piece).map_err(input)?.into();
-        self.buffered_view.insert_discard(encoded, piece);
-        #[cfg(test)]
-        {
-            self.view_encodings += 1;
-        }
-        Ok(())
+        Ok(true)
     }
-    fn merged_view(&self, before: u64) -> Arc<[Piece]> {
-        self.buffered_view
-            .values()
-            .filter(|piece| piece.slot() < before)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into()
+    fn merged_view(&self, before: u64) -> Arc<Vec<Piece>> {
+        Authentication::canonical_view(
+            self.merged_votes()
+                .values()
+                .filter(|v| v.slot == before.saturating_sub(1))
+                .cloned()
+                .map(Piece::Vote)
+                .collect(),
+        )
+        .expect("fixed vote encoding")
+        .into()
+    }
+    fn merge_vote(votes: &mut CandidateMap<VoteKey, Vote>, vote: &Vote) {
+        let key = (vote.slot, vote.sender, vote.target);
+        if !votes.contains_key(&key)
+            && votes
+                .range(
+                    (vote.slot, vote.sender, Hash32::ZERO)
+                        ..=(vote.slot, vote.sender, Hash32([255; 32])),
+                )
+                .count()
+                < 2
+        {
+            votes.insert_discard(key, vote.clone());
+        }
+    }
+    fn merged_votes(&self) -> CandidateMap<VoteKey, Vote> {
+        let mut votes = self.votes.clone();
+        for vote in self.buffer_votes.values() {
+            Self::merge_vote(&mut votes, vote);
+        }
+        votes
     }
     fn merge_all(&mut self) {
         self.tree.extend(self.buffered_blocks.iter().copied());
-        self.votes = self.buffer_votes.clone();
+        self.votes = self.merged_votes();
     }
     fn merge_proposal(&mut self, p: &Proposal) -> Result<(), EngineError> {
+        let mut required = vec![p.block.parent];
         self.tree
             .insert(Authentication::block_id(&p.block).map_err(input)?);
         for piece in p.view.iter() {
             match piece {
                 Piece::Block(b) => {
+                    required.push(b.parent);
                     self.tree
                         .insert(Authentication::block_id(b).map_err(input)?);
                 }
                 Piece::Vote(v) => {
-                    self.votes
-                        .insert_discard((v.slot, v.sender, v.target), v.clone());
+                    required.push(v.target);
+                    Self::merge_vote(&mut self.votes, v);
                 }
+            }
+        }
+        for mut id in required {
+            while !self.tree.contains(&id) {
+                self.tree.insert(id);
+                id = self
+                    .blocks
+                    .get(&id)
+                    .expect("validated proposal closure")
+                    .parent;
             }
         }
         Ok(())
@@ -1185,11 +1346,15 @@ impl Protocol {
                     return Ok(());
                 }
                 let view = self.merged_view(slot);
+                if self.debug_diagnostics {
+                    tracing::debug!(target: "debug_diagnostics", event="goldfish_proposal_evidence", node=self.local.0,
+                        slot, retained_blocks=self.blocks.len(), votes=view.len(), logical_payload_bytes=441 + 269 * view.len());
+                }
                 let parent = self.ghost_in(
                     self.buffered_blocks
                         .iter()
                         .filter(|id| self.blocks.get(id).is_some_and(|block| block.slot < slot)),
-                    self.buffer_votes
+                    self.merged_votes()
                         .range(
                             (slot - 1, NodeId(0), Hash32::ZERO)
                                 ..=(slot - 1, NodeId(u32::MAX), Hash32([255; 32])),
@@ -1229,8 +1394,7 @@ impl Protocol {
                         .authentication
                         .sign_vote(&self.key, self.local, slot, self.ghost(slot - 1))
                         .map_err(input)?;
-                    self.buffer_votes
-                        .insert_discard((v.slot, v.sender, v.target), v.clone());
+                    self.buffer_piece(Piece::Vote(v.clone()))?;
                     self.forward(Payload::Vote(v), out)?;
                 }
             }
@@ -1275,6 +1439,8 @@ impl Protocol {
                 }
             }
             Phase::Confirm => {
+                self.proposals.clear();
+                self.retire_proposals(slot);
                 self.merge_all();
                 self.mode = Mode::Awake;
                 let head = self.ghost(slot);
@@ -1316,6 +1482,9 @@ impl Protocol {
                     out.push(Effect::Finalize { id, block, rule });
                 }
                 self.confirmed = head;
+                self.vote_floor = self.vote_floor.max(slot);
+                self.votes.retain(|(s, _, _), _| *s >= slot);
+                self.buffer_votes.retain(|(s, _, _), _| *s >= slot);
             }
         }
         Ok(())
@@ -1398,11 +1567,7 @@ impl Protocol {
     }
     #[must_use]
     pub fn support(&self, block: Hash32, slot: u64) -> usize {
-        self.slot_votes(slot)
-            .filter(|v| self.extends(block, v.target))
-            .map(|v| v.sender)
-            .collect::<BTreeSet<_>>()
-            .len()
+        self.subtree_support(slot).get(&block).copied().unwrap_or(0)
     }
     fn slot_votes(&self, slot: u64) -> impl Iterator<Item = &Vote> {
         self.votes
@@ -1414,18 +1579,22 @@ impl Protocol {
     }
 
     fn support_for<'a>(&self, votes: impl Iterator<Item = &'a Vote>) -> BTreeMap<Hash32, usize> {
-        let mut pending = BTreeMap::<(u64, Hash32), BTreeSet<NodeId>>::new();
+        let mut targets = BTreeMap::<NodeId, BTreeSet<Hash32>>::new();
         for vote in votes {
-            let height = self.value(vote.target).map_or(0, |value| value.height);
-            pending
-                .entry((height, vote.target))
-                .or_default()
-                .insert(vote.sender);
+            targets.entry(vote.sender).or_default().insert(vote.target);
+        }
+        let mut pending = BTreeMap::<(u64, Hash32), BTreeSet<NodeId>>::new();
+        for (sender, targets) in targets {
+            if targets.len() != 1 {
+                continue;
+            }
+            let target = *targets.first().expect("one target");
+            let height = self.value(target).map_or(0, |value| value.height);
+            pending.entry((height, target)).or_default().insert(sender);
         }
         let mut support = BTreeMap::new();
         // Validated ancestry strictly decreases in height. Merge descendants
-        // before their parent so each shared edge is visited only once, while
-        // equivocating voters still count once in every supported subtree.
+        // before their parent so each shared edge is visited only once.
         while let Some(((_, id), voters)) = pending.pop_last() {
             support.insert(id, voters.len());
             if let Some(block) = self.blocks.get(&id) {
@@ -1440,8 +1609,7 @@ impl Protocol {
         }
         support
     }
-    /// Algorithm 3: a sender counts once per subtree, and zero-weight children
-    /// remain eligible. Guppy's pruning/equivocation-discounting is not applied.
+    /// Appendix E discounts equivocators in every subtree; zero-weight children remain eligible.
     #[must_use]
     // All Block fields have fixed, infallible Borsh encodings.
     #[allow(clippy::missing_panics_doc)]

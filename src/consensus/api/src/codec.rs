@@ -1,5 +1,5 @@
 use thiserror::Error;
-use types::{ActionObjectRef, Hash32, NodeId, ProtocolMessageCore, ValidationError};
+use types::{ActionObjectRef, Hash32, NodeId, ProtocolMessageCore, Validate, ValidationError};
 
 use crate::{NativeProofDescriptor, PayloadDescriptor, StableDelta, StableStateEntry};
 
@@ -205,20 +205,31 @@ pub trait ProtocolCodec: Send + Sync {
     /// session domain and actual payload hash first. A transferable signature
     /// capability allows a codec to retain exact verified inputs for its engine;
     /// session MAC/channel checks cannot be reused as transferable evidence.
+    /// The returned message must retain the exact input core, bytes and tag.
     ///
     /// # Errors
     /// Rejects malformed payloads or inconsistent projections.
     fn validate_received_message(
         &self,
-        message: &types::ProtocolMessage,
+        core: ProtocolMessageCore,
+        payload: &crypto::HashedProtocolPayload<'_>,
+        auth_tag: Vec<u8>,
         _signature: Option<&crypto::VerifiedProtocolSignature>,
         extract_object_refs: bool,
-    ) -> Result<Vec<ActionObjectRef>, CodecError> {
-        self.validate_authenticated_payload(
-            &message.core,
-            &message.payload_borsh,
-            extract_object_refs,
-        )
+    ) -> Result<(types::ProtocolMessage, Vec<ActionObjectRef>), CodecError> {
+        if payload.hash() != core.payload_hash {
+            return Err(CodecError::Decode("protocol payload hash mismatch".into()));
+        }
+        let refs =
+            self.validate_authenticated_payload(&core, payload.bytes(), extract_object_refs)?;
+        let message = types::ProtocolMessage {
+            message_id: crypto::message_id(&core).map_err(|e| CodecError::Decode(e.to_string()))?,
+            core,
+            payload_borsh: payload.bytes().into(),
+            auth_tag,
+        };
+        message.validate()?;
+        Ok((message, refs))
     }
 
     /// Identifies and strictly validates one protocol-private object whose

@@ -31,8 +31,10 @@ const MAX_ACTIVE_VALIDATIONS: usize = 8;
 
 mod console;
 mod proposal_parts;
+mod proposal_references;
 use console::{ConsoleEvent, ProtocolStatus};
 use proposal_parts::{Outbound, PooledPiece, ProposalAssembly};
+use proposal_references::{CachedVote, PendingProposal};
 
 #[derive(Clone, Debug)]
 pub struct Factory {
@@ -158,6 +160,8 @@ impl ProtocolFactory for Factory {
             continuation_timer: None,
             proposal_assemblies: CandidateMap::new(),
             proposal_pieces: CandidateMap::new(),
+            referenced_proposals: CandidateMap::new(),
+            reference_votes: CandidateMap::new(),
             fetch_timer: None,
             now: 0,
             console_dedup: consensus_api::ConsoleDedup::default(),
@@ -220,6 +224,8 @@ pub struct Engine {
     continuation_timer: Option<(u64, u64)>,
     proposal_assemblies: CandidateMap<(NodeId, Hash32), ProposalAssembly>,
     proposal_pieces: CandidateMap<Hash32, PooledPiece>,
+    referenced_proposals: CandidateMap<(NodeId, Hash32), PendingProposal>,
+    reference_votes: CandidateMap<Hash32, CachedVote>,
     fetch_timer: Option<u64>,
     now: u64,
     console_dedup: consensus_api::ConsoleDedup,
@@ -230,7 +236,27 @@ pub struct Engine {
 
 impl Engine {
     fn apply_protocol(&mut self, now: u64, event: Event) -> Result<(), EngineError> {
+        if matches!(&event, Event::Sleep) {
+            for key in self
+                .referenced_proposals
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                self.referenced_proposals
+                    .get_mut(&key)
+                    .expect("retained reference")
+                    .retained_sleep = true;
+            }
+            for key in self.proposal_assemblies.keys().copied().collect::<Vec<_>>() {
+                self.proposal_assemblies
+                    .get_mut(&key)
+                    .expect("retained assembly")
+                    .retained_sleep = true;
+            }
+        }
         let before = ProtocolStatus::of(&self.protocol);
+        let before_slot = self.protocol.slot();
         let rejected = self.protocol.rejected_block_count();
         let released_fragment = matches!(&event, Event::ReleaseFragment { .. });
         let received = match &event {
@@ -238,6 +264,9 @@ impl Engine {
                 payload: payload @ Payload::Propose(_),
                 ..
             } => Some(Protocol::message_id(payload)?),
+            Event::ReceiveRetainedProposal { proposal, .. } => {
+                Some(Protocol::message_id(&Payload::Propose(proposal.clone()))?)
+            }
             _ => None,
         };
         let queued = self.protocol.queued_messages().clone();
@@ -265,6 +294,7 @@ impl Engine {
         for effect in effects {
             match effect {
                 Effect::Broadcast(payload) => {
+                    self.remember_payload_votes(&payload, now)?;
                     let queue = if matches!(&payload, Payload::Vote(_)) {
                         &mut self.vote_outbox
                     } else {
@@ -285,7 +315,11 @@ impl Engine {
                 Effect::Finalize { block, .. } => self.deliveries.push_back(block),
             }
         }
-        if released_fragment || self.protocol.rejected_block_count() != rejected {
+        if released_fragment
+            || self.protocol.rejected_block_count() != rejected
+            || self.protocol.slot() != before_slot
+            || self.protocol.pending_deadline().is_none()
+        {
             self.validations
                 .retain(|id, _| self.protocol.validation_pending(*id));
             self.queued_validations
@@ -440,7 +474,8 @@ impl Engine {
         // supplies a closed prefix covering it. Host timing also keeps other
         // queued/retrying ingress visible until their dispatch has finished.
         let ingress = matches!(event.body, EngineEventBody::PeerMessage { .. });
-        let before_event_closed = if ingress {
+        let timed_input = ingress || matches!(event.body, EngineEventBody::DataAvailable { .. });
+        let before_event_closed = if timed_input {
             timing
                 .ingress_closed_through_unix_ms
                 .zip(timing.received_unix_ms.checked_sub(1))
@@ -581,7 +616,7 @@ impl Engine {
                 objects,
                 ..
             } if recovery_session_id.is_none() => {
-                self.data_available(now, &selector, &objects)?;
+                self.data_available(now, timing.received_unix_ms, &selector, &objects)?;
             }
             EngineEventBody::LedgerFinalized {
                 delivery_batch_id,
@@ -612,6 +647,7 @@ impl Engine {
             _ => {}
         }
         self.drive_proposal_parts(now)?;
+        self.drive_proposal_references(now)?;
         self.advance(now, timing.ingress_closed_through_unix_ms)?;
         self.drain_outbox(now, !ingress, &mut transition)?;
         self.drive_validations(now, &mut transition)?;
@@ -718,11 +754,24 @@ impl Engine {
                 }
             };
             match payload {
-                Payload::Propose(proposal)
-                    if proposal.view.len() > self.codec.proposal_piece_capacity =>
-                {
-                    let view_hash =
-                        crate::Authentication::view_hash(&proposal.view).map_err(input)?;
+                Payload::Propose(proposal) => {
+                    let wire = WirePayload::Propose(proposal.clone().into());
+                    if borsh::object_length(&wire).map_err(input)?
+                        <= self
+                            .codec
+                            .context
+                            .genesis
+                            .consensus_critical_limits
+                            .max_protocol_payload_bytes as usize
+                    {
+                        self.broadcast(&wire, transition)?;
+                        continue;
+                    }
+                    let view_hash = self
+                        .codec
+                        .authentication()
+                        .shared_view_hash(&proposal.view)
+                        .map_err(input)?;
                     self.broadcast_proposal_part(Arc::new(proposal), view_hash, 0, transition)?;
                 }
                 payload => self.broadcast(&payload.into(), transition)?,
@@ -853,8 +902,24 @@ impl Engine {
         transition: &mut EngineTransition,
     ) -> Result<(), EngineError> {
         let bytes: Arc<[u8]> = encode(payload).map_err(input)?.into();
-        let hash = crypto::payload_hash(&bytes).map_err(input)?;
-        let refs = crate::codec::object_refs(payload);
+        self.send_encoded(
+            (payload.kind(), payload.slot()),
+            &bytes,
+            &crate::codec::object_refs(payload),
+            only,
+            transition,
+        )
+    }
+
+    fn send_encoded(
+        &mut self,
+        (kind, slot): (u16, u64),
+        bytes: &Arc<[u8]>,
+        refs: &[types::ActionObjectRef],
+        only: Option<NodeId>,
+        transition: &mut EngineTransition,
+    ) -> Result<(), EngineError> {
+        let hash = crypto::payload_hash(bytes).map_err(input)?;
         let core = ProtocolMessageCore {
             chain_id: self.codec.domain().chain_id,
             genesis_hash: self.codec.genesis_hash,
@@ -864,11 +929,11 @@ impl Engine {
             consensus_position: ConsensusPosition {
                 position_kind: ConsensusPositionKind::Slot,
                 instance: 0,
-                index: payload.slot(),
+                index: slot,
             },
             sender: self.local,
             recipient: None,
-            payload_kind: payload.kind(),
+            payload_kind: kind,
             auth_kind: AuthKind::Ed25519,
             payload_hash: hash,
         };
@@ -885,7 +950,7 @@ impl Engine {
         {
             broadcast_id = Some(id);
             let intent = EngineActionIntent::Direct {
-                declared_object_refs: refs.clone(),
+                declared_object_refs: refs.to_vec(),
                 body: CanonicalActionBody::SendPeer {
                     recipient,
                     message_id: Hash32(id.0),
@@ -899,13 +964,13 @@ impl Engine {
                 PendingSend {
                     intent: intent.clone(),
                     failures: 0,
-                    priority: matches!(payload, WirePayload::Vote(_)),
+                    priority: kind == crate::VOTE,
                 },
             );
             transition.action_intents.push(intent);
         }
         if let Some(id) = broadcast_id {
-            self.record_console(ConsoleEvent::broadcast(id, payload));
+            self.record_console(ConsoleEvent::broadcast(id, kind, slot));
         }
         Ok(())
     }
@@ -988,13 +1053,29 @@ impl Engine {
         };
         let authorization = self.authorization(subject)?;
         let local_first = matches!(selector, SyncObjectSelector::Block { .. });
-        let peer = self
+        let mut peer = self
             .codec
             .domain()
             .members
             .iter()
             .position(|m| (*m == self.local) == local_first)
             .unwrap_or(0);
+        if matches!(
+            selector,
+            SyncObjectSelector::ProtocolObject {
+                protocol_object_kind: crate::VOTE,
+                ..
+            }
+        ) && let Some(source) = self.missing_proposal_votes().get(&id)
+        {
+            peer = self
+                .codec
+                .domain()
+                .members
+                .iter()
+                .position(|m| m == source)
+                .unwrap_or(peer);
+        }
         let retry_at = self
             .codec
             .params
@@ -1100,12 +1181,14 @@ impl Engine {
             return Ok(());
         }
         let missing = self.protocol.missing_blocks();
+        let missing_votes = self.missing_proposal_votes();
         let retired = self
             .fetches
             .iter()
             .filter_map(|(id, fetch)| {
                 (matches!(fetch.selector, SyncObjectSelector::ProtocolObject { .. })
-                    && !missing.contains(id))
+                    && !missing.contains(id)
+                    && !missing_votes.contains_key(id))
                 .then_some(*id)
             })
             .collect::<Vec<_>>();
@@ -1122,11 +1205,22 @@ impl Engine {
                 transition,
             )?;
         }
+        for (id, _) in missing_votes {
+            self.request_fetch(
+                id,
+                SyncObjectSelector::ProtocolObject {
+                    protocol_object_kind: crate::VOTE,
+                    object_id: id,
+                },
+                transition,
+            )?;
+        }
         Ok(())
     }
     fn data_available(
         &mut self,
         now: u64,
+        arrival: u64,
         selector: &SyncObjectSelector,
         objects: &[consensus_api::AvailableObject],
     ) -> Result<(), EngineError> {
@@ -1149,18 +1243,25 @@ impl Engine {
             SyncObjectSelector::ProtocolObject {
                 object_id,
                 protocol_object_kind,
-            } if *protocol_object_kind == crate::BLOCK => {
+            } if matches!(*protocol_object_kind, crate::BLOCK | crate::VOTE) => {
                 let Some(object) = objects.iter().find(|o| {
                     o.object_ref.object_id == *object_id
                         && o.object_ref.object_kind == ActionObjectKind::ProtocolObject
                 }) else {
                     return Ok(());
                 };
-                if self
+                if !self
                     .codec
                     .identify_protocol_object(*object_id, &object.canonical_bytes)
-                    .is_err()
+                    .is_ok_and(|kind| kind == *protocol_object_kind)
                 {
+                    return Ok(());
+                }
+                if *protocol_object_kind == crate::VOTE {
+                    let vote: crate::Vote =
+                        decode(&object.canonical_bytes, limit).map_err(input)?;
+                    self.remember_vote(&vote, arrival, false)?;
+                    self.remove_fetch(id);
                     return Ok(());
                 }
                 let block: Block = decode(&object.canonical_bytes, limit).map_err(input)?;
@@ -1323,6 +1424,8 @@ fn test_engine(bundle: &VerifierBundle, key: crypto::ThresholdSecretShare) -> En
         continuation_timer: None,
         proposal_assemblies: CandidateMap::new(),
         proposal_pieces: CandidateMap::new(),
+        referenced_proposals: CandidateMap::new(),
+        reference_votes: CandidateMap::new(),
         fetch_timer: None,
         now: 0,
         console_dedup: consensus_api::ConsoleDedup::default(),
@@ -1617,13 +1720,19 @@ impl ConsensusEngine for Engine {
         kind: u16,
         id: Hash32,
     ) -> Result<Option<Vec<u8>>, EngineError> {
-        if kind != crate::BLOCK {
-            return Ok(None);
+        match kind {
+            crate::BLOCK => self
+                .protocol
+                .block(id)
+                .map(|b| encode(b).map_err(input))
+                .transpose(),
+            crate::VOTE => self
+                .reference_votes
+                .get(&id)
+                .map(|v| encode(&v.vote).map_err(input))
+                .transpose(),
+            _ => Ok(None),
         }
-        self.protocol
-            .block(id)
-            .map(|b| encode(b).map_err(input))
-            .transpose()
     }
     fn status(&self) -> EngineStatus {
         EngineStatus {

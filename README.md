@@ -9,7 +9,7 @@ transport, a batch ledger, a node, a client and local experiment scripts.
 | Protocol | Specification | Sleep and confirmation |
 |---|---|---|
 | Guppy | [Pseudocode](docs/consensus/guppy.md), paper Algorithms 3–4 | Retains engine and inbox; wakes at odd-slot boundaries; quorum `ceil((n + f + 1) / 2)` |
-| Goldfish | [Pseudocode](docs/consensus/goldfish.md), original Algorithms 1–4 | Retains engine and inbox; DREAMY reception and forwarding continue until Confirm; fast threshold `ceil(n * (3/4 + epsilon/2) * p_v)` |
+| Goldfish | [Pseudocode](docs/consensus/goldfish.md), original Algorithms 1–4, §5 and Appendix E | Previous-slot signed votes with resolved ancestry; equivocal voters have zero support; retains engine and inbox; DREAMY reception and forwarding continue until Confirm; fast threshold `ceil(n * (3/4 + epsilon/2) * p_v)` |
 
 Both protocols require their declared synchrony and participation assumptions.
 Local confirmation and client receipt acceptance are separate checks. Neither

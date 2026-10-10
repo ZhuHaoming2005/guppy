@@ -525,17 +525,17 @@ impl SessionAuthenticator {
         .and_then(|max_object_bytes| protocol_sidecar_ref(&frame, max_object_bytes));
         // Authenticate the signed declared payload hash before asking a
         // protocol codec to allocate or walk the private payload tree.
-        if payload_hash(&frame.payload_borsh)? != core.payload_hash {
+        let payload = crypto::HashedProtocolPayload::new(&frame.payload_borsh)?;
+        if payload.hash() != core.payload_hash {
             return Err(TransportError::Domain("protocol payload hash"));
         }
-        let message = ProtocolMessage {
-            message_id: computed,
+        let (message, object_refs) = codec.validate_received_message(
             core,
-            payload_borsh: Arc::from(frame.payload_borsh.as_ref()),
-            auth_tag: frame.auth_tag,
-        };
-        let object_refs =
-            codec.validate_received_message(&message, signature.as_ref(), sidecar_ref.is_some())?;
+            &payload,
+            frame.auth_tag,
+            signature.as_ref(),
+            sidecar_ref.is_some(),
+        )?;
         let sidecar = sidecar_ref
             .filter(|object_ref| object_refs.contains(object_ref))
             .map(|object_ref| ProtocolContentSidecar {
