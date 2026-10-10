@@ -1223,15 +1223,23 @@ def completed_results(
         for row in optional_csv(output / "summary.csv")
         if csv_true(row.get("valid"))
     }
-    completed = set(by_case)
-    summaries = list(by_case.values())
-    blocks = [
-        row for row in optional_csv(output / "blocks.csv") if case_key(row) in completed
-    ]
+    blocks = optional_csv(output / "blocks.csv")
+    timeline = optional_csv(output / "timeline.csv")
+    block_keys = {case_key(row) for row in blocks}
+    published_timeline_keys = {
+        (str(row["protocol"]), int(row["block_size"]), int(row["repeat"]))
+        for row in timeline
+    }
+    completed = {
+        key for key in by_case
+        if key in block_keys and (key[0], key[3], key[4]) in published_timeline_keys
+    }
+    summaries = [row for key, row in by_case.items() if key in completed]
+    blocks = [row for row in blocks if case_key(row) in completed]
     timeline_keys = {(key[0], key[3], key[4]) for key in completed}
     timeline = [
         row
-        for row in optional_csv(output / "timeline.csv")
+        for row in timeline
         if (str(row["protocol"]), int(row["block_size"]), int(row["repeat"]))
         in timeline_keys
     ]
@@ -1279,10 +1287,11 @@ def write_results(
     blocks: list[dict[str, Any]],
     timeline: list[dict[str, Any]],
 ) -> None:
-    write_csv(output / "summary.csv", summaries)
-    write_csv(output / "aggregate.csv", aggregate(summaries))
     write_csv(output / "blocks.csv", blocks)
     write_csv(output / "timeline.csv", timeline)
+    write_csv(output / "aggregate.csv", aggregate(summaries))
+    # Resume treats summary as the completion marker for published case evidence.
+    write_csv(output / "summary.csv", summaries)
 
 
 def git_metadata() -> dict[str, Any]:

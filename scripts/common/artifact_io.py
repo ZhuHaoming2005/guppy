@@ -34,6 +34,22 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def write_diagnostic_json(
+    path: Path,
+    value: Any,
+    failure: BaseException | None,
+    *,
+    default: Callable[[Any], Any] | None = None,
+) -> None:
+    """Preserve the original failure when writing its diagnostics also fails."""
+    try:
+        write_json(path, value, default=default)
+    except Exception as diagnostic_error:
+        if failure is None:
+            raise
+        failure.add_note(f"{path.name}: {diagnostic_error}")
+
+
 def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
     if not rows:
         return

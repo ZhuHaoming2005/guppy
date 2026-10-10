@@ -357,14 +357,19 @@ fn insert_records(
     let collecting = inner.collecting;
     let transaction = inner.connection.transaction()?;
     let mut added = 0_u64;
+    let mut sql = String::new();
+    let mut statement_rows = 0;
     // Keep parameter and RETURNING buffers bounded, including partial final batches.
     for batch in records.chunks(128) {
-        let sql = format!(
-            "INSERT OR IGNORE INTO nodes(key,body) VALUES {} RETURNING length(body)+64",
-            std::iter::repeat_n("(?,?)", batch.len())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        if batch.len() != statement_rows {
+            sql = format!(
+                "INSERT OR IGNORE INTO nodes(key,body) VALUES {} RETURNING length(body)+64",
+                std::iter::repeat_n("(?,?)", batch.len())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            statement_rows = batch.len();
+        }
         let mut insert = transaction.prepare_cached(&sql)?;
         let mut rows =
             insert.query(params_from_iter(batch.iter().flat_map(|record| {
@@ -473,7 +478,7 @@ mod tests {
     fn batched_inserts_charge_only_new_nodes_across_partial_batches() {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateStorage::temporary(directory.path(), 16, 1_048_576).unwrap();
-        let snapshot = StateSnapshot::new((0_u32..150).map(|index| {
+        let snapshot = StateSnapshot::new((0_u32..193).map(|index| {
             (
                 Address32(crypto::raw_sha256(&index.to_le_bytes()).0),
                 AccountState::default(),
@@ -497,7 +502,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(count, 299);
+        assert_eq!(count, 385);
         assert_eq!(charged, bytes);
         assert_eq!(inner.inserted_bytes, bytes);
         drop(inner);

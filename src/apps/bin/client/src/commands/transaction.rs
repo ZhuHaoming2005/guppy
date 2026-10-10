@@ -159,6 +159,8 @@ pub(crate) async fn wait_for_transaction(
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(options.timeout_ms))
         .context("wait timeout overflow")?;
+    let verifier = verifier_bundle_for_trust(trust)?;
+    let policy = TrustedReceiptPolicy::new(trust.as_ref().clone(), mode, verifier.as_ref())?;
     let mut poll = 0_u64;
     loop {
         poll = poll.saturating_add(1);
@@ -169,7 +171,14 @@ pub(crate) async fn wait_for_transaction(
         );
         let query = tokio::time::timeout_at(
             deadline,
-            query_transaction(client, trust, mode, &options.query),
+            query_transaction_with_policy(
+                client,
+                trust,
+                mode,
+                &options.query,
+                verifier.as_ref(),
+                &policy,
+            ),
         )
         .await;
         let poll_error = match query {
@@ -394,13 +403,24 @@ pub(crate) async fn query_transaction(
     mode: ClientSafetyMode,
     query: &TransactionQuery,
 ) -> Result<Value> {
+    let verifier = verifier_bundle_for_trust(trust)?;
+    let policy = TrustedReceiptPolicy::new(trust.as_ref().clone(), mode, verifier.as_ref())?;
+    query_transaction_with_policy(client, trust, mode, query, verifier.as_ref(), &policy).await
+}
+
+async fn query_transaction_with_policy(
+    client: &Client,
+    trust: &Arc<TrustedGenesis>,
+    mode: ClientSafetyMode,
+    query: &TransactionQuery,
+    verifier: &dyn ProtocolVerifierBundle,
+    policy: &TrustedReceiptPolicy,
+) -> Result<Value> {
     let requested_tx = TxId(parse_fixed::<32>(&query.tx_id, "transaction ID")?);
     let mut receipt_map: BTreeMap<(Hash32, NodeId), Vec<ReplicaFinalizedReceipt>> = BTreeMap::new();
     let mut evidence_map: BTreeMap<DecisionEvidenceId, DecisionEvidence> = BTreeMap::new();
     let mut node_snapshots = Vec::new();
     let mut node_errors = Vec::new();
-    let verifier = verifier_bundle_for_trust(trust)?;
-    let policy = TrustedReceiptPolicy::new(trust.as_ref().clone(), mode, verifier.as_ref())?;
     let mut report = None;
 
     let mut queued = query.node.iter().cloned().enumerate();
@@ -444,12 +464,8 @@ pub(crate) async fn query_transaction(
                 node_snapshots.push((index, snapshot));
                 tracing::debug!(node, tx_id = %query.tx_id, "transaction snapshot accepted");
 
-                let candidate = evaluate_collected_receipts(
-                    &policy,
-                    verifier.as_ref(),
-                    &mut receipt_map,
-                    &evidence_map,
-                )?;
+                let candidate =
+                    evaluate_collected_receipts(policy, verifier, &mut receipt_map, &evidence_map)?;
                 accepted = matches!(&candidate.result, ClientAcceptanceResult::Accepted { .. });
                 report = Some(candidate);
             }

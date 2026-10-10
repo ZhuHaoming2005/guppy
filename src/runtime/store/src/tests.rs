@@ -1395,7 +1395,7 @@ fn finalized_write_chunks_cross_the_parameter_boundary_and_aggregate_accounts() 
     let mut wide = wide_commit_for(
         expected.head,
         45,
-        TX_INDEX_ROWS_PER_STATEMENT + 1,
+        TX_INDEX_ROWS_PER_STATEMENT * 3 + 1,
         ACCOUNT_ROWS_PER_STATEMENT + 1,
         1_000,
     );
@@ -1473,13 +1473,13 @@ fn transaction_chunk_failure_rolls_back_prior_chunks_and_account_batch() {
     let mut candidate = wide_commit_for(
         expected.head,
         47,
-        TX_INDEX_ROWS_PER_STATEMENT + 1,
+        TX_INDEX_ROWS_PER_STATEMENT * 2 + 1,
         ACCOUNT_ROWS_PER_STATEMENT + 1,
         10_000,
     );
     Arc::make_mut(&mut candidate.transaction_metadata)
         .last_mut()
-        .expect("second transaction chunk")
+        .expect("partial final transaction chunk")
         .tx_id = existing_tx_id;
     let candidate_id = candidate.block_id;
     let first_candidate_tx = candidate.transaction_metadata[0].tx_id;

@@ -384,12 +384,11 @@ impl Protocol {
         }
         if matches!(&event, Event::Sleep) {
             for messages in [&mut self.messages, &mut self.queued] {
-                for id in messages.keys().copied().collect::<Vec<_>>() {
-                    messages
-                        .get_mut(&id)
-                        .expect("retained message")
-                        .retained_sleep = true;
-                }
+                consensus_api::for_each_candidate_value_mut(
+                    messages,
+                    |message| !message.retained_sleep,
+                    |message| message.retained_sleep = true,
+                );
             }
         }
         self.now = now;

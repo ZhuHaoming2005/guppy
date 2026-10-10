@@ -1271,6 +1271,84 @@ async fn transaction_query_preserves_candidate_preference_before_native_proof_po
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transaction_wait_rechecks_identity_and_signatures_on_each_poll() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = NetworkFixture::new();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let snapshots = Arc::new(AtomicUsize::new(0));
+    let identity = fixture.identity_response(1);
+    let mut wrong_identity = identity.clone();
+    wrong_identity["genesis_hash"] = json!(hex::encode([0_u8; 32]));
+    let accepted = fixture.transaction_response();
+    let mut pending = accepted.clone();
+    pending["resolved_receipt_set"]["receipts"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let mut invalid = accepted.clone();
+    for receipt in invalid["resolved_receipt_set"]["receipts"]
+        .as_array_mut()
+        .unwrap()
+    {
+        receipt["signature"] = json!(hex::encode([0_u8; 64]));
+    }
+    let router = Router::new()
+        .route(
+            "/node",
+            get({
+                let polls = Arc::clone(&polls);
+                move || {
+                    let response = if polls.fetch_add(1, Ordering::SeqCst) == 1 {
+                        wrong_identity.clone()
+                    } else {
+                        identity.clone()
+                    };
+                    async move { Json(response) }
+                }
+            }),
+        )
+        .route(
+            "/transactions/{tx_id}",
+            get({
+                let polls = Arc::clone(&polls);
+                let snapshots = Arc::clone(&snapshots);
+                move || {
+                    snapshots.fetch_add(1, Ordering::SeqCst);
+                    let response = match polls.load(Ordering::SeqCst) {
+                        1 => pending.clone(),
+                        3 => invalid.clone(),
+                        _ => accepted.clone(),
+                    };
+                    async move { Json(response) }
+                }
+            }),
+        );
+    let server = spawn_router(router).await;
+    let client = build_http_client_with_timeouts(Duration::from_secs(1), Duration::from_secs(2))
+        .expect("HTTP client");
+    let result = wait_for_transaction(
+        &client,
+        &fixture.trust,
+        ClientSafetyMode::Verified,
+        &WaitTransaction {
+            query: TransactionQuery {
+                node: vec![server.endpoint.clone()],
+                tx_id: hex::encode(fixture.tx_id.0),
+            },
+            timeout_ms: 5000,
+            poll_ms: 1,
+        },
+    )
+    .await
+    .expect("valid receipts on the fourth poll must be accepted");
+    assert_eq!(result["acceptance"]["state"], "ACCEPTED");
+    assert_eq!(result["acceptance"]["distinct_signers"], 2);
+    assert_eq!(polls.load(Ordering::SeqCst), 4);
+    assert_eq!(snapshots.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transaction_wait_deadline_preempts_the_http_request_timeout() {
     let fixture = NetworkFixture::new();
     let silent = spawn_silent_server().await;

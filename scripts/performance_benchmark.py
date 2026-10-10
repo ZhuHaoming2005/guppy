@@ -9,7 +9,7 @@ import sys
 from datetime import datetime, timezone
 
 from common import performance as perf
-from common.artifact_io import file_sha256, read_json, write_json
+from common.artifact_io import file_sha256, read_json, write_diagnostic_json, write_json
 from common.protocol_definitions import validate_manifests
 
 
@@ -119,7 +119,7 @@ def main(arguments: list[str] | None = None) -> int:
     except BaseException as error:
         metadata["failed_at"] = datetime.now(timezone.utc).isoformat()
         metadata["failure"] = str(error)
-        write_json(metadata_path, metadata, default=str)
+        write_diagnostic_json(metadata_path, metadata, error, default=str)
         raise
     metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
     metadata["case_count"] = len(completed)

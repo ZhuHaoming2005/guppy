@@ -237,23 +237,16 @@ pub struct Engine {
 impl Engine {
     fn apply_protocol(&mut self, now: u64, event: Event) -> Result<(), EngineError> {
         if matches!(&event, Event::Sleep) {
-            for key in self
-                .referenced_proposals
-                .keys()
-                .copied()
-                .collect::<Vec<_>>()
-            {
-                self.referenced_proposals
-                    .get_mut(&key)
-                    .expect("retained reference")
-                    .retained_sleep = true;
-            }
-            for key in self.proposal_assemblies.keys().copied().collect::<Vec<_>>() {
-                self.proposal_assemblies
-                    .get_mut(&key)
-                    .expect("retained assembly")
-                    .retained_sleep = true;
-            }
+            consensus_api::for_each_candidate_value_mut(
+                &mut self.referenced_proposals,
+                |proposal| !proposal.retained_sleep,
+                |proposal| proposal.retained_sleep = true,
+            );
+            consensus_api::for_each_candidate_value_mut(
+                &mut self.proposal_assemblies,
+                |assembly| !assembly.retained_sleep,
+                |assembly| assembly.retained_sleep = true,
+            );
         }
         let before = ProtocolStatus::of(&self.protocol);
         let before_slot = self.protocol.slot();

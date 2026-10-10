@@ -20,7 +20,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from common import performance as perf
-from common.artifact_io import file_sha256, read_csv, read_json, write_csv, write_json
+from common.artifact_io import (
+    file_sha256, read_csv, read_json, write_csv, write_diagnostic_json, write_json,
+)
 from common.protocol_definitions import validate_manifests
 
 
@@ -744,16 +746,6 @@ def timing_reports(protocol: str, count: int) -> dict:
         node: perf.setup.protocol_timing_report(perf.PROTOCOLS[protocol])
         for node in range(1, count + 1)
     }
-
-
-def write_diagnostic_json(path: Path, value, failure: BaseException | None) -> None:
-    """诊断写入失败时保留既有异常；没有原始异常时正常报告写入失败。"""
-    try:
-        write_json(path, value)
-    except Exception as diagnostic_error:
-        if failure is None:
-            raise
-        failure.add_note(f"{path.name}: {diagnostic_error}")
 
 
 def execute_schedule(

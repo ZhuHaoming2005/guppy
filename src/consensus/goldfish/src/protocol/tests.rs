@@ -494,6 +494,49 @@ fn child(
 }
 
 #[test]
+fn repeated_sleep_preserves_retained_message_sharing_and_arrival() {
+    let (mut p, auth, keys) = fixture();
+    p.apply(1000, Event::Wake).unwrap();
+    for (index, messages) in [&mut p.messages, &mut p.queued].into_iter().enumerate() {
+        let payload = Payload::Vote(
+            auth.sign_vote(
+                &keys[index],
+                NodeId(u32::try_from(index + 1).unwrap()),
+                1,
+                p.genesis,
+            )
+            .unwrap(),
+        );
+        messages.insert(
+            Protocol::message_id(&payload).unwrap(),
+            Message::new(payload, 1000),
+        );
+    }
+    let before = p.clone();
+    assert!(
+        p.apply_with_admission(1001, Event::Sleep, &mut |_| false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(p.messages.ptr_eq(&before.messages));
+    assert!(p.queued.ptr_eq(&before.queued));
+    p.apply(1001, Event::Sleep).unwrap();
+    for messages in [&p.messages, &p.queued] {
+        assert!(
+            messages
+                .values()
+                .all(|m| m.retained_sleep && m.arrival == 1000)
+        );
+    }
+    assert!(before.messages.values().all(|m| !m.retained_sleep));
+    assert!(before.queued.values().all(|m| !m.retained_sleep));
+    let asleep = p.clone();
+    p.apply(1002, Event::Sleep).unwrap();
+    assert!(p.messages.ptr_eq(&asleep.messages));
+    assert!(p.queued.ptr_eq(&asleep.queued));
+}
+
+#[test]
 fn vote_only_proposal_waits_for_validated_target_chain_and_rejects_future_targets() {
     let (mut p, auth, keys) = fixture();
     let mut parent = p.genesis;

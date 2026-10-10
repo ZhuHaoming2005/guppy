@@ -320,6 +320,78 @@ mod tests {
     }
 
     #[test]
+    fn repeated_sleep_preserves_reference_and_fragment_sharing() {
+        let (_, bundle, keys) = crate::tests::setup(4096);
+        let mut engine = super::super::test_engine(&bundle, keys[0].clone());
+        engine.apply_protocol(1400, Event::Wake).unwrap();
+        let proposal = proposal(&bundle, &keys);
+        engine
+            .receive_referenced_proposal(
+                NodeId(2),
+                &ReferencedProposal::from(proposal.clone()),
+                1400,
+                1400,
+            )
+            .unwrap();
+        let part = crate::ProposalPart {
+            block: proposal.block.clone(),
+            signature: proposal.signature,
+            piece_count: u32::try_from(proposal.view.len()).unwrap(),
+            view_hash: Authentication::view_hash(&proposal.view).unwrap(),
+            offset: 0,
+            pieces: proposal.view[..1].to_vec(),
+        };
+        engine
+            .receive_wire(
+                NodeId(2),
+                std::sync::Arc::new(WirePayload::ProposalPart(part)),
+                1400,
+                1400,
+            )
+            .unwrap();
+        assert_eq!(engine.referenced_proposals.len(), 1);
+        assert_eq!(engine.proposal_assemblies.len(), 1);
+        let awake = engine.clone();
+        engine.apply_protocol(1401, Event::Sleep).unwrap();
+        assert!(
+            engine
+                .referenced_proposals
+                .values()
+                .all(|p| p.retained_sleep && p.arrival == 1400)
+        );
+        assert!(
+            engine
+                .proposal_assemblies
+                .values()
+                .all(|p| p.retained_sleep)
+        );
+        assert!(
+            awake
+                .referenced_proposals
+                .values()
+                .all(|p| !p.retained_sleep)
+        );
+        assert!(
+            awake
+                .proposal_assemblies
+                .values()
+                .all(|p| !p.retained_sleep)
+        );
+        let asleep = engine.clone();
+        engine.apply_protocol(1402, Event::Sleep).unwrap();
+        assert!(
+            engine
+                .referenced_proposals
+                .ptr_eq(&asleep.referenced_proposals)
+        );
+        assert!(
+            engine
+                .proposal_assemblies
+                .ptr_eq(&asleep.proposal_assemblies)
+        );
+    }
+
+    #[test]
     fn cold_references_fetch_exact_votes_and_restore_the_original_signed_view() {
         let (_, bundle, keys) = crate::tests::setup(4096);
         let mut engine = super::super::test_engine(&bundle, keys[0].clone());

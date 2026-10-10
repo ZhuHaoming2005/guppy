@@ -754,6 +754,8 @@ fn insert_transaction_index(
         })
         .min(TX_INDEX_ROWS_PER_STATEMENT);
     let mut chunk = Vec::with_capacity(capacity);
+    let mut sql = String::new();
+    let mut statement_rows = 0;
     loop {
         chunk.clear();
         for (metadata, height, position) in transactions.by_ref().take(TX_INDEX_ROWS_PER_STATEMENT)
@@ -765,13 +767,16 @@ fn insert_transaction_index(
         if chunk.is_empty() {
             break;
         }
-        let sql = format!(
-            "INSERT INTO tx_index(
-                 tx_id, block_height, tx_position,
-                 execution_result_code, execution_result_digest
-             ) VALUES {}",
-            multi_value_placeholders(chunk.len(), TX_INDEX_PARAMETERS_PER_ROW),
-        );
+        if chunk.len() != statement_rows {
+            sql = format!(
+                "INSERT INTO tx_index(
+                     tx_id, block_height, tx_position,
+                     execution_result_code, execution_result_digest
+                 ) VALUES {}",
+                multi_value_placeholders(chunk.len(), TX_INDEX_PARAMETERS_PER_ROW),
+            );
+            statement_rows = chunk.len();
+        }
         let values = chunk.iter().flat_map(|(metadata, height, position)| {
             [
                 ValueRef::Blob(metadata.tx_id.as_bytes()),

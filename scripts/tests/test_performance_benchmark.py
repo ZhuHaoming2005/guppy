@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
-from common import performance as benchmark
+from common import artifact_io, performance as benchmark
 import performance_benchmark as runner
 
 
@@ -397,6 +397,64 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             self.assertEqual(len(blocks), 1)
             self.assertEqual(len(timeline), 1)
             self.assertEqual(completed, {("guppy", 1, 0, 200, 1)})
+            for missing in ("blocks.csv", "timeline.csv"):
+                with self.subTest(missing=missing):
+                    path = output / missing
+                    saved = path.read_bytes()
+                    path.unlink()
+                    self.assertEqual(benchmark.completed_results(output), ([], [], [], set()))
+                    path.write_bytes(saved)
+
+    def test_interrupted_publication_preserves_only_previously_completed_cases(self) -> None:
+        row = {
+            "protocol": "guppy", "faults": 1, "sleep_bound": 0, "block_size": 200,
+            "repeat": 1, "valid": True, "mode": "PERFORMANCE", "throughput_tps": 100,
+            "latency_mean_ms": 10, "latency_boundary": "slot-start",
+            "latency_end_boundary": "commit-return",
+        }
+        first_blocks = [row | {"block_id": "a"}]
+        first_timeline = [{"protocol": "guppy", "block_size": 200, "repeat": 1, "second": 0}]
+        for prior in (False, True):
+            for interrupted in ("blocks.csv", "timeline.csv", "aggregate.csv", "summary.csv"):
+                with self.subTest(prior=prior, interrupted=interrupted), tempfile.TemporaryDirectory() as temporary:
+                    output = Path(temporary)
+                    if prior:
+                        benchmark.write_results(output, [row], first_blocks, first_timeline)
+
+                    def write_until_failure(path, rows):
+                        if path.name == interrupted:
+                            raise OSError("publication interrupted")
+                        artifact_io.write_csv(path, rows)
+
+                    with patch.object(benchmark, "write_csv", side_effect=write_until_failure):
+                        with self.assertRaisesRegex(OSError, "publication interrupted"):
+                            benchmark.write_results(
+                                output, [row, row | {"repeat": 2}],
+                                first_blocks + [row | {"repeat": 2, "block_id": "b"}],
+                                first_timeline + [first_timeline[0] | {"repeat": 2}],
+                            )
+                    summaries, blocks, timeline, completed = benchmark.completed_results(output)
+                    self.assertEqual(completed, {benchmark.case_key(row)} if prior else set())
+                    self.assertEqual((len(summaries), len(blocks), len(timeline)), (1, 1, 1) if prior else (0, 0, 0))
+
+    def test_local_failure_survives_failed_metadata_write(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / "node"
+            binary.write_bytes(b"node")
+            original = benchmark.BenchmarkError("case failed")
+            with patch.object(benchmark, "performance_binary", return_value=binary), patch.object(
+                benchmark, "retry_case", side_effect=original
+            ), patch.object(artifact_io, "write_json", side_effect=OSError("disk full")):
+                with self.assertRaises(benchmark.BenchmarkError) as raised:
+                    runner.main(["--output", str(root / "results"), "--skip-build"])
+            self.assertIs(raised.exception, original)
+            self.assertEqual(original.__notes__, ["metadata.json: disk full"])
+            with patch.object(artifact_io, "write_json", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    artifact_io.write_diagnostic_json(root / "metadata.json", {}, None)
+            artifact_io.write_diagnostic_json(root / "path.json", {"path": root}, None, default=str)
+            self.assertEqual(artifact_io.read_json(root / "path.json"), {"path": str(root)})
 
     def test_retry_and_resume_cli_defaults(self) -> None:
         args = benchmark.parse_args([])

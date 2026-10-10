@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import aws_experiment as aws
-from common import performance as perf
+from common import artifact_io, performance as perf
 from common.artifact_io import read_json, write_json
 
 
@@ -717,7 +717,7 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
             with patch.object(aws, "package_deployment", return_value=(root / "controller", root / "node")), patch.object(
                 aws, "install_machine", side_effect=failure
             ), patch.object(aws, "configure_controller") as configure, patch.object(
-                aws, "write_json", side_effect=OSError(errno.ENOSPC, "disk full")
+                artifact_io, "write_json", side_effect=OSError(errno.ENOSPC, "disk full")
             ), self.assertRaisesRegex(perf.BenchmarkError, "install failed") as raised:
                 aws.deploy(args)
             configure.assert_not_called()
@@ -1164,12 +1164,12 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
                 with self.assertRaisesRegex(RuntimeError, "case failed"):
                     aws.main(["run", "--hosts", str(path), "--results", str(args.results),
                               "--protocol", "guppy", "--block-sizes", "100", "--repeats", "1"])
-                def diagnostic_write(path, value):
+                def diagnostic_write(path, value, **kwargs):
                     if path.name == "failures.json" or (path.name == "metadata.json" and value["status"] == "FAILED"):
                         raise OSError(errno.ENOSPC, "No space left on device")
-                    write_json(path, value)
+                    write_json(path, value, **kwargs)
                 args.results = root / "results-full-disk"
-                with patch.object(aws, "write_json", side_effect=diagnostic_write):
+                with patch.object(artifact_io, "write_json", side_effect=diagnostic_write):
                     with self.assertRaisesRegex(RuntimeError, "case failed") as raised:
                         aws.run(args, ["--protocol", "guppy", "--block-sizes", "100", "--repeats", "1"])
                 self.assertIs(raised.exception, case.side_effect)
