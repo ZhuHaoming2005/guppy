@@ -43,11 +43,13 @@ node configurations, then prepares a local run directory.
 ```text
 python scripts/demo.py --protocol guppy --prepare-only
 python scripts/demo.py --protocol guppy --skip-build --force --launch silent
-python scripts/performance_benchmark.py --protocol guppy
+python scripts/performance_benchmark.py --protocol guppy --block-sizes 100 500 1000
 python scripts/performance_benchmark.py --protocol guppy --mode debug
 ```
 
 Select `goldfish` for the other protocol; benchmark `--protocol all` runs both.
+Local and AWS benchmarks use `--block-sizes` with the shared default
+`100 500 1000`; explicit lists preserve the supplied order.
 Use each script's `--help` for committee sizes, timing, output and workload options.
 Performance scripts default to `--mode performance`; `--mode debug` rebuilds
 with diagnostics and records the mode in results. With `--skip-build`, supply

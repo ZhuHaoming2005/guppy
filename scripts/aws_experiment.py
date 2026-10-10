@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import platform
-import random
 import shlex
 import shutil
 import subprocess
@@ -27,6 +27,7 @@ from common.artifact_io import read_csv, read_json, write_csv, write_json
 # AWS 固定环境和默认规模；命令行 --nodes 可覆盖默认验证节点数。
 AWS_SETTINGS = {
     "region": "us-west-2", "instance_type": "m5.xlarge", "nodes": 5,
+    "placement_group": "guppy-cluster",
     "root_volume": {
         "VolumeSize": 30, "VolumeType": "gp3", "Iops": 3000, "Throughput": 125,
         "DeleteOnTermination": True, "Encrypted": True,
@@ -36,8 +37,7 @@ AWS_SETTINGS = {
 # 命令行可覆盖测量默认值，委员会规模始终以实际拓扑为准。
 BENCHMARK_DEFAULTS = {
     "repeats": 3,
-    "block_sizes": [100, 500, 1000],
-    "measure_blocks": 100, "phase_timeout": 1200.0, "startup_timeout": 120.0,
+    "measure_blocks": 50, "phase_timeout": 600.0, "startup_timeout": 120.0,
     "skip_build": True, "node_binary": perf.ROOT / "bin/guppy-node", "case_retries": 0,
 }
 
@@ -93,12 +93,9 @@ def parse_remote_benchmark(
     arguments: list[str], count: int,
 ) -> tuple[argparse.Namespace, list[str], list[int]]:
     """复用本地 benchmark 参数校验，再施加远端实验的固定拓扑和新目录约束。"""
-    range_options = {"--min-block-txs", "--max-block-txs", "--step"}
-    explicit_range = any(value.split("=", 1)[0] in range_options for value in arguments)
     # 复用共享 benchmark 参数语义，同时设置远端实验的规模、期限与构建默认值。
     benchmark = perf.parse_args(arguments, defaults={
         **BENCHMARK_DEFAULTS, "committee_size": count,
-        "block_sizes": None if explicit_range else BENCHMARK_DEFAULTS["block_sizes"],
     })
     # append 参数在解析后补默认协议，避免显式 --protocol guppy 仍附带 all。
     if benchmark.protocol is None:
@@ -113,11 +110,35 @@ def parse_remote_benchmark(
 # 管理机负责 EC2，控制器复用 performance 的负载/测量，RemoteCluster 管理单个 case。
 # 同一采样器用于控制器和验证机；CPU 使用本机单调时间，UTC 仅供归档对齐。
 RESOURCE_SCRIPT = r'''
-import csv, os, sys, time
+import csv, os, subprocess, sys, time
 from pathlib import Path
 pid = int(sys.argv[1])
 writer = csv.writer(sys.stdout)
-writer.writerow(["unix_ns", "process_cpu_seconds", "process_cpu_percent", "rss_bytes", "host_cpu_percent", "network_rx_bytes", "network_tx_bytes"])
+# ENA 整形计数为累计值；缺少 ethtool 或非 ENA 网卡时留空，不影响 CPU/网络采样。
+ENA_COUNTERS = ("bw_in_allowance_exceeded", "bw_out_allowance_exceeded", "pps_allowance_exceeded",
+                "conntrack_allowance_exceeded", "linklocal_allowance_exceeded")
+writer.writerow(["unix_ns", "process_cpu_seconds", "process_cpu_percent", "rss_bytes", "host_cpu_percent",
+                 "network_rx_bytes", "network_tx_bytes", *ENA_COUNTERS])
+def ena_counters(names):
+    totals = None
+    for name in names:
+        try:
+            result = subprocess.run(["ethtool", "-S", name], capture_output=True, text=True, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return [""] * len(ENA_COUNTERS)
+        if result.returncode != 0:
+            return [""] * len(ENA_COUNTERS)
+        counters = {}
+        for line in result.stdout.splitlines():
+            key, _, value = line.strip().partition(":")
+            if key in ENA_COUNTERS and value.strip().isdigit():
+                counters[key] = int(value)
+        if counters:
+            # Only sum fields reported by every recognized ENA interface.
+            totals = counters if totals is None else {
+                key: total + counters[key] for key, total in totals.items() if key in counters
+            }
+    return [(totals or {}).get(key, "") for key in ENA_COUNTERS]
 previous = None
 while Path(f"/proc/{pid}/stat").exists():
     try:
@@ -128,11 +149,13 @@ while Path(f"/proc/{pid}/stat").exists():
         # guest/guest_nice 已计入 user/nice，截取前八项避免重复计算 CPU 总量。
         ticks = list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
         interfaces = Path("/proc/net/dev").read_text().splitlines()[2:]
+        names = [line.split(":", 1)[0].strip() for line in interfaces]
         network = [
             line.split(":", 1)[1].split()
-            for line in interfaces
-            if line.split(":", 1)[0].strip() != "lo"
+            for name, line in zip(names, interfaces)
+            if name != "lo"
         ]
+        shaping = ena_counters([name for name in names if name != "lo"])
         now, monotonic_ns = time.time_ns(), time.monotonic_ns()
         busy, total = sum(ticks) - ticks[3] - ticks[4], sum(ticks)
         # 墙钟只用于归档，CPU 使用率由本机单调时间差计算，不受 NTP 校时影响。
@@ -144,7 +167,7 @@ while Path(f"/proc/{pid}/stat").exists():
         )
         received = sum(int(row[0]) for row in network)
         sent = sum(int(row[8]) for row in network)
-        writer.writerow([now, cpu, process_percent, rss, host_percent, received, sent])
+        writer.writerow([now, cpu, process_percent, rss, host_percent, received, sent, *shaping])
         previous = (monotonic_ns, cpu, busy, total)
         sys.stdout.flush()
     except (FileNotFoundError, ProcessLookupError):
@@ -241,7 +264,7 @@ class SSH:
         self.private = private
         self.options = [
             "-i", str(self.key), "-o", "BatchMode=yes",
-            "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=60",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
         ]
         if private and platform.system() == "Linux":
@@ -262,6 +285,18 @@ class SSH:
     def script(self, host: dict, script: str, *, timeout=120) -> str:
         # 经标准输入发送脚本；bash -e 在首个失败命令处退出，阻止继续执行依赖步骤。
         return self.run(host, ["bash", "-se"], stdin=script.encode(), timeout=timeout)
+
+    def wait_ready(self, host: dict) -> None:
+        # 只重试无副作用的探测，避免重复执行结果未知的部署命令。
+        for attempt in range(3):
+            try:
+                self.run(host, ["true"])
+                return
+            except perf.BenchmarkError:
+                if attempt == 2:
+                    raise
+                print(f"SSH {host['public_ip']} not ready; retry {attempt + 1}/2 in 10s", file=sys.stderr, flush=True)
+                time.sleep(10)
 
     def upload(self, host: dict, archive: Path, destination: str) -> None:
         with archive.open("rb") as source:
@@ -298,6 +333,7 @@ def create(args) -> None:
         "ImageId": args.ami_id, "InstanceType": AWS_SETTINGS["instance_type"],
         "MinCount": args.nodes + 1, "MaxCount": args.nodes + 1,
         "KeyName": args.key_name, "ClientToken": experiment,
+        "Placement": {"GroupName": AWS_SETTINGS["placement_group"]},
         "NetworkInterfaces": [{"DeviceIndex": 0, "SubnetId": args.subnet_id,
                                "Groups": [args.security_group_id], "AssociatePublicIpAddress": True}],
         "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled"},
@@ -319,6 +355,7 @@ def create(args) -> None:
     hosts = {
         "experiment_id": experiment, "region": AWS_SETTINGS["region"],
         "instance_type": AWS_SETTINGS["instance_type"],
+        "placement_group": AWS_SETTINGS["placement_group"],
         "ami_id": args.ami_id, "subnet_id": args.subnet_id,
         "availability_zone": subnet["AvailabilityZone"], "availability_zone_id": subnet["AvailabilityZoneId"],
         "vpc_id": subnet["VpcId"], "remote_root": f"/home/ubuntu/guppy-{experiment}",
@@ -374,19 +411,23 @@ def archive_files(path: Path, files: list[tuple[Path, str]]) -> None:
 
 
 def build(args) -> None:
-    """在 Linux 构建并复制节点 release 二进制，编译输出写入日志。"""
+    """在 Linux 构建并复制 AWS 优化节点二进制，编译输出写入日志。"""
     if platform.system() != "Linux" or platform.machine() not in {"x86_64", "amd64"}:
         raise ValueError("build requires x86_64 Linux")
     output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=False)
-    arguments = ["cargo", "build", "-p", "guppy-node", "--release", "--features", perf.MODE_FEATURES[args.mode], "--locked", "--offline"]
-    with (output / "build-1.txt").open("w", encoding="utf-8") as log:
+    output.mkdir(parents=True, exist_ok=getattr(args, "resume", False))
+    arguments = ["cargo", "build", "-p", "guppy-node", "--profile", "aws-performance", "--features", perf.MODE_FEATURES[args.mode], "--locked", "--offline"]
+    number = 1
+    while (output / f"build-{number}.txt").exists():
+        number += 1
+    with (output / f"build-{number}.txt").open("x", encoding="utf-8") as log:
         try:
             subprocess.run(arguments, stdout=log, stderr=subprocess.STDOUT,
                            timeout=1800, cwd=perf.ROOT, check=True)
         except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
             raise perf.BenchmarkError(f"Linux build failed; see {log.name}: {error}", retryable=False) from error
-    shutil.copy2(perf.RELEASE / "guppy-node", output / "guppy-node")
+    shutil.copy2(perf.RELEASE.parent / "aws-performance/guppy-node", output / "guppy-node.part")
+    (output / "guppy-node.part").replace(output / "guppy-node")
 
 
 def package_deployment(args) -> tuple[Path, Path]:
@@ -409,13 +450,19 @@ def package_deployment(args) -> tuple[Path, Path]:
     return bundle, node_bundle
 
 
-def install_machine(host: dict, ssh: SSH, root: str, archive: Path) -> None:
+def install_machine(host: dict, ssh: SSH, root: str, archive: Path, *, resume: bool = False) -> None:
     """安装依赖、同步时钟并上传该角色的文件。"""
-    # 独占 mkdir 放在 apt/chrony 修改之前；再次部署会先失败，保留已有实验现场。
+    ssh.wait_ready(host)
+    directory = shlex.quote(root)
+    marker = shlex.quote(root + "/.deployment-started")
+    prepare = f"mkdir {directory}\ntouch {marker}"
+    if resume:
+        # 只允许继续本脚本标记的安装目录；不接管其他已有目录。
+        prepare = f"if [ -e {directory} ]; then test -f {marker}; else {prepare}; fi"
     ssh.script(host, f"""sudo cloud-init status --wait
-mkdir {shlex.quote(root)}
+{prepare}
 sudo apt-get update
-sudo apt-get install -y chrony python3-venv openssh-client
+sudo apt-get install -y chrony ethtool python3-venv openssh-client
 sudo install -m 644 /dev/stdin /etc/chrony/sources.d/guppy.sources <<'EOF'
 server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4
 EOF
@@ -436,13 +483,19 @@ def configure_controller(hosts: dict, ssh: SSH) -> None:
     ssh.script(controller, f"""cd {shlex.quote(root)}
 python3 -m venv .venv
 .venv/bin/pip install cryptography
-ssh-keygen -q -t ed25519 -N '' -f controller-key
+if [ -e controller-key ] || [ -e controller-key.pub ]; then
+  test -s controller-key && test -s controller-key.pub
+  actual=$(ssh-keygen -y -f controller-key)
+  test "$(printf '%s\\n' "$actual" | cut -d ' ' -f 1,2)" = "$(cut -d ' ' -f 1,2 controller-key.pub)"
+else
+  ssh-keygen -q -t ed25519 -N '' -f controller-key
+fi
 """, timeout=300)
-    # 读取 ssh-keygen 刚生成的公钥并写入验证机授权列表。
     public = ssh.run(controller, ["cat", root + "/controller-key.pub"]).strip()
     # 分发控制器现场生成的公钥，操作者的 EC2 私钥不进入服务器归档。
     authorize_controller = (
         "mkdir -p ~/.ssh\nchmod 700 ~/.ssh\n"
+        f"grep -qxF -- {shlex.quote(public)} ~/.ssh/authorized_keys || "
         f"printf '%s\\n' {shlex.quote(public)} >> ~/.ssh/authorized_keys\n"
         "chmod 600 ~/.ssh/authorized_keys\n"
     )
@@ -452,12 +505,21 @@ ssh-keygen -q -t ed25519 -N '' -f controller-key
 
 def deploy(args) -> None:
     """按打包、逐机安装、控制器配置三阶段部署；保留每台机器的失败现场。"""
-    # 读取拓扑并确保控制器与验证节点使用独立机器。
     hosts = load_hosts(args.hosts)
     # 部署使用操作者私钥和公网地址，控制器运行阶段另用现场生成的身份。
     ssh = SSH(args.ssh_key)
     root = hosts["remote_root"]
-    # 生成按角色区分的归档，记录实际打包产物。
+    resume = getattr(args, "resume", False)
+    digest = None
+    if resume:
+        with args.node_binary.open("rb") as binary:
+            digest = hashlib.file_digest(binary, "sha256").hexdigest()
+        plan_path = args.hosts.parent / "deployment-plan.json"
+        plan = {"remote_root": root, "binary_sha256": digest,
+                "instances": [host["instance_id"] for host in [hosts["controller"], *hosts["nodes"]]]}
+        if plan_path.exists() and read_json(plan_path) != plan:
+            raise ValueError("saved deployment differs; use a new experiment directory")
+        write_json(plan_path, plan)
     controller_bundle, node_bundle = package_deployment(args)
 
     def install(host):
@@ -465,9 +527,21 @@ def deploy(args) -> None:
         name = "controller" if is_controller else f"node-{host['node_id']}"
         archive = controller_bundle if is_controller else node_bundle
         evidence_path = args.hosts.parent / f"deployment-{name}.json"
+        if resume and evidence_path.exists():
+            evidence = read_json(evidence_path)
+            if evidence["host"]["instance_id"] != host["instance_id"]:
+                raise ValueError(f"deployment instance differs: {evidence_path}")
+            if evidence["status"] == "READY":
+                actual = ssh.run(host, ["sha256sum", root + "/bin/guppy-node"]).split()[0]
+                if actual != digest:
+                    raise ValueError(f"deployed binary differs on {name}; use a new experiment directory")
+                print(f"deployment already ready: {name}", flush=True)
+                return
         try:
-            # 完成该机器安装和上传，成功后记录 READY。
-            install_machine(host, ssh, root, archive)
+            if resume:
+                install_machine(host, ssh, root, archive, resume=True)
+            else:
+                install_machine(host, ssh, root, archive)
             write_json(evidence_path, {"status": "READY", "host": host})
         except Exception as error:
             write_diagnostic_json(evidence_path, {"status": "FAILED", "host": host, "error": str(error)}, error)
@@ -476,7 +550,6 @@ def deploy(args) -> None:
     machines = [hosts["controller"], *hosts["nodes"]]
     # 等待所有机器完成部署，任何机器失败都会阻止进入控制器配置阶段。
     parallel(install, machines)
-    # 全体机器安装成功后配置控制器依赖及私网 SSH 授权。
     configure_controller(hosts, ssh)
     controller = hosts["controller"]
     print(f"controller: ubuntu@{controller['public_ip']}\nworkspace: {root}")
@@ -796,8 +869,6 @@ def run(args, arguments: list[str]) -> None:
         for repeat in range(1, benchmark.repeats + 1)
         for size in sizes for protocol in protocols
     ]
-    # 使用记录的种子打乱 case 顺序，使顺序可复现并减弱固定顺序偏差。
-    random.Random(benchmark.seed).shuffle(schedule)
     metadata = {
         "started_at": datetime.now(timezone.utc).isoformat(), "status": "RUNNING", "hosts": hosts,
         "configuration": perf.benchmark_configuration(benchmark, protocols, sizes),
@@ -940,18 +1011,56 @@ def experiment(args, arguments: list[str]) -> None:
     """构建、创建、部署、运行；同步成功收集后回收实例，失败或分离运行保留现场。"""
     benchmark, _, _ = parse_remote_benchmark(arguments, args.nodes)
     root = args.output.resolve()
+    hosts_path = root / "fleet/hosts.json"
+    job_path = root / "job.json"
+    complete_path = root / "experiment-complete.json"
+    shared = {**vars(args), "hosts": hosts_path, "results": root / "results", "job": job_path}
+    plan_path = root / "experiment-plan.json"
+    plan = {"nodes": args.nodes, "benchmark": json.loads(json.dumps(vars(benchmark), default=str))}
+    if plan_path.exists() and read_json(plan_path) != plan:
+        raise ValueError("saved experiment parameters differ; use the original arguments or a new output directory")
+    root.mkdir(parents=True, exist_ok=True)
+    write_json(plan_path, plan)
+    if job_path.exists():
+        if (root / "results").exists():
+            code = int((root / "results/exit-code").read_text().strip())
+            if code:
+                raise perf.BenchmarkError(f"controller experiment exit={code}; see {root / 'results/controller.log'}", retryable=False)
+            if not args.detach and not complete_path.exists():
+                terminate(argparse.Namespace(hosts=hosts_path, profile=args.profile))
+                write_json(complete_path, {"status": "COMPLETE"})
+            print(f"experiment already collected: {root / 'results'}", flush=True)
+            return
+        if args.detach:
+            print(json.dumps(job_status(read_json(job_path), SSH(args.ssh_key)), indent=2))
+            return
+        collect(argparse.Namespace(job=job_path, ssh_key=args.ssh_key, results=root / "results"), wait=True)
+        terminate(argparse.Namespace(hosts=hosts_path, profile=args.profile))
+        write_json(complete_path, {"status": "COMPLETE"})
+        return
     build_dir = args.build_dir.resolve() if args.build_dir else root / "build"
-    if args.build_dir is None:
-        build(argparse.Namespace(output=build_dir, mode=benchmark.mode))
+    if args.build_dir is None and not (build_dir / "guppy-node").exists():
+        build(argparse.Namespace(output=build_dir, mode=benchmark.mode, resume=True))
     # 提供已构建目录时也先确认产物可读，避免创建后才发现本地文件缺失。
     with (build_dir / "guppy-node").open("rb"):
         pass
-    create(argparse.Namespace(**{**vars(args), "output": root / "fleet"}))
-    shared = {**vars(args), "hosts": root / "fleet/hosts.json"}
-    deploy(argparse.Namespace(**{**shared, "node_binary": build_dir / "guppy-node"}))
-    run_remote(argparse.Namespace(**{**shared, "results": root / "results", "job": root / "job.json"}), arguments)
+    if hosts_path.exists():
+        fleet = read_json(hosts_path)
+        if len(fleet["nodes"]) != args.nodes:
+            raise ValueError("saved fleet size differs from --nodes")
+        request = read_json(hosts_path.parent / "launch-request.json")
+        if (request["ImageId"] != args.ami_id or request["KeyName"] != args.key_name
+                or request["NetworkInterfaces"][0]["SubnetId"] != args.subnet_id
+                or request["NetworkInterfaces"][0]["Groups"] != [args.security_group_id]):
+            raise ValueError("saved fleet launch parameters differ")
+        refresh(hosts_path, args.profile)
+    else:
+        create(argparse.Namespace(**{**vars(args), "output": root / "fleet"}))
+    deploy(argparse.Namespace(**{**shared, "node_binary": build_dir / "guppy-node", "resume": True}))
+    run_remote(argparse.Namespace(**shared), arguments)
     if not args.detach:
         terminate(argparse.Namespace(hosts=shared["hosts"], profile=args.profile))
+        write_json(complete_path, {"status": "COMPLETE"})
 
 
 def main(arguments=None):

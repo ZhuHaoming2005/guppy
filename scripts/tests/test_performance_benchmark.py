@@ -35,7 +35,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
 
     def test_measurement_modes_recompile_the_selected_feature(self) -> None:
         self.assertEqual(benchmark.parse_args([]).mode, "performance")
-        self.assertEqual(benchmark.parse_args([]).phase_timeout, 1200.0)
+        self.assertEqual(benchmark.parse_args([]).phase_timeout, 600.0)
         self.assertEqual(benchmark.parse_args(["--phase-timeout", "30"]).phase_timeout, 30.0)
         self.assertEqual(benchmark.parse_args(["--mode", "debug"]).mode, "debug")
         with tempfile.TemporaryDirectory() as temporary:
@@ -225,10 +225,18 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 )
         self.assertEqual(mocked_accounts.call_args.args[1], 200)
 
-    def test_block_range_uses_protocol_bound_and_includes_explicit_maximum(self) -> None:
-        self.assertEqual(benchmark.block_sizes(100, 250, 100), [100, 200, 250])
-        with self.assertRaises(benchmark.BenchmarkError):
-            benchmark.block_sizes(1, benchmark.MAX_BLOCK_TRANSACTIONS + 1, 1)
+    def test_block_sizes_are_explicit_ordered_and_bounded(self) -> None:
+        self.assertEqual(benchmark.validate_args(benchmark.parse_args([]))[1], [100, 500, 1000])
+        args = benchmark.parse_args(["--block-sizes", "1000", "100", "500"])
+        self.assertEqual(benchmark.validate_args(args)[1], [1000, 100, 500])
+        for sizes in ([], [0], [-1], [100, 100], [benchmark.MAX_BLOCK_TRANSACTIONS + 1]):
+            with self.subTest(sizes=sizes), self.assertRaisesRegex(benchmark.BenchmarkError, "block sizes"):
+                benchmark.validate_args(benchmark.parse_args([], defaults={"block_sizes": sizes}))
+        for option in ("--min-block-txs", "--max-block-txs", "--step"):
+            with self.subTest(option=option), patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    benchmark.parse_args([option, "100"])
+                self.assertEqual(error.exception.code, 2)
 
     def test_protocol_frame_budget_covers_blocks_and_rejects_u32_overflow(self) -> None:
         self.assertEqual(benchmark.protocol_payload_limit(1_048_576), 4_194_304)
@@ -238,7 +246,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
 
     def test_large_blocks_use_bounded_request_batches(self) -> None:
         args = benchmark.parse_args(
-            ["--min-block-txs", "16000", "--max-block-txs", "16000"]
+            ["--block-sizes", "16000"]
         )
         _, sizes = benchmark.validate_args(args)
         self.assertEqual(sizes, [16_000])
@@ -397,7 +405,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
     def test_resume_requires_matching_derived_configuration_and_binary(self) -> None:
         args = benchmark.parse_args([
             "--protocol", "all", "--committee-size", "128",
-            "--min-block-txs", "100", "--max-block-txs", "16000", "--step", "15900",
+            "--block-sizes", "100", "16000",
         ])
         protocols, sizes = benchmark.validate_args(args)
         serialized = json.dumps({
@@ -439,7 +447,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
             binary = root / "node"
             binary.write_bytes(b"same-node-binary")
             arguments = ["--protocol", "goldfish", "--committee-size", "128",
-                         "--min-block-txs", "100", "--max-block-txs", "100", "--skip-build"]
+                         "--block-sizes", "100", "--skip-build"]
             with patch.object(benchmark, "performance_binary", return_value=binary), patch.object(
                 benchmark, "retry_case", side_effect=RuntimeError("stop before validators")
             ) as run_case:
@@ -554,7 +562,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 genesis = json.loads((root / "genesis.json").read_text())
                 args = benchmark.parse_args([
                     "--protocol", protocol, "--sleep-bound", "0",
-                    "--min-block-txs", "2", "--max-block-txs", "2",
+                    "--block-sizes", "2",
                     "--committee-size", "21",
                 ])
                 protocols, sizes = benchmark.validate_args(args)
@@ -658,9 +666,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
     def test_explicit_batch_size_must_fit_one_request(self) -> None:
         args = benchmark.parse_args(
             [
-                "--min-block-txs",
-                "16000",
-                "--max-block-txs",
+                "--block-sizes",
                 "16000",
                 "--batch-size",
                 "10001",
@@ -671,9 +677,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
 
         args = benchmark.parse_args(
             [
-                "--min-block-txs",
-                "200",
-                "--max-block-txs",
+                "--block-sizes",
                 "200",
                 "--batch-size",
                 "128",

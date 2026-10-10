@@ -72,4 +72,9 @@ module_name_repetitions = "allow"
 too_many_lines = "allow"
 
 [profile.dev]
-debug = 1
+debug = 0
+
+[profile.aws-performance]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

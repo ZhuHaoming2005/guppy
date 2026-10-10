@@ -196,17 +196,6 @@ def read_spool_record(source: BinaryIO) -> bytes | None:
     return payload
 
 
-def block_sizes(minimum: int, maximum: int, step: int) -> list[int]:
-    if minimum <= 0 or maximum < minimum or step <= 0:
-        raise BenchmarkError("block transaction range and step must be positive and ordered")
-    if maximum > MAX_BLOCK_TRANSACTIONS:
-        raise BenchmarkError(f"block size exceeds {MAX_BLOCK_TRANSACTIONS}")
-    values = list(range(minimum, maximum + 1, step))
-    if values[-1] != maximum:
-        values.append(maximum)
-    return values
-
-
 def transaction_batch_size(block_size: int, configured: int | None) -> int:
     if configured is not None:
         return configured
@@ -1317,15 +1306,13 @@ def parse_args(
     parser.add_argument("--faults", type=int, default=1)
     parser.add_argument("--committee-size", type=int, help="Use the same committee size for selected protocols with threshold key setup")
     parser.add_argument("--sleep-bound", type=int, default=1)
-    parser.add_argument("--min-block-txs", type=int, default=100)
-    parser.add_argument("--max-block-txs", type=int, default=1000)
-    parser.add_argument("--step", type=int, default=100)
-    parser.add_argument("--block-sizes", type=int, nargs="+", help="Explicit block capacities instead of a stepped range")
+    parser.add_argument("--block-sizes", type=int, nargs="+", default=[100, 500, 1000],
+                        help="block transaction capacities in the supplied order (default: 100 500 1000)")
     parser.add_argument("--transaction-bytes", type=int, default=DEFAULT_TRANSACTION_BYTES)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--warmup-blocks", type=int, default=10)
     parser.add_argument("--measure-blocks", type=int, default=DEFAULT_PHASE_BLOCKS)
-    parser.add_argument("--phase-timeout", type=float, default=1200.0,
+    parser.add_argument("--phase-timeout", type=float, default=600.0,
                         help="failure deadline per block phase, in seconds")
     parser.add_argument(
         "--pending-blocks", type=int, default=DEFAULT_PENDING_BLOCKS,
@@ -1374,8 +1361,8 @@ def case_committee_size(args: argparse.Namespace, protocol: str) -> int:
 
 
 def validate_args(args: argparse.Namespace, *, remote: bool = False) -> tuple[list[str], list[int]]:
-    sizes = args.block_sizes or block_sizes(args.min_block_txs, args.max_block_txs, args.step)
-    if len(set(sizes)) != len(sizes) or any(not 0 < size <= MAX_BLOCK_TRANSACTIONS for size in sizes):
+    sizes = args.block_sizes
+    if not sizes or len(set(sizes)) != len(sizes) or any(not 0 < size <= MAX_BLOCK_TRANSACTIONS for size in sizes):
         raise BenchmarkError("block sizes must be unique positive u32 values")
     protocols = args.protocol or ["guppy"]
     protocols = list(PROTOCOLS) if "all" in protocols else list(dict.fromkeys(protocols))

@@ -5,6 +5,7 @@ import io
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -63,17 +64,19 @@ class AWSExperimentTests(unittest.TestCase):
         benchmark, protocols, sizes = aws.parse_remote_benchmark(remaining, args.nodes)
         self.assertEqual(protocols, ["guppy", "goldfish"])
         self.assertEqual(sizes, [100, 500, 1000])
-        self.assertEqual((benchmark.warmup_blocks, benchmark.measure_blocks), (10, 100))
-        self.assertEqual((benchmark.startup_timeout, benchmark.phase_timeout), (120, 1200))
+        self.assertEqual((benchmark.warmup_blocks, benchmark.measure_blocks), (10, 50))
+        self.assertEqual((benchmark.startup_timeout, benchmark.phase_timeout), (120, 600))
         self.assertEqual(benchmark.pending_blocks, 8)
         self.assertEqual(benchmark.case_retries, 0)
         benchmark, protocols, sizes = aws.parse_remote_benchmark([
-            "--protocol", "guppy", "--min-block-txs", "200", "--max-block-txs", "400",
-            "--step", "200", "--measure-blocks", "20", "--pending-blocks", "6",
+            "--protocol", "guppy", "--block-sizes", "400", "200",
+            "--measure-blocks", "20", "--pending-blocks", "6",
+            "--phase-timeout", "900",
         ], 5)
         self.assertEqual(protocols, ["guppy"])
-        self.assertEqual(sizes, [200, 400])
+        self.assertEqual(sizes, [400, 200])
         self.assertEqual(benchmark.measure_blocks, 20)
+        self.assertEqual(benchmark.phase_timeout, 900)
         self.assertEqual(benchmark.pending_blocks, 6)
 
     def test_management_run_collects_results_and_preserves_remote_failures(self):
@@ -257,6 +260,160 @@ class AWSExperimentTests(unittest.TestCase):
                     stages.terminate.assert_called_once_with(argparse.Namespace(
                         hosts=root / "fleet/hosts.json", profile="research"))
 
+    def test_experiment_resumes_fleet_without_rebuilding_or_creating(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "build").mkdir()
+            (root / "build/guppy-node").write_bytes(b"built")
+            write_json(root / "fleet/hosts.json", hosts())
+            write_json(root / "fleet/launch-request.json", {
+                "ImageId": "ami-test", "KeyName": "key", "NetworkInterfaces": [
+                    {"SubnetId": "subnet-test", "Groups": ["sg-test"]}]})
+            args, remaining = aws.parse_args([
+                "experiment", "--output", str(root), "--ssh-key", str(root / "key"),
+                "--ami-id", "ami-test", "--subnet-id", "subnet-test",
+                "--security-group-id", "sg-test", "--key-name", "key", "--detach"])
+            with patch.object(aws, "build") as build, patch.object(aws, "create") as create, patch.object(
+                aws, "refresh"
+            ) as refresh, patch.object(aws, "deploy") as deploy, patch.object(aws, "run_remote") as run:
+                aws.experiment(args, remaining)
+                build.assert_not_called()
+                create.assert_not_called()
+                refresh.assert_called_once_with(root / "fleet/hosts.json", None)
+                self.assertTrue(deploy.call_args.args[0].resume)
+                run.assert_called_once()
+                with self.assertRaisesRegex(ValueError, "parameters differ"):
+                    aws.experiment(args, ["--repeats", "7"])
+                run.assert_called_once()
+
+    def test_experiment_existing_job_is_never_resubmitted(self):
+        for detach in (False, True):
+            with self.subTest(detach=detach), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                write_json(root / "job.json", {"controller": hosts()["controller"]})
+                args = argparse.Namespace(output=root, nodes=5, detach=detach, profile=None,
+                                          ssh_key=root / "key", build_dir=None)
+                with patch.object(aws, "build") as build, patch.object(aws, "create") as create, patch.object(
+                    aws, "deploy"
+                ) as deploy, patch.object(aws, "run_remote") as run, patch.object(
+                    aws, "collect"
+                ) as collect, patch.object(aws, "terminate") as terminate, patch.object(
+                    aws, "job_status", return_value={"status": "UNKNOWN"}
+                ) as status:
+                    aws.experiment(args, [])
+                    for stage in (build, create, deploy, run):
+                        stage.assert_not_called()
+                    if detach:
+                        status.assert_called_once()
+                        collect.assert_not_called()
+                        terminate.assert_not_called()
+                    else:
+                        self.assertTrue(collect.call_args.kwargs["wait"])
+                        terminate.assert_called_once()
+
+    def test_resumed_deployment_skips_ready_hosts_and_checks_binary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, fleet = Path(temporary), hosts()
+            write_json(root / "hosts.json", fleet)
+            (root / "node").write_bytes(b"node")
+            ready = fleet["nodes"][0]
+            write_json(root / "deployment-node-1.json", {"status": "READY", "host": ready})
+            ssh = Mock()
+            ssh.run.return_value = aws.hashlib.sha256(b"node").hexdigest() + "  binary\n"
+            args = argparse.Namespace(hosts=root / "hosts.json", ssh_key=root / "key",
+                                      node_binary=root / "node", resume=True)
+            with patch.object(aws, "SSH", return_value=ssh), patch.object(
+                aws, "package_deployment", return_value=(root / "controller", root / "archive")
+            ), patch.object(aws, "install_machine") as install, patch.object(aws, "configure_controller") as configure:
+                aws.deploy(args)
+                self.assertEqual(install.call_count, 5)
+                self.assertFalse(any(call.args[0] == ready for call in install.call_args_list))
+                self.assertTrue(all(call.kwargs["resume"] for call in install.call_args_list))
+                configure.assert_called_once()
+                install.reset_mock()
+                configure.reset_mock()
+                ssh.run.return_value = "wrong  binary\n"
+                with self.assertRaisesRegex(perf.BenchmarkError, "deployed binary differs"):
+                    aws.deploy(args)
+                install.assert_not_called()
+                configure.assert_not_called()
+
+    def test_collected_experiment_resumes_cleanup_once_and_preserves_failures(self):
+        for code in (0, 7):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                write_json(root / "job.json", {"controller": hosts()["controller"]})
+                (root / "results").mkdir()
+                (root / "results/exit-code").write_text(str(code))
+                args = argparse.Namespace(output=root, nodes=5, detach=False, profile=None,
+                                          ssh_key=root / "key", build_dir=None)
+                with patch.object(aws, "terminate") as terminate, patch.object(aws, "run_remote") as run:
+                    if code:
+                        with self.assertRaisesRegex(perf.BenchmarkError, "exit=7"):
+                            aws.experiment(args, [])
+                        terminate.assert_not_called()
+                    else:
+                        aws.experiment(args, [])
+                        aws.experiment(args, [])
+                        terminate.assert_called_once()
+                    run.assert_not_called()
+                self.assertEqual((root / "results/exit-code").read_text(), str(code))
+
+    @unittest.skipUnless(os.name == "posix", "requires Linux bash and ssh-keygen")
+    def test_controller_setup_reuses_identity_and_deduplicates_authorization(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, fleet = Path(temporary), hosts()
+            deployment = root / "deployment"
+            deployment.mkdir()
+            fleet["remote_root"] = str(deployment)
+            class LocalSSH:
+                def script(self, host, script, **unused):
+                    home = root / host["instance_id"]
+                    home.mkdir(exist_ok=True)
+                    prefix = (
+                        f"export HOME={aws.shlex.quote(str(home))}\n"
+                        "python3() { mkdir -p .venv/bin; printf '#!/bin/sh\\nexit 0\\n' > .venv/bin/pip; chmod +x .venv/bin/pip; }\n"
+                    )
+                    return aws.command(["bash", "-se"], stdin=(prefix + script).encode())
+                def run(self, host, arguments):
+                    return aws.command(arguments)
+            ssh = LocalSSH()
+            aws.configure_controller(fleet, ssh)
+            private = (deployment / "controller-key").read_bytes()
+            public = (deployment / "controller-key.pub").read_text()
+            aws.configure_controller(fleet, ssh)
+            self.assertEqual((deployment / "controller-key").read_bytes(), private)
+            for host in fleet["nodes"]:
+                self.assertEqual((root / host["instance_id"] / ".ssh/authorized_keys").read_text(), public)
+            (deployment / "controller-key.pub").unlink()
+            with self.assertRaises(perf.BenchmarkError):
+                aws.configure_controller(fleet, ssh)
+            self.assertEqual((deployment / "controller-key").read_bytes(), private)
+
+    @unittest.skipUnless(os.name == "posix", "requires Linux bash")
+    def test_interrupted_install_resumes_only_its_marked_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "deployment with spaces"
+            class LocalSSH:
+                def wait_ready(self, host):
+                    pass
+                def script(self, host, script, **unused):
+                    return aws.command(["bash", "-se"], stdin=(
+                        "sudo() { return 0; }\nchronyc() { return 0; }\n" + script
+                    ).encode())
+                def upload(self, host, archive, destination):
+                    raise perf.BenchmarkError("upload interrupted")
+            ssh = LocalSSH()
+            for _ in range(2):
+                with self.assertRaisesRegex(perf.BenchmarkError, "upload interrupted"):
+                    aws.install_machine(hosts()["controller"], ssh, str(root), Path("archive"), resume=True)
+                self.assertTrue((root / ".deployment-started").is_file())
+            (root / "preserved").write_text("existing data")
+            (root / ".deployment-started").unlink()
+            with self.assertRaises(perf.BenchmarkError):
+                aws.install_machine(hosts()["controller"], ssh, str(root), Path("archive"), resume=True)
+            self.assertEqual((root / "preserved").read_text(), "existing data")
+
     @unittest.skipUnless(os.name == "posix", "requires Linux bash/tar")
     def test_detached_job_shell_and_packed_collection_on_linux(self):
         # 执行实际提交脚本、后台 bash、退出码发布、tar 和解包，仅模拟 systemd/SSH。
@@ -364,6 +521,36 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
             self.assertNotIn("Cargo.lock", files)
             self.assertTrue(controller.is_file() and validator.is_file())
 
+    def test_ssh_ready_probe_has_at_most_two_retries(self):
+        for failures in range(4):
+            with self.subTest(failures=failures):
+                ssh = aws.SSH(Path("login-key"))
+                error = perf.BenchmarkError("banner exchange timed out")
+                with patch.object(ssh, "run", side_effect=[error] * failures + [""]) as run, patch.object(
+                    aws.time, "sleep"
+                ) as sleep, patch.object(aws.sys, "stderr", new=io.StringIO()):
+                    if failures == 3:
+                        with self.assertRaises(perf.BenchmarkError) as raised:
+                            ssh.wait_ready(hosts()["controller"])
+                        self.assertIs(raised.exception, error)
+                    else:
+                        ssh.wait_ready(hosts()["controller"])
+                    self.assertEqual(run.call_count, min(failures + 1, 3))
+                    self.assertEqual(sleep.call_count, min(failures, 2))
+                    for call in run.call_args_list:
+                        self.assertEqual(call.args, (hosts()["controller"], ["true"]))
+                    for call in sleep.call_args_list:
+                        self.assertEqual(call.args, (10,))
+
+    def test_failed_ssh_probe_prevents_installation(self):
+        ssh = Mock()
+        ssh.wait_ready.side_effect = perf.BenchmarkError("SSH unavailable")
+        with self.assertRaisesRegex(perf.BenchmarkError, "SSH unavailable"):
+            aws.install_machine(hosts()["controller"], ssh, "/remote", Path("archive"))
+        ssh.script.assert_not_called()
+        ssh.upload.assert_not_called()
+        ssh.run.assert_not_called()
+
     def test_deployment_keeps_role_specific_packages_and_stops_after_install_failure(self):
         for failed_node in (None, 2):
             with self.subTest(failed_node=failed_node), tempfile.TemporaryDirectory() as temporary:
@@ -408,27 +595,45 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
     def test_linux_build_only_builds_and_copies_node(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / "guppy-node").write_bytes(b"node")
+            (root / "aws-performance").mkdir()
+            (root / "aws-performance/guppy-node").write_bytes(b"node")
             with patch.object(aws.platform, "system", return_value="Linux"), patch.object(
                 aws.platform, "machine", return_value="x86_64"
-            ), patch.object(perf, "RELEASE", root), patch.object(aws.subprocess, "run") as compiler:
+            ), patch.object(perf, "RELEASE", root / "release"), patch.object(aws.subprocess, "run") as compiler:
                 aws.build(argparse.Namespace(output=root / "build", mode="performance"))
             compiler.assert_called_once()
             self.assertEqual(compiler.call_args.args[0], [
-                "cargo", "build", "-p", "guppy-node", "--release", "--features", "performance", "--locked", "--offline",
+                "cargo", "build", "-p", "guppy-node", "--profile", "aws-performance", "--features", "performance", "--locked", "--offline",
             ])
             self.assertEqual((root / "build/guppy-node").read_bytes(), b"node")
             self.assertEqual({path.name for path in (root / "build").iterdir()}, {"guppy-node", "build-1.txt"})
 
+    def test_resumed_build_preserves_previous_log(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "build").mkdir()
+            (root / "build/build-1.txt").write_text("previous failure")
+            (root / "aws-performance").mkdir()
+            (root / "aws-performance/guppy-node").write_bytes(b"node")
+            with patch.object(aws.platform, "system", return_value="Linux"), patch.object(
+                aws.platform, "machine", return_value="x86_64"
+            ), patch.object(perf, "RELEASE", root / "release"), patch.object(aws.subprocess, "run"):
+                aws.build(argparse.Namespace(output=root / "build", mode="performance", resume=True))
+            self.assertEqual((root / "build/build-1.txt").read_text(), "previous failure")
+            self.assertTrue((root / "build/build-2.txt").exists())
+            self.assertEqual((root / "build/guppy-node").read_bytes(), b"node")
+            self.assertFalse((root / "build/guppy-node.part").exists())
+
     def test_debug_experiment_recompiles_and_launches_debug_nodes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / "guppy-node").write_bytes(b"node")
+            (root / "aws-performance").mkdir()
+            (root / "aws-performance/guppy-node").write_bytes(b"node")
             args, remaining = aws.parse_args(["build", "--output", str(root / "build"), "--mode", "debug"])
             self.assertEqual(remaining, [])
             with patch.object(aws.platform, "system", return_value="Linux"), patch.object(
                 aws.platform, "machine", return_value="x86_64"
-            ), patch.object(perf, "RELEASE", root), patch.object(aws.subprocess, "run") as compiler:
+            ), patch.object(perf, "RELEASE", root / "release"), patch.object(aws.subprocess, "run") as compiler:
                 aws.build(args)
             self.assertIn("benchmark", compiler.call_args.args[0])
             benchmark, _, _ = aws.parse_remote_benchmark(["--mode", "debug"], 5)
@@ -570,11 +775,13 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
                     request = read_json(args.output / "launch-request.json")
                     self.assertEqual(request["MinCount"], 6)
                     self.assertEqual(request["MaxCount"], 6)
+                    self.assertEqual(request["Placement"], {"GroupName": "guppy-cluster"})
                     self.assertNotIn("SubnetId", request)
                     self.assertEqual(request["NetworkInterfaces"][0]["SubnetId"], "subnet-test")
                     return {"Instances": [{"InstanceId": f"i-{i:017x}"} for i in range(1, 7)]}
                 if arguments[1] == "wait":
                     self.assertEqual(len(read_json(args.output / "hosts.json")["nodes"]), 5)
+                    self.assertEqual(read_json(args.output / "hosts.json")["placement_group"], "guppy-cluster")
                     raise perf.BenchmarkError("wait failed")
                 raise AssertionError(arguments)
             with patch.object(aws, "aws", side_effect=cloud):
@@ -587,6 +794,17 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
             with patch.object(aws, "aws", side_effect=cloud):
                 with self.assertRaises(perf.BenchmarkError):
                     aws.create(args)
+            self.assertEqual((args.output / "launch-request.json").read_bytes(), saved)
+            # Requests saved without the group must never be rewritten or relaunched.
+            (args.output / "hosts.json").unlink()
+            previous = read_json(args.output / "launch-request.json")
+            previous.pop("Placement")
+            write_json(args.output / "launch-request.json", previous)
+            saved = (args.output / "launch-request.json").read_bytes()
+            with patch.object(aws, "aws", side_effect=cloud) as cloud_calls:
+                with self.assertRaisesRegex(ValueError, "saved launch request differs"):
+                    aws.create(args)
+                self.assertFalse(any(call.args[3] == "run-instances" for call in cloud_calls.call_args_list))
             self.assertEqual((args.output / "launch-request.json").read_bytes(), saved)
 
     def test_terminate_checks_tags_before_any_mutation(self):
@@ -818,12 +1036,64 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
                     sys, "stdout", output
                 ), patch.object(os, "sysconf", side_effect=lambda name: 100 if name == "SC_CLK_TCK" else 4096, create=True), patch.object(
                     aws.time, "time_ns", side_effect=wall_times
-                ), patch.object(aws.time, "monotonic_ns", side_effect=[1_000_000_000, 2_000_000_000]), patch.object(aws.time, "sleep"):
+                ), patch.object(aws.time, "monotonic_ns", side_effect=[1_000_000_000, 2_000_000_000]), patch.object(aws.time, "sleep"), patch.object(
+                    aws.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        ["ethtool"], 0, "NIC statistics:\n     bw_out_allowance_exceeded: 7\n     tx_queue_0_packets: 9\n", ""),
+                ) as ethtool:
                     exec(compile(aws.RESOURCE_SCRIPT, "<resource sampler>", "exec"), {})
+                self.assertEqual(ethtool.call_args.args[0], ["ethtool", "-S", "eth0"])
                 rows = list(csv.DictReader(io.StringIO(output.getvalue())))
                 self.assertEqual([int(row["unix_ns"]) for row in rows], wall_times)
                 self.assertEqual(rows[0]["process_cpu_percent"], "")
                 self.assertEqual(float(rows[1]["process_cpu_percent"]), 100.0)
+                self.assertEqual(rows[1]["bw_out_allowance_exceeded"], "7")
+                self.assertEqual(rows[1]["bw_in_allowance_exceeded"], "")
+
+    def test_ena_sampler_preserves_missing_fields_and_failed_queries(self):
+        namespace = {}
+        with patch.object(sys, "argv", ["sampler", "1"]), patch.object(sys, "stdout", io.StringIO()):
+            exec(compile(aws.RESOURCE_SCRIPT.split("previous = None", 1)[0], "<resource sampler>", "exec"), namespace)
+        keys = namespace["ENA_COUNTERS"]
+        def reply(counters, returncode=0):
+            return subprocess.CompletedProcess(["ethtool"], returncode,
+                                               "\n".join(f"{key}: {value}" for key, value in counters.items()), "")
+        complete = dict.fromkeys(keys, 0)
+        partial = {"bw_out_allowance_exceeded": 7}
+        blank = [""] * len(keys)
+        for replies, expected in [
+            ([reply(partial)], ["", 7, "", "", ""]),
+            ([reply(complete)], [0] * len(keys)),
+            ([reply({"tx_queue_0_packets": 9})], blank),
+            ([reply(complete), reply(partial)], ["", 7, "", "", ""]),
+            ([reply(dict.fromkeys(keys, 2)), reply(dict.fromkeys(keys, 3))], [5] * len(keys)),
+            ([reply(partial), reply({}, 1)], blank),
+            ([OSError("ethtool unavailable")], blank),
+            ([subprocess.TimeoutExpired(["ethtool"], 2)], blank),
+        ]:
+            with self.subTest(replies=replies), patch.object(aws.subprocess, "run", side_effect=replies):
+                self.assertEqual(namespace["ena_counters"]([f"eth{i}" for i in range(len(replies))]), expected)
+
+    def test_remote_run_preserves_matrix_order_regardless_of_seed(self):
+        expected = [
+            (size, repeat, protocol)
+            for repeat in range(1, 6)
+            for size in (100, 500, 1000)
+            for protocol in ("guppy", "goldfish")
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for seed in ("first", "second"):
+                with self.subTest(seed=seed), patch.object(aws, "load_hosts", return_value=hosts()), patch.object(
+                    aws.platform, "system", return_value="Linux"
+                ), patch.object(perf, "performance_binary", return_value=root / "node"), patch.object(
+                    perf, "validate_manifests"
+                ), patch.object(aws, "SSH"), patch.object(aws, "execute_schedule") as execute:
+                    args = argparse.Namespace(hosts=root / "hosts.json", results=root / seed)
+                    aws.run(args, ["--seed", seed, "--repeats", "5"])
+                    self.assertEqual(execute.call_args.args[-1], expected)
+                    metadata = read_json(args.results / "metadata.json")
+                    self.assertEqual(metadata["schedule"], [list(case) for case in expected])
+                    self.assertEqual(metadata["status"], "COMPLETE")
 
     def test_remote_run_respects_one_protocol_and_preserves_failed_series(self):
         with tempfile.TemporaryDirectory() as temporary:

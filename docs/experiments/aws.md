@@ -1,6 +1,7 @@
 # AWS performance experiment
 
-Five validators and one separate controller share a subnet/AZ in `us-west-2`.
+Five validators and one separate controller share a subnet/AZ and the
+`guppy-cluster` Cluster Placement Group in `us-west-2`.
 Use On-Demand `m5.xlarge`, an official Ubuntu 24.04 x86_64 AMI, and 30 GiB gp3
 roots (3,000 IOPS, 125 MiB/s). Node 1 receives load; peer/API traffic uses private
 IPv4. The controller is outside the committee. Performance mode uses
@@ -22,6 +23,20 @@ SSH key pair, and a security group used only by this fleet:
 Ensure quota for 24 Standard On-Demand vCPUs. First connections record host keys
 with `accept-new`; changed keys are rejected. Peer transport uses mTLS. The
 operator's private key and AWS credentials stay on the management machine.
+
+Create the placement group once before `create` or `experiment`, using the same
+AWS profile as the experiment:
+
+```bash
+aws ec2 create-placement-group --region us-west-2 \
+  --group-name guppy-cluster --strategy cluster
+```
+
+The script launches all n+1 instances together into this existing group and
+records its name in `hosts.json`. It does not create/delete the group or move
+existing instances. Use a fresh output directory for this launch configuration;
+saved launch requests are immutable. A capacity failure is reported without
+falling back to instances outside the group.
 
 ```bash
 python3 -m venv out/aws-tools
@@ -59,12 +74,21 @@ Outputs under `out/aws-study` are `build/`, `fleet/`, `job.json`, `results.tar.g
 and `results/`. To compile separately and reuse the build, run
 `build --output out/aws-build`, then supply `--build-dir out/aws-build` to
 `experiment`. The latter works from Windows too; without it, use Linux.
-Builds use locked/offline release commands and keep compiler logs. Deployment
-uses the node binary directly; Python generates and signs the load.
+Builds use locked/offline `aws-performance` commands and keep compiler logs.
+This profile inherits release optimization, enables fat LTO, and uses one codegen
+unit in both Performance and Debug builds. Use an x86_64 Linux build host whose
+native dependency instructions are compatible with the fleet. Fleet measurements
+are required before claiming a speedup. Deployment uses the node binary directly;
+Python generates and signs the load.
 The default is `--mode performance`. For diagnostics, append `--mode debug` to
 `experiment`, or compile with `build --mode debug` and pass `--mode debug` to
-`run`. Switching modes requires rebuilding and deploying the corresponding
-binary; the controller records the mode in configuration and case results.
+`run`. Both protocol presets use Δ = 2 seconds (Guppy slots: 4 seconds;
+Goldfish slots: 8 seconds). The default measurement target is 50 committed blocks
+with a 600-second deadline for each warmup or measurement phase; `--phase-timeout`
+overrides it. The deadline detects insufficient progress; it does not guarantee
+completion.
+Switching modes requires rebuilding and deploying the corresponding binary;
+the controller records the mode in configuration and case results.
 
 Before the formal run, repeat pilots at the largest block capacity with one/two
 `--load-workers`, and freeze the worker count after checking load supply. Reuse
@@ -84,14 +108,17 @@ python scripts/aws_experiment.py run \
 | Committee / declared f / declared s | 5 / 1 / 1; actual faults and sleepers are zero |
 | Block capacities / transaction size | 100, 500, 1000 / 250 bytes |
 | Pending capacity / request batch | 8 blocks / one block |
-| Warmup / measurement | 10 / 100 commits |
-| Startup / phase deadline | 120 / 1,200 seconds |
+| Warmup / measurement | 10 / 50 commits |
+| Protocol Δ / Guppy slot / Goldfish slot | 2 / 4 / 8 seconds |
+| Startup / phase deadline | 120 / 600 seconds |
 | Validator execution/runtime workers | 3 / 2 per machine |
 
-The 30 cases run in a saved seeded random order. Protocol timing, confirmation
-and lottery parameters come from protocol-owned presets. `--block-sizes` and
-other measurement options use the shared benchmark parser; remote public/P2P
-ports are actual listeners, without local node-ID offsets. Use `--help` for
+Cases run in repeat → block capacity → protocol order, preserving the
+configured capacity and protocol order and saving it in metadata. Protocol
+timing, confirmation and lottery parameters come from protocol-owned presets.
+Local and AWS runs share the `--block-sizes` list and its default
+`100 500 1000`. Other measurement options use the shared benchmark parser;
+remote public/P2P ports are actual listeners, without local node-ID offsets. Use `--help` for
 individual `build`, `create`, `deploy`, `refresh`, `run` and `terminate` commands.
 
 ## Reconnect and collect
@@ -136,7 +163,9 @@ measured heights. Missing data or conflicting block IDs invalidate a case.
 Resident pending transaction counts are diagnostic and do not establish
 executable supply relative to a proposal's parent.
 Report individual repeats plus mean/standard deviation; blocks in one run are
-not independent repeats, and p99 from 100 blocks is coarse.
+not independent repeats. With 50 measured blocks, 98% full blocks allows one
+partial block and p99 is effectively the maximum; pass `--measure-blocks 100`
+(and a longer `--phase-timeout`) when tail latency is a reported result.
 
 Timing files are generated automatically per case/node from protocol presets
 and a current timestamp. These are declarations, not measured AWS delay/clock
@@ -149,7 +178,12 @@ Results contain metadata, the schedule, summary/aggregate/blocks/timeline CSVs,
 and per-case samples, chain agreement, readiness, service states, console logs
 and resource CSVs. Resource data includes process/host CPU, RSS and network
 counters; CPU percentages use local monotonic elapsed time and can exceed 100%
-for a process using several vCPUs. UTC labels do not establish cross-node timing.
+for a process using several vCPUs. Each sample also records the cumulative ENA
+`bw_in/bw_out/pps/conntrack/linklocal_allowance_exceeded` counters from
+`ethtool -S`; a nonzero increase during a case means AWS shaped that instance's
+network traffic. Missing counters and failed queries remain blank; zero means
+the counter was read and its value was zero. UTC labels do not establish
+cross-node timing.
 
 The Linux controller reuses SSH connections, batches each node's launch and
 cleanup, and exports all retained samples before stopping any validator.
@@ -171,8 +205,22 @@ python scripts/aws_experiment.py refresh \
 ```
 
 A partial deployment keeps per-host `deployment-*.json` diagnostics and the fleet.
-Inspect it before cleanup; deployment directories are exclusive and never
-replaced. The combined command does not resume preparation automatically.
+After fixing the failure, repeat the same `experiment` command with the same
+`--output` and measurement arguments. It reuses the built binary and recorded
+instances, refreshes their addresses, verifies and skips READY hosts, and continues
+unfinished installations in directories marked by the script. Existing unmarked
+directories are rejected and ledger data is preserved. Controller setup reuses its
+SSH identity and does not duplicate authorized keys. The saved deployment plan
+rejects changes to the binary, instance set or remote directory; the experiment
+plan rejects changes to measurement parameters.
+
+If `job.json` already exists, `experiment` never submits another job: an attached
+invocation waits and collects, while `--detach` reports status. UNKNOWN submission
+outcomes require inspection; failed experiments retain diagnostics and are not
+automatically rerun. Already collected results are preserved. Host-key conflicts
+still require identity verification and correction on the SSH client before retrying.
+Standalone `deploy` retains its exclusive-directory behavior. For a new experiment
+or different parameters, use a fresh output directory.
 
 For detached, failed or separately managed runs, check downloaded results and
 explicitly terminate the recorded instances:
