@@ -9,7 +9,10 @@ use types::{MessageId, ProtocolMessage};
 /// Keep each cache private to one immutable codec/domain; clones share entries.
 /// The verifier must check all message bytes and must not depend on engine state.
 #[derive(Clone, Debug)]
-pub struct MessageVerificationCache<T>(Arc<Mutex<Entries<T>>>);
+pub struct MessageVerificationCache<T>(
+    Arc<Mutex<Entries<T>>>,
+    crypto::VerificationFlights<MessageId>,
+);
 
 #[derive(Debug)]
 struct Entries<T> {
@@ -22,11 +25,14 @@ impl<T: Clone> MessageVerificationCache<T> {
     /// Retains at most `capacity` messages, with a minimum capacity of one.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
-        Self(Arc::new(Mutex::new(Entries {
-            capacity: capacity.max(1),
-            messages: BTreeMap::new(),
-            order: VecDeque::new(),
-        })))
+        Self(
+            Arc::new(Mutex::new(Entries {
+                capacity: capacity.max(1),
+                messages: BTreeMap::new(),
+                order: VecDeque::new(),
+            })),
+            crypto::VerificationFlights::new(capacity.max(1)),
+        )
     }
 
     /// Reuses only a byte-identical message; verifies misses outside the lock.
@@ -41,7 +47,14 @@ impl<T: Clone> MessageVerificationCache<T> {
     ) -> Result<T, E> {
         if let Ok(entries) = self.0.lock()
             && let Some((cached, value)) = entries.messages.get(&message.message_id)
-            && cached == message
+            && same_message(cached, message)
+        {
+            return Ok(value.clone());
+        }
+        let _flight = self.1.acquire(message.message_id);
+        if let Ok(entries) = self.0.lock()
+            && let Some((cached, value)) = entries.messages.get(&message.message_id)
+            && same_message(cached, message)
         {
             return Ok(value.clone());
         }
@@ -61,6 +74,13 @@ impl<T: Clone> MessageVerificationCache<T> {
         }
         Ok(value)
     }
+}
+
+fn same_message(a: &ProtocolMessage, b: &ProtocolMessage) -> bool {
+    a.message_id == b.message_id
+        && a.core == b.core
+        && a.auth_tag == b.auth_tag
+        && (Arc::ptr_eq(&a.payload_borsh, &b.payload_borsh) || a.payload_borsh == b.payload_borsh)
 }
 
 #[cfg(test)]

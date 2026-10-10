@@ -15,7 +15,7 @@ type StatementKey = (NodeId, Hash32, ThresholdSignature);
 /// Eviction and lock poisoning cause revalidation, never rejection. Mutable
 /// application validity and protocol eligibility must not be cached here.
 #[derive(Clone, Debug)]
-pub struct VerifiedStatementCache(Arc<Mutex<Cache>>);
+pub struct VerifiedStatementCache(Arc<Mutex<Cache>>, crate::VerificationFlights<StatementKey>);
 
 #[derive(Debug)]
 struct Cache {
@@ -27,11 +27,14 @@ struct Cache {
 impl VerifiedStatementCache {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
-        Self(Arc::new(Mutex::new(Cache {
-            capacity,
-            entries: BTreeSet::new(),
-            order: VecDeque::new(),
-        })))
+        Self(
+            Arc::new(Mutex::new(Cache {
+                capacity,
+                entries: BTreeSet::new(),
+                order: VecDeque::new(),
+            })),
+            crate::VerificationFlights::new(capacity),
+        )
     }
 
     pub fn verify<E>(
@@ -49,7 +52,15 @@ impl VerifiedStatementCache {
         {
             return Ok(());
         }
-        // Pairings run outside the lock; concurrent misses may verify separately.
+        let _flight = self.1.acquire(key);
+        if self
+            .0
+            .lock()
+            .is_ok_and(|cache| cache.entries.contains(&key))
+        {
+            return Ok(());
+        }
+        // Different statements verify concurrently outside the cache lock.
         verify()?;
         if let Ok(mut cache) = self.0.lock()
             && cache.capacity != 0
@@ -71,6 +82,47 @@ impl VerifiedStatementCache {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn concurrent_duplicates_share_one_verification_and_distinct_keys_do_not_serialize() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let cache = VerifiedStatementCache::new(64);
+        let calls = AtomicUsize::new(0);
+        let start = Barrier::new(32);
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                scope.spawn(|| {
+                    start.wait();
+                    cache
+                        .verify(NodeId(1), Hash32([2; 32]), [3; 96], || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let independent = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for sender in [NodeId(2), NodeId(3)] {
+                let cache = &cache;
+                let independent = &independent;
+                scope.spawn(move || {
+                    cache
+                        .verify(sender, Hash32([2; 32]), [3; 96], || {
+                            independent.wait();
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap();
+                });
+            }
+        });
+    }
 
     #[test]
     fn exact_successes_are_shared_but_failures_and_changed_inputs_are_reverified() {

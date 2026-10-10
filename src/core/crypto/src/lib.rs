@@ -10,6 +10,7 @@ pub mod signature;
 pub mod state_root;
 pub mod threshold;
 pub mod verification_cache;
+pub mod verification_flights;
 
 pub use hash::*;
 pub use pairwise::*;
@@ -19,6 +20,7 @@ pub use signature::*;
 pub use state_root::*;
 pub use threshold::*;
 pub use verification_cache::*;
+pub use verification_flights::*;
 
 use thiserror::Error;
 

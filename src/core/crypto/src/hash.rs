@@ -17,6 +17,32 @@ use types::{
 
 pub const HASH_PREFIX: &[u8; 6] = b"GUPPY\0";
 
+/// The payload digest bound to these exact immutable bytes, never a peer claim.
+#[derive(Clone, Copy, Debug)]
+pub struct HashedProtocolPayload<'a> {
+    bytes: &'a [u8],
+    hash: Hash32,
+}
+
+impl<'a> HashedProtocolPayload<'a> {
+    pub fn new(bytes: &'a [u8]) -> Result<Self, CryptoError> {
+        Ok(Self {
+            bytes,
+            hash: payload_hash(bytes)?,
+        })
+    }
+
+    #[must_use]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    #[must_use]
+    pub const fn hash(&self) -> Hash32 {
+        self.hash
+    }
+}
+
 pub fn domain_hash(domain: &str, canonical_bytes: &[u8]) -> Result<Hash32, CryptoError> {
     let mut context = domain_hash_context(domain, canonical_bytes.len())?;
     context.update(canonical_bytes);
