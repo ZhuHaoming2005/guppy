@@ -40,7 +40,7 @@ except ImportError as error:  # pragma: no cover - host setup failure.
 
 from common.artifact_io import (
     read_csv,
-    read_json,
+    write_csv,
     write_json,
     write_text,
 )
@@ -205,10 +205,6 @@ def transaction_batch_size(block_size: int, configured: int | None) -> int:
     raise AssertionError("positive block size has no transaction batch divisor")
 
 
-def executable_name(name: str) -> str:
-    return f"{name}.exe" if os.name == "nt" else name
-
-
 def run_checked(arguments: list[str], cwd: Path = ROOT) -> str:
     completed = subprocess.run(
         arguments,
@@ -231,7 +227,7 @@ MODE_FEATURES = {"performance": "performance", "debug": "benchmark"}
 
 
 def performance_binary(skip_build: bool, requested: Path | None, *, mode: str = "performance") -> Path:
-    binary = (requested or RELEASE / executable_name("guppy-node")).resolve()
+    binary = (requested or RELEASE / setup.binary_name("guppy-node")).resolve()
     if not skip_build:
         run_checked(
             [
@@ -254,13 +250,6 @@ def performance_binary(skip_build: bool, requested: Path | None, *, mode: str = 
             or "/performance/samples" not in help_text):
         raise BenchmarkError(f"{binary} lacks --{mode} benchmark support; rebuild with --features {MODE_FEATURES[mode]}")
     return binary
-
-
-def validate_manifests() -> None:
-    for name, definition in PROTOCOLS.items():
-        manifest = read_json(ROOT / "manifests" / f"{name}.json")
-        if manifest["protocol_id"] != definition.protocol_id:
-            raise BenchmarkError(f"protocol metadata drift for {name}")
 
 
 @dataclass(frozen=True)
@@ -1284,6 +1273,18 @@ def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def write_results(
+    output: Path,
+    summaries: list[dict[str, Any]],
+    blocks: list[dict[str, Any]],
+    timeline: list[dict[str, Any]],
+) -> None:
+    write_csv(output / "summary.csv", summaries)
+    write_csv(output / "aggregate.csv", aggregate(summaries))
+    write_csv(output / "blocks.csv", blocks)
+    write_csv(output / "timeline.csv", timeline)
+
+
 def git_metadata() -> dict[str, Any]:
     try:
         status = run_checked(["git", "status", "--short"])
@@ -1309,7 +1310,7 @@ def parse_args(
     parser.add_argument("--block-sizes", type=int, nargs="+", default=[100, 500, 1000],
                         help="block transaction capacities in the supplied order (default: 100 500 1000)")
     parser.add_argument("--transaction-bytes", type=int, default=DEFAULT_TRANSACTION_BYTES)
-    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--warmup-blocks", type=int, default=10)
     parser.add_argument("--measure-blocks", type=int, default=DEFAULT_PHASE_BLOCKS)
     parser.add_argument("--phase-timeout", type=float, default=600.0,

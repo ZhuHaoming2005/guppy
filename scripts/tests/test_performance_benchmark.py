@@ -14,7 +14,6 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
 from common import performance as benchmark
-from common.artifact_io import write_csv
 import performance_benchmark as runner
 
 
@@ -359,7 +358,7 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                     self.assertEqual(call.args, (payload, 1000))
                 client.close.assert_called_once()
 
-    def test_resume_loads_only_valid_completed_cases(self) -> None:
+    def test_written_results_resume_only_valid_completed_cases(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
             valid = {
@@ -369,15 +368,17 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                 "block_size": 200,
                 "repeat": 1,
                 "valid": True,
+                "mode": "PERFORMANCE",
+                "throughput_tps": 100,
+                "latency_mean_ms": 10,
+                "latency_boundary": "slot-start",
+                "latency_end_boundary": "commit-return",
             }
             invalid = valid | {"repeat": 2, "valid": False}
-            write_csv(output / "summary.csv", [valid, invalid])
-            write_csv(
-                output / "blocks.csv",
+            benchmark.write_results(
+                output,
+                [valid, invalid],
                 [valid | {"block_id": "a"}, invalid | {"block_id": "b"}],
-            )
-            write_csv(
-                output / "timeline.csv",
                 [
                     {
                         "protocol": "guppy",
@@ -388,6 +389,9 @@ class PerformanceBenchmarkTests(unittest.TestCase):
                     for repeat in (1, 2)
                 ],
             )
+            aggregate = benchmark.read_csv(output / "aggregate.csv")
+            self.assertEqual(len(aggregate), 1)
+            self.assertEqual(aggregate[0]["repeats"], "1")
             summaries, blocks, timeline, completed = benchmark.completed_results(output)
             self.assertEqual(len(summaries), 1)
             self.assertEqual(len(blocks), 1)
@@ -396,11 +400,15 @@ class PerformanceBenchmarkTests(unittest.TestCase):
 
     def test_retry_and_resume_cli_defaults(self) -> None:
         args = benchmark.parse_args([])
+        self.assertEqual(args.repeats, 1)
         self.assertEqual(args.case_retries, 2)
         self.assertIsNone(args.resume)
-        resumed = benchmark.parse_args(["--resume", "out/run", "--case-retries", "3"])
+        resumed = benchmark.parse_args([
+            "--resume", "out/run", "--case-retries", "3", "--repeats", "3",
+        ])
         self.assertEqual(resumed.resume, Path("out/run"))
         self.assertEqual(resumed.case_retries, 3)
+        self.assertEqual(resumed.repeats, 3)
 
     def test_resume_requires_matching_derived_configuration_and_binary(self) -> None:
         args = benchmark.parse_args([

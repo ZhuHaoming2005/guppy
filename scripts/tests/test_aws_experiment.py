@@ -1,6 +1,7 @@
 import argparse
 import csv
 import errno
+import hashlib
 import io
 import os
 import shutil
@@ -64,6 +65,7 @@ class AWSExperimentTests(unittest.TestCase):
         benchmark, protocols, sizes = aws.parse_remote_benchmark(remaining, args.nodes)
         self.assertEqual(protocols, ["guppy", "goldfish"])
         self.assertEqual(sizes, [100, 500, 1000])
+        self.assertEqual(benchmark.repeats, 1)
         self.assertEqual((benchmark.warmup_blocks, benchmark.measure_blocks), (10, 50))
         self.assertEqual((benchmark.startup_timeout, benchmark.phase_timeout), (120, 600))
         self.assertEqual(benchmark.pending_blocks, 8)
@@ -71,12 +73,13 @@ class AWSExperimentTests(unittest.TestCase):
         benchmark, protocols, sizes = aws.parse_remote_benchmark([
             "--protocol", "guppy", "--block-sizes", "400", "200",
             "--measure-blocks", "20", "--pending-blocks", "6",
-            "--phase-timeout", "900",
+            "--phase-timeout", "900", "--repeats", "2",
         ], 5)
         self.assertEqual(protocols, ["guppy"])
         self.assertEqual(sizes, [400, 200])
         self.assertEqual(benchmark.measure_blocks, 20)
         self.assertEqual(benchmark.phase_timeout, 900)
+        self.assertEqual(benchmark.repeats, 2)
         self.assertEqual(benchmark.pending_blocks, 6)
 
     def test_management_run_collects_results_and_preserves_remote_failures(self):
@@ -319,7 +322,7 @@ class AWSExperimentTests(unittest.TestCase):
             ready = fleet["nodes"][0]
             write_json(root / "deployment-node-1.json", {"status": "READY", "host": ready})
             ssh = Mock()
-            ssh.run.return_value = aws.hashlib.sha256(b"node").hexdigest() + "  binary\n"
+            ssh.run.return_value = hashlib.sha256(b"node").hexdigest() + "  binary\n"
             args = argparse.Namespace(hosts=root / "hosts.json", ssh_key=root / "key",
                                       node_binary=root / "node", resume=True)
             with patch.object(aws, "SSH", return_value=ssh), patch.object(
@@ -1086,7 +1089,7 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
                 with self.subTest(seed=seed), patch.object(aws, "load_hosts", return_value=hosts()), patch.object(
                     aws.platform, "system", return_value="Linux"
                 ), patch.object(perf, "performance_binary", return_value=root / "node"), patch.object(
-                    perf, "validate_manifests"
+                    aws, "validate_manifests"
                 ), patch.object(aws, "SSH"), patch.object(aws, "execute_schedule") as execute:
                     args = argparse.Namespace(hosts=root / "hosts.json", results=root / seed)
                     aws.run(args, ["--seed", seed, "--repeats", "5"])
@@ -1108,7 +1111,7 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
                 aws.subprocess, "check_output", return_value=fleet["controller"]["private_ip"]
             ), patch.object(perf, "ROOT", root), patch.object(
                 perf, "performance_binary", return_value=root / "node"
-            ), patch.object(perf, "validate_manifests"), patch.object(perf, "validate_compiled_presets") as presets, patch.object(
+            ), patch.object(aws, "validate_manifests"), patch.object(perf, "validate_compiled_presets") as presets, patch.object(
                 aws, "command", side_effect=AssertionError("unexpected environment inventory")
             ), patch.object(perf, "run_case", side_effect=RuntimeError("case failed")) as case:
                 with self.assertRaisesRegex(RuntimeError, "case failed"):

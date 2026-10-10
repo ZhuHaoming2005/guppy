@@ -9,14 +9,15 @@ import sys
 from datetime import datetime, timezone
 
 from common import performance as perf
-from common.artifact_io import file_sha256, write_csv, write_json
+from common.artifact_io import file_sha256, read_json, write_json
+from common.protocol_definitions import validate_manifests
 
 
 def main(arguments: list[str] | None = None) -> int:
     args = perf.parse_args(arguments)
     protocols, sizes = perf.validate_args(args)
     configuration = perf.benchmark_configuration(args, protocols, sizes)
-    perf.validate_manifests()
+    validate_manifests(perf.ROOT, perf.BenchmarkError)
     binary = perf.performance_binary(args.skip_build, args.node_binary, mode=args.mode)
     binary_sha256 = file_sha256(binary)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -26,7 +27,7 @@ def main(arguments: list[str] | None = None) -> int:
         if not metadata_path.is_file():
             raise perf.BenchmarkError(f"resume metadata is missing: {metadata_path}")
         try:
-            metadata = perf.read_json(metadata_path)
+            metadata = read_json(metadata_path)
         except (OSError, ValueError) as error:
             raise perf.BenchmarkError(f"cannot read resume metadata: {error}") from error
         perf.validate_resume(metadata, args, protocols, sizes, binary_sha256)
@@ -106,10 +107,7 @@ def main(arguments: list[str] | None = None) -> int:
                     blocks += case_blocks
                     timeline += case_timeline
                     completed.add(key)
-                    write_csv(output / "summary.csv", summaries)
-                    write_csv(output / "aggregate.csv", perf.aggregate(summaries))
-                    write_csv(output / "blocks.csv", blocks)
-                    write_csv(output / "timeline.csv", timeline)
+                    perf.write_results(output, summaries, blocks, timeline)
                     print(
                         f"  throughput={summary['throughput_tps']:.2f} tx/s "
                         f"latency_mean={summary['latency_mean_ms']:.2f} ms "

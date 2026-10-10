@@ -46,6 +46,30 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown"):
             protocols._parameter({"source": "faults", "expression": "unused"}, {"faults": 1})
 
+    def test_manifest_validation_rechecks_identity_and_preserves_read_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "manifests").mkdir()
+            for name, definition in protocols.PROTOCOLS.items():
+                (root / "manifests" / f"{name}.json").write_text(
+                    json.dumps({"protocol_id": definition.protocol_id}), encoding="utf-8",
+                )
+            protocols.validate_manifests(root, RuntimeError)
+            path = root / "manifests/guppy.json"
+            for protocol_id in (99, "7"):
+                with self.subTest(protocol_id=protocol_id):
+                    path.write_text(json.dumps({"protocol_id": protocol_id}), encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, "metadata drift for guppy"):
+                        protocols.validate_manifests(root, RuntimeError)
+            path.write_text("{", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Cannot read protocol manifest") as failure:
+                protocols.validate_manifests(root, RuntimeError)
+            self.assertIsInstance(failure.exception.__cause__, json.JSONDecodeError)
+            path.unlink()
+            with self.assertRaisesRegex(RuntimeError, "Cannot read protocol manifest") as failure:
+                protocols.validate_manifests(root, RuntimeError)
+            self.assertIsInstance(failure.exception.__cause__, FileNotFoundError)
+
     def test_guppy_presets_bind_committee_quorum_and_timing(self) -> None:
         definition = protocols.PROTOCOLS["guppy"]
         self.assertEqual((definition.protocol_id, definition.node_count), (7, 4))

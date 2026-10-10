@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from common.artifact_io import read_json, write_json
-from common.experiment_setup import local_worker_budget
+from common.experiment_setup import binary_name, local_worker_budget
 from common.process_identity import stop_record
 
 PROCESS_STOP_TIMEOUT_SECONDS = 10
@@ -76,9 +76,8 @@ def ensure_release_binaries(
     error_type: type[Exception],
 ) -> None:
     release_root = repository_root / "target" / "release"
-    suffix = ".exe" if os.name == "nt" else ""
-    node = release_root / f"guppy-node{suffix}"
-    client = release_root / f"guppy-client{suffix}"
+    node = release_root / binary_name("guppy-node")
+    client = release_root / binary_name("guppy-client")
     if not skip_build:
         run_command(
             [

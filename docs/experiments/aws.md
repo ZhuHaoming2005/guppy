@@ -104,7 +104,7 @@ python scripts/aws_experiment.py run \
 
 | Formal default | Value |
 |---|---|
-| Protocols / repeats | Guppy and Goldfish / three repeats |
+| Protocols / repeats | Guppy and Goldfish / one repeat |
 | Committee / declared f / declared s | 5 / 1 / 1; actual faults and sleepers are zero |
 | Block capacities / transaction size | 100, 500, 1000 / 250 bytes |
 | Pending capacity / request batch | 8 blocks / one block |

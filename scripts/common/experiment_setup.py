@@ -40,21 +40,6 @@ def protocol_timing_report(definition) -> dict[str, int] | None:
     }
 
 
-def initial_accounts(
-    accounts: dict[int, dict[str, Any]],
-    account_ids: tuple[int, ...],
-    balance: Callable[[int], int],
-) -> list[dict[str, str]]:
-    return [
-        {
-            "address": str(accounts[account_id]["address"]),
-            "balance": str(balance(account_id)),
-            "next_nonce": "0",
-        }
-        for account_id in account_ids
-    ]
-
-
 def binary_name(base: str) -> str:
     return f"{base}.exe" if os.name == "nt" else base
 

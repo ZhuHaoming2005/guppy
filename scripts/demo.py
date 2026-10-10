@@ -33,6 +33,7 @@ from common.protocol_definitions import (
     ProtocolDefinition,
     protocol_parameters,
     validate_compiled_presets,
+    validate_manifests,
 )
 from common.tls_material import write_ephemeral_tls_material
 from common.process_identity import capture_owned_identity
@@ -416,27 +417,10 @@ def choose_protocol(default: str = "guppy") -> str:
         raise DemoError("Invalid protocol selection") from error
 
 
-def validate_protocol_definitions() -> None:
-    """Reject demo metadata that has drifted from the frozen protocol manifests."""
-    for name, definition in PROTOCOLS.items():
-        path = REPOSITORY_ROOT / "manifests" / f"{name}.json"
-        try:
-            manifest = read_json(path)
-        except (OSError, json.JSONDecodeError) as error:
-            raise DemoError(f"Cannot read protocol manifest {path}: {error}") from error
-        expected = int(manifest["protocol_id"])
-        configured = definition.protocol_id
-        if configured != expected:
-            raise DemoError(
-                f"Demo protocol {name} does not match {path.name}: "
-                f"configured={configured}, manifest={expected}"
-            )
-
-
 def prepare_run(
     skip_build: bool, force: bool, defaults: bool, requested_protocol: str = "guppy"
 ) -> None:
-    validate_protocol_definitions()
+    validate_manifests(REPOSITORY_ROOT, DemoError)
     protocol_name = requested_protocol
     definition = PROTOCOLS[protocol_name]
     node_count = definition.node_count
@@ -666,15 +650,6 @@ def query_reachable_node_statuses(
     if not reachable:
         raise DemoError("No configured node is reachable: " + "; ".join(errors))
     return reachable
-
-
-def query_all_node_statuses(print_results: bool = True) -> list[dict[str, Any]]:
-    return [
-        status
-        for _, _, status in query_reachable_node_statuses(
-            print_results=print_results
-        )
-    ]
 
 
 def query_account_context(
@@ -950,7 +925,7 @@ def client_interactive(allow_stop_nodes: bool = True) -> None:
             elif choice == "5":
                 query_transaction()
             elif choice == "6":
-                query_all_node_statuses()
+                query_reachable_node_statuses()
             elif choice == "0":
                 if allow_stop_nodes and ask_yes_no(
                     "Stop validator nodes before exiting?", False
@@ -1045,7 +1020,7 @@ def main() -> int:
                     "--client-only cannot be combined with --prepare-only or --launch"
                 )
             prepare_client_only(arguments.node, arguments.trusted_genesis)
-            query_all_node_statuses()
+            query_reachable_node_statuses()
             client_interactive(allow_stop_nodes=False)
             return 0
         if arguments.node or arguments.trusted_genesis is not None:

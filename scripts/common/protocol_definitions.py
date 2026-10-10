@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from common.artifact_io import read_json
+
 ROOT = Path(__file__).resolve().parents[2]
 
 @dataclass(frozen=True)
@@ -48,8 +50,8 @@ def discover_protocols(root: Path = ROOT) -> dict[str, ProtocolDefinition]:
         path = directory / "experiment.json"
         if not path.is_file():
             continue
-        preset = json.loads(path.read_text(encoding="utf-8"))
-        manifest = json.loads((root / "manifests" / f"{directory.name}.json").read_text(encoding="utf-8"))
+        preset = read_json(path)
+        manifest = read_json(root / "manifests" / f"{directory.name}.json")
         if preset["name"] != directory.name or preset["protocol_id"] != manifest["protocol_id"]:
             raise ValueError(f"experiment identity differs from manifest: {path}")
         definitions.append(ProtocolDefinition(
@@ -67,6 +69,18 @@ def discover_protocols(root: Path = ROOT) -> dict[str, ProtocolDefinition]:
 
 
 PROTOCOLS = discover_protocols()
+
+
+def validate_manifests(root: Path, error_type: type[Exception]) -> None:
+    """Recheck frozen identities before preparing an experiment."""
+    for name, definition in PROTOCOLS.items():
+        path = root / "manifests" / f"{name}.json"
+        try:
+            manifest = read_json(path)
+        except (OSError, json.JSONDecodeError) as error:
+            raise error_type(f"Cannot read protocol manifest {path}: {error}") from error
+        if manifest["protocol_id"] != definition.protocol_id:
+            raise error_type(f"protocol metadata drift for {name}: {path}")
 
 
 def _parameter(specification: Any, inputs: dict[str, Any]) -> Any:
