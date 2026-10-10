@@ -524,26 +524,73 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
             self.assertNotIn("Cargo.lock", files)
             self.assertTrue(controller.is_file() and validator.is_file())
 
-    def test_ssh_ready_probe_has_at_most_two_retries(self):
-        for failures in range(4):
-            with self.subTest(failures=failures):
-                ssh = aws.SSH(Path("login-key"))
-                error = perf.BenchmarkError("banner exchange timed out")
-                with patch.object(ssh, "run", side_effect=[error] * failures + [""]) as run, patch.object(
-                    aws.time, "sleep"
-                ) as sleep, patch.object(aws.sys, "stderr", new=io.StringIO()):
-                    if failures == 3:
+    def test_all_ssh_entrypoints_share_bounded_connection_attempts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "archive.tar.gz"
+            archive.write_bytes(b"archive")
+            for private in (False, True):
+                ssh = aws.SSH(root / "key", private=private)
+                host = hosts()["controller"]
+                operations = {
+                    "run": lambda: ssh.run(host, ["true"]),
+                    "script": lambda: ssh.script(host, "exit 0\n"),
+                    "upload": lambda: ssh.upload(host, archive, "/remote"),
+                    "download": lambda: ssh.download(host, "/remote/archive", root / "download"),
+                    "probe": lambda: ssh.wait_ready(host),
+                }
+                for name, operation in operations.items():
+                    with self.subTest(private=private, operation=name), patch.object(
+                        aws, "command", return_value=""
+                    ) as execute:
+                        operation()
+                        execute.assert_called_once()
+                        argv = execute.call_args.args[0]
+                        self.assertEqual(argv.count("ConnectionAttempts=3"), 1)
+                        self.assertEqual(argv[argv.index("ConnectionAttempts=3") - 1], "-o")
+                        address = host["private_ip" if private else "public_ip"]
+                        self.assertTrue(any(value.startswith(f"ubuntu@{address}") for value in argv))
+
+    def test_ssh_operation_errors_and_unknown_outcomes_are_not_replayed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "archive.tar.gz"
+            archive.write_bytes(b"archive")
+            ssh = aws.SSH(root / "key")
+            host = hosts()["controller"]
+            operations = {
+                "script": lambda: ssh.script(host, "touch /remote/marker\n"),
+                "upload": lambda: ssh.upload(host, archive, "/remote"),
+                "download": lambda: ssh.download(host, "/remote/archive", root / "download"),
+                "probe": lambda: ssh.wait_ready(host),
+            }
+            failures = (
+                subprocess.CompletedProcess([], 7, b"", b"remote command failed"),
+                subprocess.CompletedProcess([], 255, b"", b"Connection reset by peer"),
+                subprocess.CompletedProcess([], 255, b"", b"Host key verification failed"),
+                subprocess.TimeoutExpired(["ssh"], 120),
+            )
+            for name, operation in operations.items():
+                for failure in failures:
+                    with self.subTest(operation=name, failure=failure), patch.object(
+                        aws.subprocess, "run", side_effect=failure if isinstance(failure, Exception) else None,
+                        return_value=failure,
+                    ) as execute:
                         with self.assertRaises(perf.BenchmarkError) as raised:
-                            ssh.wait_ready(hosts()["controller"])
-                        self.assertIs(raised.exception, error)
-                    else:
-                        ssh.wait_ready(hosts()["controller"])
-                    self.assertEqual(run.call_count, min(failures + 1, 3))
-                    self.assertEqual(sleep.call_count, min(failures, 2))
-                    for call in run.call_args_list:
-                        self.assertEqual(call.args, (hosts()["controller"], ["true"]))
-                    for call in sleep.call_args_list:
-                        self.assertEqual(call.args, (10,))
+                            operation()
+                        self.assertFalse(raised.exception.retryable)
+                        execute.assert_called_once()
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("ssh"), "requires local OpenSSH")
+    def test_openssh_retries_refused_loopback_connection_exactly_twice(self):
+        with tempfile.TemporaryDirectory() as temporary, socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            ssh = aws.SSH(Path(temporary) / "unused-key")
+            ssh.options += ["-v", "-F", "none", "-o", f"Port={reserved.getsockname()[1]}"]
+            with self.assertRaises(perf.BenchmarkError) as raised:
+                ssh.run({"public_ip": "127.0.0.1"}, ["true"], timeout=8)
+            self.assertEqual(str(raised.exception).count("Trying again"), 2)
+            self.assertNotIn("Connection established", str(raised.exception))
 
     def test_failed_ssh_probe_prevents_installation(self):
         ssh = Mock()

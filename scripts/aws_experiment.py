@@ -256,6 +256,8 @@ class SSH:
         self.options = [
             "-i", str(self.key), "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=60",
+            # Retry TCP connection setup, never replay a remote command or transfer.
+            "-o", "ConnectionAttempts=3",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
         ]
         if private and platform.system() == "Linux":
@@ -278,16 +280,7 @@ class SSH:
         return self.run(host, ["bash", "-se"], stdin=script.encode(), timeout=timeout)
 
     def wait_ready(self, host: dict) -> None:
-        # 只重试无副作用的探测，避免重复执行结果未知的部署命令。
-        for attempt in range(3):
-            try:
-                self.run(host, ["true"])
-                return
-            except perf.BenchmarkError:
-                if attempt == 2:
-                    raise
-                print(f"SSH {host['public_ip']} not ready; retry {attempt + 1}/2 in 10s", file=sys.stderr, flush=True)
-                time.sleep(10)
+        self.run(host, ["true"])
 
     def upload(self, host: dict, archive: Path, destination: str) -> None:
         with archive.open("rb") as source:
