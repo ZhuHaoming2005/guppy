@@ -38,14 +38,13 @@ events provide vote broadcasts and confirmations without duplicate records.
 Protocol diagnostics describe candidate turns and may repeat when admission is
 denied. Use the admitted console events and benchmark measurements for progress;
 candidate diagnostics alone do not establish finalization.
-Fatal conflicts include slot, rule, old/new
-heads and common ancestor. These diagnostics do not constitute a verified fork certificate.
+Fatal conflicts include slot, rule, old/new heads and common ancestor; they do not
+constitute a verified fork certificate.
 Proposal stage times cover capture (including owner queue/parent replay), execution
 (including blocking-pool queue), and install; validation stage times cover preparation
 (including sidecar/owner/parent waits) and execution (including blocking-pool queue),
 excluding final cache installation. Durations are local microseconds, not network bounds.
-Node file-opening errors fail startup;
-the client warns and continues with stderr when its file cannot be opened.
+Node file-opening errors fail startup; the client warns and continues with stderr.
 
 Targets follow their owning crates: `guppy_node`, `dataplane::runtime`,
 `dataplane::peers`, `runtime_host`, and `runtime_transport`. The separate
@@ -59,9 +58,9 @@ $env:GUPPY_CONSOLE_LOG = 'off,consensus_console=info,ledger_console=info'
 
 ## Writing and shutdown
 
-Outside Performance mode, the node uses separate `tracing-appender` workers for stderr and its file, each
-with a 1024-entry lossy queue. A full queue drops new records without blocking
-consensus or the other output. This bounds queued record count, not byte size;
+Outside Performance mode, separate `tracing-appender` workers for stderr and the
+node file each have a 1024-entry lossy queue. A full queue drops new records without
+blocking consensus or the other output. This bounds queued record count, not byte size;
 formatting and enqueueing still run on the caller. Drop counts are not currently
 reported by the application.
 

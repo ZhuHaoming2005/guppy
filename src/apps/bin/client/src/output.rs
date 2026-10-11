@@ -31,14 +31,11 @@ pub(super) fn acceptance_json(result: &ClientAcceptanceResult) -> Value {
 }
 
 pub(super) fn emit(value: &Value, compact: bool) -> Result<()> {
-    if !compact && let Some(text) = value.as_str() {
-        print!("{text}");
-    } else if compact {
-        println!("{}", serde_json::to_string(value)?);
+    if let Some(text) = value.as_str() {
+        emit_text(text, compact)
     } else {
-        println!("{}", serde_json::to_string_pretty(value)?);
+        emit_serializable(value, compact)
     }
-    Ok(())
 }
 
 pub(super) fn emit_serializable(value: &impl Serialize, compact: bool) -> Result<()> {
@@ -52,9 +49,9 @@ pub(super) fn emit_serializable(value: &impl Serialize, compact: bool) -> Result
 
 pub(super) fn emit_text(text: &str, compact: bool) -> Result<()> {
     if compact {
-        println!("{}", serde_json::to_string(text)?);
+        emit_serializable(&text, true)
     } else {
         print!("{text}");
+        Ok(())
     }
-    Ok(())
 }

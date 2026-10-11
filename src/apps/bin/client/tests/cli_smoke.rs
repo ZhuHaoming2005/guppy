@@ -52,11 +52,14 @@ fn client_queries_fall_back_when_log_paths_are_unavailable() {
     .expect("write test account");
 
     // A local read-only query isolates startup logging from networking.
-    let query = |base: &Path| {
-        let output = Command::new(env!("CARGO_BIN_EXE_guppy-client"))
-            .arg("--genesis")
-            .arg(base.join("genesis.borsh"))
-            .args(["--json", "account", "show", "--key"])
+    let query = |base: &Path, compact: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_guppy-client"));
+        command.arg("--genesis").arg(base.join("genesis.borsh"));
+        if compact {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["account", "show", "--key"])
             .arg(&key_path)
             .env("GUPPY_CLIENT_CONSOLE_LOG", "warn")
             .env("GUPPY_CLIENT_FILE_LOG", "warn")
@@ -66,28 +69,34 @@ fn client_queries_fall_back_when_log_paths_are_unavailable() {
         assert!(output.status.success(), "query failed: {stderr}");
         let value: Value = serde_json::from_slice(&output.stdout).expect("query JSON");
         assert_eq!(value["address"], address);
+        let expected = if compact {
+            serde_json::to_string(&value).unwrap()
+        } else {
+            serde_json::to_string_pretty(&value).unwrap()
+        };
+        assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
         stderr
     };
 
     let blocked_directory = directory.join("blocked-directory");
     fs::create_dir(&blocked_directory).expect("blocked directory fixture");
     fs::write(blocked_directory.join("logs"), b"not a directory").expect("log directory blocker");
-    let warning = query(&blocked_directory);
+    let warning = query(&blocked_directory, true);
     assert!(warning.contains("create client log directory"));
     assert!(warning.contains("continuing with stderr logging only"));
 
     let blocked_file = directory.join("blocked-file");
     fs::create_dir_all(blocked_file.join("logs/client.log")).expect("log file blocker");
-    let warning = query(&blocked_file);
+    let warning = query(&blocked_file, true);
     assert!(warning.contains("open client log file"));
     assert!(warning.contains("continuing with stderr logging only"));
 
     let writable = directory.join("writable");
-    assert_eq!(query(&writable), "");
+    assert_eq!(query(&writable, false), "");
     let log_file = writable.join("logs/client.log");
     assert!(log_file.is_file());
     fs::write(&log_file, "existing diagnostic\n").expect("existing log content");
-    assert_eq!(query(&writable), "");
+    assert_eq!(query(&writable, true), "");
     assert_eq!(
         fs::read_to_string(log_file).expect("client log"),
         "existing diagnostic\n"

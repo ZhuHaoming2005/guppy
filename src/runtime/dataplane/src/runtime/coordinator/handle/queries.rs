@@ -67,7 +67,7 @@ impl CoordinatorHandle {
                     .receipt_block
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // ponytail: one block's evidence; use a bounded LRU if historical queries churn it.
+                // shortcut: one block's evidence; use a bounded LRU if historical queries churn it.
                 *cached = None;
                 prepared.permit = this.read_cache_budget.try_acquire(charge);
                 let prepared = Arc::new(prepared);

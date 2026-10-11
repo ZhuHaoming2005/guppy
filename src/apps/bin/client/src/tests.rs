@@ -738,29 +738,54 @@ fn chain_command_keeps_the_demo_facing_shape() {
     ));
 }
 
-#[test]
-fn lifecycle_sleep_uses_one_closed_command_shape() {
-    assert!(
-        Cli::try_parse_from([
-            "guppy-client",
-            "admin",
-            "sleep",
-            "--node",
-            "http://127.0.0.1:8080",
-        ])
-        .is_ok()
-    );
-    assert!(
-        Cli::try_parse_from([
-            "guppy-client",
-            "admin",
-            "sleep",
-            "--node",
-            "http://127.0.0.1:8080",
-            "--unexpected-option",
-        ])
-        .is_err()
-    );
+#[tokio::test]
+async fn admin_commands_preserve_methods_paths_and_identity_gate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = NetworkFixture::new();
+    let client =
+        build_http_client_with_timeouts(Duration::from_secs(1), Duration::from_secs(1)).unwrap();
+    for trusted in [true, false] {
+        let mut identity = fixture.identity_response(1);
+        if !trusted {
+            identity["genesis_hash"] = json!(hex::encode([0xff; 32]));
+        }
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&requests);
+        let server = spawn_router(
+            Router::new()
+                .route("/node", get(move || async move { Json(identity) }))
+                .fallback(move |method: Method, uri: axum::http::Uri| {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    async move { Json(json!({"method": method.as_str(), "path": uri.path()})) }
+                }),
+        )
+        .await;
+        for (name, method, path) in [
+            ("status", "GET", "/admin/lifecycle"),
+            ("sleep", "POST", "/admin/lifecycle/sleep"),
+            ("wake", "POST", "/admin/lifecycle/wake"),
+            ("shutdown", "POST", "/admin/shutdown"),
+        ] {
+            let arguments = ["guppy-client", "admin", name, "--node", &server.endpoint];
+            let Command::Admin { command } = Cli::try_parse_from(arguments).unwrap().command else {
+                panic!("expected admin command");
+            };
+            assert!(
+                Cli::try_parse_from(arguments.into_iter().chain(["--unexpected-option"])).is_err()
+            );
+            let result = admin(command, &client, &fixture.trust).await;
+            if trusted {
+                assert_eq!(result.unwrap(), json!({"method": method, "path": path}));
+            } else {
+                assert!(result.is_err(), "{name} accepted an untrusted node");
+            }
+        }
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            if trusted { 4 } else { 0 }
+        );
+    }
 }
 
 #[test]

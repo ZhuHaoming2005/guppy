@@ -53,20 +53,12 @@ pub struct AccessSet {
 impl AccessSet {
     #[must_use]
     pub fn transfer(sender: Address32, recipient: Address32) -> Self {
-        match sender.cmp(&recipient) {
-            Ordering::Equal => Self {
-                first: sender,
-                second: None,
-            },
-            Ordering::Less => Self {
-                first: sender,
-                second: Some(recipient),
-            },
-            Ordering::Greater => Self {
-                first: recipient,
-                second: Some(sender),
-            },
-        }
+        let (first, second) = match sender.cmp(&recipient) {
+            Ordering::Equal => (sender, None),
+            Ordering::Less => (sender, Some(recipient)),
+            Ordering::Greater => (recipient, Some(sender)),
+        };
+        Self { first, second }
     }
 
     pub fn iter(self) -> impl Iterator<Item = Address32> {

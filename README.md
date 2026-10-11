@@ -50,13 +50,12 @@ python scripts/performance_benchmark.py --protocol guppy --mode debug
 Select `goldfish` for the other protocol; benchmark `--protocol all` runs both.
 Local and AWS benchmarks default to block capacities `100 500 1000`, preserving
 explicit list order. Use `--help` for committee, timing, output and workload options.
-Benchmarks default to `--mode performance`; `--mode debug` rebuilds with diagnostics.
-The selected mode and measurement endpoint are checked before case preparation and
-recorded in results. `--skip-build` requires a binary with the selected feature.
-Benchmark `--resume <output>` requires matching arguments, effective batch sizes,
-Genesis limits and node binary hash; incomplete configuration records are rejected.
-The [AWS workflow](docs/experiments/aws.md) covers fleet setup, pilot/formal runs,
-detached jobs, collection, recovery and termination using the same measurement code.
+Benchmarks default to Performance; `--mode debug` rebuilds with diagnostics.
+Case preparation checks the selected mode and measurement endpoint; results record
+the mode. `--skip-build` requires the selected feature. `--resume <output>` requires
+matching arguments, effective batch sizes, genesis limits and node binary hash;
+incomplete records are rejected. See the [AWS workflow](docs/experiments/aws.md)
+for fleet setup, runs, collection, recovery and termination.
 `--force` replaces an existing demo run directory. Keep experiment outputs separate
 from ledger data you need to preserve. Process cleanup uses Windows process handles,
 Linux pidfds, or macOS 15+ libproc audit-token signaling.
@@ -115,28 +114,3 @@ Detailed guides:
 | Goldfish rules, proposal validation and configuration | [Goldfish implementation](src/consensus/goldfish/README.md) |
 | Filters, outputs and diagnostic loss limits | [Logging](src/apps/logging/README.md) |
 | AWS commands and measurement validity | [AWS experiments](docs/experiments/aws.md) |
-
-## Verification
-
-Run the following checks from the repository root:
-
-```text
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked --offline -- -D warnings
-cargo test --workspace --all-targets --locked --offline
-cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
-cargo test --workspace --all-targets --all-features --locked --offline
-cargo check -p guppy-node --no-default-features --locked --offline
-cargo check -p consensus-registry --no-default-features --features verifier-only-guppy --locked --offline
-cargo check -p consensus-registry --no-default-features --features verifier-only-goldfish --locked --offline
-python -m unittest discover -s scripts/tests
-git diff --check
-```
-
-Run verifier-only checks separately because Cargo unifies features within each
-invocation. Process tests exercise signed transfers, peer SYNC and retained sleep
-in Debug mode. The simulator oracle checks overlapping public ancestry by block
-height across decision positions; disjoint retained suffixes provide no comparison.
-Passing tests are executable evidence, not full coverage, formal
-safety or crash-consistency evidence. Record revision, run mode, command and metric
-when reporting experiments. See [AGENTS.md](AGENTS.md) for contribution rules.

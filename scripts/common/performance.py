@@ -1411,10 +1411,8 @@ def validate_args(args: argparse.Namespace, *, remote: bool = False) -> tuple[li
         args.request_timeout,
     ) <= 0:
         raise BenchmarkError("timeouts must be positive")
-    largest = max(
-        case_committee_size(args, name)
-        for name in protocols
-    )
+    committee_sizes = [case_committee_size(args, name) for name in protocols]
+    largest = max(committee_sizes)
     ranges = [
         # 远端每台机器使用实际端口；本地多进程才按节点编号偏移。
         {base} if remote else set(range(base + 1, base + largest + 1))
@@ -1425,11 +1423,7 @@ def validate_args(args: argparse.Namespace, *, remote: bool = False) -> tuple[li
         raise BenchmarkError("listener ports are outside the TCP range")
     if ranges[0] & ranges[1]:
         raise BenchmarkError("public and P2P port ranges overlap")
-    smallest = min(
-        case_committee_size(args, name)
-        for name in protocols
-    )
-    if not 1 <= args.ingress_node <= smallest:
+    if not 1 <= args.ingress_node <= min(committee_sizes):
         raise BenchmarkError("ingress-node is outside a selected committee")
     return protocols, sizes
 

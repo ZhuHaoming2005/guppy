@@ -19,6 +19,19 @@ import performance_benchmark as runner
 
 class PerformanceBenchmarkTests(unittest.TestCase):
 
+    def test_mixed_committees_bound_ingress_and_local_ports(self) -> None:
+        arguments = ["--protocol", "all", "--ingress-node", "4", "--base-public-port", "65530"]
+        protocols, sizes = benchmark.validate_args(benchmark.parse_args(arguments))
+        self.assertEqual(protocols, ["guppy", "goldfish"])
+        self.assertEqual(sizes, [100, 500, 1000])
+        for override, message in (
+            (["--ingress-node", "5"], "outside a selected committee"),
+            (["--base-public-port", "65531"], "outside the TCP range"),
+            (["--base-p2p-port", "65529"], "port ranges overlap"),
+        ):
+            with self.subTest(override=override), self.assertRaisesRegex(benchmark.BenchmarkError, message):
+                benchmark.validate_args(benchmark.parse_args([*arguments, *override]))
+
     def test_aggregation_keeps_debug_and_performance_measurements_separate(self) -> None:
         row = {
             "protocol": "guppy", "faults": 1, "sleep_bound": 0, "block_size": 100,
