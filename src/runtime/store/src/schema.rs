@@ -37,15 +37,6 @@ CREATE TABLE IF NOT EXISTS public_protocol_objects (
     canonical_bytes BLOB NOT NULL CHECK (length(canonical_bytes) > 0)
 ) WITHOUT ROWID, STRICT;
 
-CREATE TABLE IF NOT EXISTS checkpoint_snapshots (
-    snapshot_id BLOB PRIMARY KEY CHECK (length(snapshot_id) = 32),
-    anchor_block_id BLOB NOT NULL CHECK (length(anchor_block_id) = 32),
-    height INTEGER NOT NULL CHECK (height >= 0),
-    state_root BLOB NOT NULL CHECK (length(state_root) = 32),
-    snapshot_bytes BLOB NOT NULL CHECK (length(snapshot_bytes) > 0),
-    UNIQUE(anchor_block_id, height, state_root)
-) WITHOUT ROWID, STRICT;
-
 CREATE TABLE IF NOT EXISTS tx_index (
     tx_id BLOB PRIMARY KEY CHECK (length(tx_id) = 32),
     block_height INTEGER NOT NULL,
@@ -59,6 +50,7 @@ CREATE TABLE IF NOT EXISTS tx_index (
 CREATE INDEX IF NOT EXISTS tx_index_by_block
     ON tx_index(block_height, tx_position);
 
+-- Empty private-state tables let startup reject unsupported projections without deleting them.
 CREATE TABLE IF NOT EXISTS protocol_state_meta (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     lifecycle_generation INTEGER NOT NULL CHECK (lifecycle_generation > 0)

@@ -190,9 +190,7 @@ fn sweep_batch(inner: &mut StorageInner, cursor: &mut Option<Vec<u8>>) -> Result
     }
     transaction.commit().map_err(storage_error)?;
     for key in deleted {
-        if let Some((age, _)) = inner.cache.remove(&key) {
-            inner.cache_order.remove(&age);
-        }
+        inner.cache.remove(&key);
     }
     inner.inserted_bytes = inner.inserted_bytes.saturating_sub(reclaimed);
     *cursor = Some(next);

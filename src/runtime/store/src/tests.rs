@@ -61,64 +61,6 @@ fn account_pages_preserve_boundaries_and_seek_past_the_cursor() {
 }
 
 #[test]
-fn checkpoint_table_swap_keeps_existing_reader_on_its_original_revision() {
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("ledger.sqlite3");
-    let mut writer = Store::open(StoreMode::default_at(&path)).unwrap();
-    writer.initialize(&initial_state(7)).unwrap();
-    let reader = writer.open_reader().unwrap().unwrap();
-    let before = writer.load_finalized_cursor().unwrap().unwrap();
-    let old_accounts = writer.load_accounts().unwrap();
-    let state = execution::StateSnapshot::empty()
-        .apply_batch([ChangedAccount {
-            address: Address32([0xab; 32]),
-            balance: Balance(999),
-            next_nonce: Nonce(3),
-        }])
-        .unwrap();
-    let target = Head {
-        height: before.head.height + 5,
-        block_id: BlockId([0xac; 32]),
-        state_root: state.root(),
-    };
-    reader
-        .read_snapshot(|reader| {
-            assert_eq!(reader.load_finalized_cursor()?, Some(before));
-            writer.install_checkpoint_state(&CheckpointStateInstall {
-                expected: before,
-                target,
-                last_contiguous_slot: target.height,
-                state,
-                snapshot: CheckpointSnapshotRecord {
-                    snapshot_id: Hash32([0xad; 32]),
-                    anchor_block_id: target.block_id,
-                    height: target.height,
-                    state_root: target.state_root,
-                    canonical_bytes: vec![1],
-                },
-                max_retained_snapshots: 2,
-            })?;
-            assert_eq!(
-                writer.connection.query_row(
-                    "SELECT count(*) FROM sqlite_schema WHERE name='accounts_retired'",
-                    [],
-                    |row| row.get::<_, u64>(0)
-                )?,
-                0
-            );
-            assert_eq!(reader.load_accounts()?, old_accounts);
-            assert_eq!(reader.load_finalized_cursor()?, Some(before));
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(
-        reader.load_finalized_cursor().unwrap().unwrap().head,
-        target
-    );
-    assert_eq!(reader.load_accounts().unwrap()[0].balance, Balance(999));
-}
-
-#[test]
 fn contention_is_retryable_only_after_the_transaction_has_ended() {
     let store = Store::open(StoreMode::Debug).unwrap();
     for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
@@ -139,7 +81,6 @@ fn contention_is_retryable_only_after_the_transaction_has_ended() {
         ));
         assert!(!store.can_retry(&error));
     }
-    assert!(!store.can_retry(&StoreError::ProtocolStateGenerationRegression));
 }
 
 #[test]
@@ -367,18 +308,6 @@ fn no_op_finalization_advances_only_the_delivery_cursor() {
         .expect("load cursor")
         .expect("initialized cursor");
     let accounts = store.load_accounts().expect("load accounts");
-    store
-        .apply_protocol_state(
-            1,
-            &[ProtocolStateMutation::Put {
-                key: b"projection".to_vec(),
-                value: vec![7],
-            }],
-            &ProtocolBlockUpdate::default(),
-        )
-        .expect("install independent protocol state");
-    let protocol_state = store.load_protocol_state().expect("load protocol state");
-
     let no_op = FinalizedBatch {
         expected: before,
         delivered_slots: NonZeroU64::new(1).expect("non-zero slot count"),
@@ -398,376 +327,10 @@ fn no_op_finalization_advances_only_the_delivery_cursor() {
             .expect("unchanged chain")
             .is_empty()
     );
-    assert_eq!(
-        store
-            .load_protocol_state()
-            .expect("unchanged protocol state"),
-        protocol_state,
-    );
-
     assert!(matches!(
         store.commit_finalized_batch(&no_op),
         Err(StoreError::FinalizedCursorMismatch)
     ));
-}
-
-#[test]
-fn finalization_does_not_touch_the_independent_checkpoint_catalog() {
-    let mut store = initialized_memory_store();
-    let before = store
-        .load_finalized_cursor()
-        .expect("load cursor")
-        .expect("initialized cursor");
-    let candidate = commit_for(before.head, 24, 44, 17);
-    let checkpoint = CheckpointSnapshotRecord {
-        snapshot_id: Hash32::new([0xc1; 32]),
-        anchor_block_id: before.head.block_id,
-        height: before.head.height,
-        state_root: before.head.state_root,
-        canonical_bytes: vec![0xc2],
-    };
-    store
-        .store_checkpoint_snapshot(&checkpoint, 4)
-        .expect("seed independent checkpoint snapshot");
-    let batch = FinalizedBatch {
-        expected: before,
-        delivered_slots: NonZeroU64::new(1).expect("one logical slot"),
-        blocks: vec![candidate.clone()],
-    };
-    let after = store
-        .commit_finalized_batch(&batch)
-        .expect("commit independently of checkpoint catalog");
-    assert_eq!(after.head, head_after(&candidate));
-    assert_eq!(
-        store
-            .load_checkpoint_snapshot(checkpoint.snapshot_id)
-            .expect("load unchanged independent checkpoint"),
-        Some(checkpoint)
-    );
-}
-
-#[test]
-fn checkpoint_install_replaces_accounts_and_catalogs_snapshot_atomically() {
-    let mut store = initialized_memory_store();
-    let before = store
-        .load_finalized_cursor()
-        .expect("load cursor")
-        .expect("initialized cursor");
-    let snapshot = CheckpointSnapshotRecord {
-        snapshot_id: Hash32::new([0x81; 32]),
-        anchor_block_id: BlockId::new([0x82; 32]),
-        height: 4,
-        state_root: Hash32::new([0x83; 32]),
-        canonical_bytes: vec![0x84; 64],
-    };
-    let replacement = vec![ChangedAccount {
-        address: Address32::new([0x85; 32]),
-        balance: Balance::new(900),
-        next_nonce: Nonce::new(7),
-    }];
-    let after = store
-        .install_checkpoint_state(&CheckpointStateInstall {
-            expected: before,
-            target: Head {
-                height: snapshot.height,
-                block_id: snapshot.anchor_block_id,
-                state_root: snapshot.state_root,
-            },
-            last_contiguous_slot: 6,
-            state: execution::StateSnapshot::empty()
-                .apply_batch(replacement.clone())
-                .unwrap(),
-            snapshot: snapshot.clone(),
-            max_retained_snapshots: 8,
-        })
-        .expect("install checkpoint state");
-
-    assert_eq!(after.ledger_revision, before.ledger_revision + 1);
-    assert_eq!(after.last_contiguous_slot, 6);
-    assert_eq!(
-        store
-            .load_checkpoint_snapshot(snapshot.snapshot_id)
-            .expect("load snapshot by ID"),
-        Some(snapshot.clone())
-    );
-    assert_eq!(
-        store
-            .load_checkpoint_snapshot_by_anchor(
-                snapshot.anchor_block_id,
-                snapshot.height,
-                snapshot.state_root,
-            )
-            .expect("load snapshot by anchor"),
-        Some(snapshot)
-    );
-    assert_eq!(
-        store
-            .load_accounts()
-            .expect("load replacement accounts")
-            .into_iter()
-            .map(|account| ChangedAccount {
-                address: account.address,
-                balance: account.balance,
-                next_nonce: account.next_nonce,
-            })
-            .collect::<Vec<_>>(),
-        replacement
-    );
-    assert!(
-        store
-            .load_account(Address32::new([9; 32]))
-            .expect("load removed account")
-            .is_none()
-    );
-}
-
-#[test]
-fn checkpoint_install_retains_target_when_newer_catalog_rows_fill_limit() {
-    let mut store = initialized_memory_store();
-    let newer = CheckpointSnapshotRecord {
-        snapshot_id: Hash32::new([0x91; 32]),
-        anchor_block_id: BlockId::new([0x92; 32]),
-        height: 20,
-        state_root: Hash32::new([0x93; 32]),
-        canonical_bytes: vec![0x94; 16],
-    };
-    store
-        .store_checkpoint_snapshot(&newer, 4)
-        .expect("seed a newer imported snapshot");
-
-    let before = store
-        .load_finalized_cursor()
-        .expect("load cursor")
-        .expect("initialized cursor");
-    let target = CheckpointSnapshotRecord {
-        snapshot_id: Hash32::new([0xa1; 32]),
-        anchor_block_id: BlockId::new([0xa2; 32]),
-        height: 4,
-        state_root: Hash32::new([0xa3; 32]),
-        canonical_bytes: vec![0xa4; 16],
-    };
-    store
-        .install_checkpoint_state(&CheckpointStateInstall {
-            expected: before,
-            target: Head {
-                height: target.height,
-                block_id: target.anchor_block_id,
-                state_root: target.state_root,
-            },
-            last_contiguous_slot: 4,
-            state: execution::StateSnapshot::empty()
-                .apply_batch([ChangedAccount {
-                    address: Address32::new([0xa5; 32]),
-                    balance: Balance::new(7),
-                    next_nonce: Nonce::new(1),
-                }])
-                .unwrap(),
-            snapshot: target.clone(),
-            max_retained_snapshots: 1,
-        })
-        .expect("install lower target into a full one-row catalog");
-
-    assert_eq!(
-        store
-            .load_checkpoint_snapshot(target.snapshot_id)
-            .expect("load installed target"),
-        Some(target),
-        "the atomic install target must be protected from height-based pruning"
-    );
-    assert!(
-        store
-            .load_checkpoint_snapshot(newer.snapshot_id)
-            .expect("load retired newer import")
-            .is_none()
-    );
-}
-
-#[test]
-fn checkpoint_snapshot_catalog_is_bounded_and_persists() {
-    let directory = tempdir().expect("temporary directory");
-    let path = directory.path().join("store.sqlite");
-    let initial = initial_state(7);
-    let records = (1_u8..=3)
-        .map(|marker| CheckpointSnapshotRecord {
-            snapshot_id: Hash32::new([marker; 32]),
-            anchor_block_id: BlockId::new([marker.saturating_add(10); 32]),
-            height: u64::from(marker),
-            state_root: Hash32::new([marker.saturating_add(20); 32]),
-            canonical_bytes: vec![marker; 16],
-        })
-        .collect::<Vec<_>>();
-    {
-        let mut store = Store::open(StoreMode::default_at(&path)).expect("open default store");
-        store.initialize(&initial).expect("initialize store");
-        for record in &records {
-            store
-                .store_checkpoint_snapshot(record, 2)
-                .expect("store bounded checkpoint snapshot");
-        }
-        assert!(
-            store
-                .load_checkpoint_snapshot(records[0].snapshot_id)
-                .expect("load pruned snapshot")
-                .is_none()
-        );
-    }
-
-    let reopened = Store::open(StoreMode::default_at(&path)).expect("reopen default store");
-    assert_eq!(
-        reopened
-            .load_checkpoint_snapshot(records[1].snapshot_id)
-            .expect("load retained snapshot"),
-        Some(records[1].clone())
-    );
-    assert_eq!(
-        reopened
-            .load_checkpoint_snapshot_by_anchor(
-                records[2].anchor_block_id,
-                records[2].height,
-                records[2].state_root,
-            )
-            .expect("load newest snapshot by anchor"),
-        Some(records[2].clone())
-    );
-}
-
-#[test]
-fn checkpoint_snapshot_identity_is_exact_and_conflicts_do_not_prune() {
-    let mut store = initialized_memory_store();
-    let record = CheckpointSnapshotRecord {
-        snapshot_id: Hash32::new([0x81; 32]),
-        anchor_block_id: BlockId::new([0x82; 32]),
-        height: 4,
-        state_root: Hash32::new([0x83; 32]),
-        canonical_bytes: vec![0x84; 64 * 1024],
-    };
-    let other = CheckpointSnapshotRecord {
-        snapshot_id: Hash32::new([0x91; 32]),
-        anchor_block_id: BlockId::new([0x92; 32]),
-        height: 8,
-        state_root: Hash32::new([0x93; 32]),
-        canonical_bytes: vec![0x94; 16],
-    };
-    for snapshot in [&record, &other, &record] {
-        store.store_checkpoint_snapshot(snapshot, 2).unwrap();
-    }
-    for field in [
-        "id",
-        "anchor",
-        "height",
-        "root",
-        "last_byte",
-        "shorter",
-        "longer",
-    ] {
-        let mut conflicting = record.clone();
-        match field {
-            "id" => conflicting.snapshot_id = Hash32::new([0xa1; 32]),
-            "anchor" => conflicting.anchor_block_id = BlockId::new([0xa2; 32]),
-            "height" => conflicting.height += 1,
-            "root" => conflicting.state_root = Hash32::new([0xa3; 32]),
-            "last_byte" => *conflicting.canonical_bytes.last_mut().unwrap() ^= 1,
-            "shorter" => {
-                conflicting.canonical_bytes.pop().unwrap();
-            }
-            "longer" => conflicting.canonical_bytes.push(0),
-            _ => unreachable!(),
-        }
-        assert!(
-            matches!(
-                store.store_checkpoint_snapshot(&conflicting, 1),
-                Err(StoreError::CheckpointSnapshotCollision)
-            ),
-            "conflicting {field}"
-        );
-        for snapshot in [&record, &other] {
-            assert_eq!(
-                store
-                    .load_checkpoint_snapshot(snapshot.snapshot_id)
-                    .unwrap()
-                    .as_ref(),
-                Some(snapshot),
-                "conflicting {field} must neither replace nor prune"
-            );
-        }
-    }
-    store.store_checkpoint_snapshot(&record, 1).unwrap();
-    assert_eq!(
-        store.load_checkpoint_snapshot(record.snapshot_id).unwrap(),
-        Some(record)
-    );
-    assert!(
-        store
-            .load_checkpoint_snapshot(other.snapshot_id)
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn checkpoint_snapshot_pruning_failure_rolls_back_insert_and_install() {
-    let mut store = initialized_memory_store();
-    let before = store.load_finalized_cursor().unwrap().unwrap();
-    let accounts = store.load_accounts().unwrap();
-    let old = CheckpointSnapshotRecord {
-        snapshot_id: Hash32::new([0xb1; 32]),
-        anchor_block_id: BlockId::new([0xb2; 32]),
-        height: 1,
-        state_root: Hash32::new([0xb3; 32]),
-        canonical_bytes: vec![0xb4; 16],
-    };
-    let target = CheckpointSnapshotRecord {
-        snapshot_id: Hash32::new([0xc1; 32]),
-        anchor_block_id: BlockId::new([0xc2; 32]),
-        height: 2,
-        state_root: Hash32::new([0xc3; 32]),
-        canonical_bytes: vec![0xc4; 16],
-    };
-    store.store_checkpoint_snapshot(&old, 1).unwrap();
-    store
-        .connection
-        .execute_batch(
-            "CREATE TRIGGER reject_snapshot_prune BEFORE DELETE ON checkpoint_snapshots
-             BEGIN SELECT RAISE(ABORT, 'injected pruning failure'); END;",
-        )
-        .unwrap();
-    assert!(matches!(
-        store.store_checkpoint_snapshot(&target, 1),
-        Err(StoreError::Database(_))
-    ));
-    assert!(
-        store
-            .load_checkpoint_snapshot(target.snapshot_id)
-            .unwrap()
-            .is_none()
-    );
-    assert!(matches!(
-        store.install_checkpoint_state(&CheckpointStateInstall {
-            expected: before,
-            target: Head {
-                block_id: target.anchor_block_id,
-                height: target.height,
-                state_root: target.state_root,
-            },
-            last_contiguous_slot: target.height,
-            state: execution::StateSnapshot::empty(),
-            snapshot: target.clone(),
-            max_retained_snapshots: 1,
-        }),
-        Err(StoreError::Database(_))
-    ));
-    assert_eq!(store.load_finalized_cursor().unwrap(), Some(before));
-    assert_eq!(store.load_accounts().unwrap(), accounts);
-    assert_eq!(
-        store.load_checkpoint_snapshot(old.snapshot_id).unwrap(),
-        Some(old)
-    );
-    assert!(
-        store
-            .load_checkpoint_snapshot(target.snapshot_id)
-            .unwrap()
-            .is_none()
-    );
 }
 
 #[test]
@@ -2461,81 +2024,6 @@ fn captured_upper_height_bounds_small_ascending_pages_after_later_commits() {
 }
 
 #[test]
-fn recent_chain_stops_at_a_checkpoint_gap_instead_of_joining_old_rows() {
-    let mut store = initialized_memory_store();
-    for marker in 70..=72 {
-        let head = store.load_head().expect("load head").expect("initialized");
-        commit_one(
-            &mut store,
-            commit_for(head, marker, marker.wrapping_add(20), u128::from(marker)),
-        );
-    }
-    let expected = store
-        .load_finalized_cursor()
-        .expect("load cursor")
-        .expect("initialized cursor");
-    let checkpoint = Head {
-        height: 10,
-        block_id: BlockId::new([0xc0; 32]),
-        state_root: Hash32::new([0xc1; 32]),
-    };
-    store
-        .install_checkpoint_state(&CheckpointStateInstall {
-            expected,
-            target: checkpoint,
-            last_contiguous_slot: checkpoint.height,
-            state: execution::StateSnapshot::empty()
-                .apply_batch([ChangedAccount {
-                    address: Address32::new([9; 32]),
-                    balance: Balance::new(900),
-                    next_nonce: Nonce::new(9),
-                }])
-                .unwrap(),
-            snapshot: CheckpointSnapshotRecord {
-                snapshot_id: Hash32::new([0xc2; 32]),
-                anchor_block_id: checkpoint.block_id,
-                height: checkpoint.height,
-                state_root: checkpoint.state_root,
-                canonical_bytes: vec![0xc3],
-            },
-            max_retained_snapshots: 4,
-        })
-        .expect("install checkpoint gap");
-
-    assert!(
-        store
-            .load_recent_chain_page(checkpoint.height, None, RECENT_CHAIN_PAGE_SIZE, usize::MAX,)
-            .expect("checkpoint boundary page")
-            .is_empty()
-    );
-
-    let after_checkpoint = commit_for(checkpoint, 73, 93, 1_000);
-    let after_checkpoint_id = after_checkpoint.block_id;
-    let cursor = commit_one(&mut store, after_checkpoint);
-    let newest = store
-        .load_recent_chain_page(cursor.head.height, None, RECENT_CHAIN_PAGE_SIZE, usize::MAX)
-        .expect("post-checkpoint suffix");
-    assert_eq!(
-        newest
-            .iter()
-            .map(|block| (block.height, block.block_id))
-            .collect::<Vec<_>>(),
-        vec![(checkpoint.height + 1, after_checkpoint_id)]
-    );
-    assert!(
-        store
-            .load_recent_chain_page(
-                cursor.head.height,
-                Some(newest.first().expect("suffix block").height),
-                RECENT_CHAIN_PAGE_SIZE,
-                usize::MAX,
-            )
-            .expect("page below checkpoint suffix")
-            .is_empty()
-    );
-}
-
-#[test]
 fn recent_chain_stops_at_parent_mismatch_and_rejects_cross_page_fork() {
     let mut store = initialized_memory_store();
     let genesis = store.load_head().expect("head").expect("initialized");
@@ -2583,167 +2071,6 @@ fn recent_chain_stops_at_parent_mismatch_and_rejects_cross_page_fork() {
             .is_empty()
     );
     assert!(store.load_block(second_id).expect("second block").is_some());
-}
-
-#[test]
-fn protocol_state_delta_is_ordered_atomic_and_persistent() {
-    let directory = tempdir().expect("temporary directory");
-    let path = directory.path().join("store.sqlite");
-    {
-        let mut store = Store::open(StoreMode::default_at(&path)).expect("open store");
-        store.initialize(&initial_state(1)).expect("initialize");
-        store
-            .apply_protocol_state(
-                1,
-                &[
-                    ProtocolStateMutation::Put {
-                        key: b"a".to_vec(),
-                        value: vec![1],
-                    },
-                    ProtocolStateMutation::Put {
-                        key: b"b".to_vec(),
-                        value: vec![2],
-                    },
-                ],
-                &ProtocolBlockUpdate::default(),
-            )
-            .expect("first delta");
-        store
-            .apply_protocol_state(
-                2,
-                &[
-                    ProtocolStateMutation::Put {
-                        key: b"a".to_vec(),
-                        value: vec![3],
-                    },
-                    ProtocolStateMutation::Delete { key: b"b".to_vec() },
-                ],
-                &ProtocolBlockUpdate::default(),
-            )
-            .expect("second delta");
-    }
-    let reopened = Store::open(StoreMode::default_at(&path)).expect("reopen store");
-    assert_eq!(
-        reopened.load_protocol_state().expect("load state"),
-        Some(StoredProtocolState {
-            lifecycle_generation: 2,
-            entries: vec![(b"a".to_vec(), vec![3])],
-        })
-    );
-}
-
-#[test]
-fn protocol_state_rejects_bad_order_and_generation_without_mutation() {
-    let mut store = initialized_memory_store();
-    store
-        .apply_protocol_state(
-            2,
-            &[ProtocolStateMutation::Put {
-                key: b"a".to_vec(),
-                value: vec![1],
-            }],
-            &ProtocolBlockUpdate::default(),
-        )
-        .expect("initial delta");
-    let baseline = store.load_protocol_state().expect("baseline");
-    assert!(matches!(
-        store.apply_protocol_state(
-            2,
-            &[
-                ProtocolStateMutation::Delete { key: b"b".to_vec() },
-                ProtocolStateMutation::Delete { key: b"a".to_vec() },
-            ],
-            &ProtocolBlockUpdate::default(),
-        ),
-        Err(StoreError::ProtocolStateOrder)
-    ));
-    assert!(matches!(
-        store.apply_protocol_state(1, &[], &ProtocolBlockUpdate::default()),
-        Err(StoreError::ProtocolStateGenerationRegression)
-    ));
-    assert_eq!(store.load_protocol_state().expect("unchanged"), baseline);
-}
-
-#[test]
-fn empty_protocol_state_delta_does_not_create_or_advance_metadata() {
-    let mut store = initialized_memory_store();
-    store
-        .apply_protocol_state(1, &[], &ProtocolBlockUpdate::default())
-        .expect("empty initial delta");
-    assert_eq!(store.load_protocol_state().expect("no projection"), None);
-
-    store
-        .apply_protocol_state(
-            2,
-            &[ProtocolStateMutation::Put {
-                key: b"stable".to_vec(),
-                value: vec![1],
-            }],
-            &ProtocolBlockUpdate::default(),
-        )
-        .expect("non-empty delta");
-    let baseline = store.load_protocol_state().expect("baseline projection");
-    store
-        .apply_protocol_state(9, &[], &ProtocolBlockUpdate::default())
-        .expect("empty later delta");
-    assert_eq!(
-        store.load_protocol_state().expect("unchanged projection"),
-        baseline
-    );
-}
-
-#[test]
-fn restart_bodies_commit_and_roll_back_with_private_state() {
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("restart.sqlite");
-    let mut store = Store::open(StoreMode::default_at(&path)).unwrap();
-    store.initialize(&initial_state(1)).unwrap();
-    let mutations = [ProtocolStateMutation::Put {
-        key: b"lock".to_vec(),
-        value: vec![1],
-    }];
-    let body = ProtocolBlock {
-        block_id: BlockId([9; 32]),
-        height: 1,
-        canonical_bytes: Arc::from([7_u8]),
-    };
-    let update = ProtocolBlockUpdate {
-        inserted: vec![body.clone()],
-        removed: Vec::new(),
-    };
-    store.apply_protocol_state(1, &mutations, &update).unwrap();
-    let saved = store.load_protocol_state().unwrap();
-    // Duplicate body insertion fails after applying the key change inside the transaction.
-    let deletion = [ProtocolStateMutation::Delete {
-        key: b"lock".to_vec(),
-    }];
-    assert!(store.apply_protocol_state(2, &deletion, &update).is_err());
-    assert_eq!(store.load_protocol_state().unwrap(), saved);
-    drop(store);
-    let mut reopened = Store::open(StoreMode::default_at(&path)).unwrap();
-    assert_eq!(reopened.load_protocol_blocks().unwrap(), vec![body.clone()]);
-    reopened
-        .apply_protocol_state(
-            2,
-            &deletion,
-            &ProtocolBlockUpdate {
-                inserted: Vec::new(),
-                removed: vec![body.block_id],
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        reopened.load_protocol_blocks().unwrap(),
-        [] as [ProtocolBlock; 0]
-    );
-    reopened
-        .apply_protocol_state(2, &mutations, &ProtocolBlockUpdate::default())
-        .unwrap();
-    let saved = reopened.load_protocol_state().unwrap();
-    // The already referenced body may arrive later, with no private-state delta.
-    reopened.apply_protocol_state(2, &[], &update).unwrap();
-    assert_eq!(reopened.load_protocol_state().unwrap(), saved);
-    assert_eq!(reopened.load_protocol_blocks().unwrap(), vec![body]);
 }
 
 fn initialized_memory_store() -> Store {
@@ -3077,4 +2404,36 @@ fn public_protocol_objects_commit_atomically_and_survive_reopen() {
             .unwrap(),
         Some(object.canonical_bytes)
     );
+}
+
+#[test]
+fn unsupported_private_projection_is_rejected_without_mutating_the_ledger() {
+    for insert in [
+        "INSERT INTO protocol_state_meta VALUES(1, 1)",
+        "INSERT INTO protocol_state VALUES(x'01', x'02')",
+        "INSERT INTO protocol_blocks VALUES(zeroblob(32), 1, x'01')",
+    ] {
+        let store = initialized_memory_store();
+        let cursor = store.load_finalized_cursor().unwrap();
+        let accounts = store.load_accounts().unwrap();
+        store.reject_private_protocol_state().unwrap();
+        store.connection.execute(insert, []).unwrap();
+        assert!(matches!(
+            store.reject_private_protocol_state(),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(store.load_finalized_cursor().unwrap(), cursor);
+        assert_eq!(store.load_accounts().unwrap(), accounts);
+        let rows: i64 = store
+            .connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM protocol_state_meta)
+                  + (SELECT count(*) FROM protocol_state)
+                  + (SELECT count(*) FROM protocol_blocks)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
 }

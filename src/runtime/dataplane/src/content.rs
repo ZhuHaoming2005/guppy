@@ -148,13 +148,9 @@ impl BoundedContentCache {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub fn contains_key(&self, object_ref: &ActionObjectRef) -> bool {
         self.objects.contains_key(object_ref)
-    }
-
-    #[must_use]
-    pub const fn max_object_bytes(&self) -> usize {
-        self.max_object_bytes
     }
 
     pub fn pinned_refs(&self) -> impl Iterator<Item = &ActionObjectRef> {

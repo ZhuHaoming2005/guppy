@@ -1,13 +1,11 @@
-//! Independent proposal, validation, and checkpoint workers.
+//! Independent proposal and validation workers.
 
 use super::coordinator::BlockValidationResult;
 use super::sync::fetch_validation_block;
 use super::{
-    ActionCompletion, ActionObjectRef, Arc, CompletionDisposition, ConsensusFailureContext,
-    HostError, LocalWorkBody, LocalWorkTask, ProposalCompletion, ProposalResult, Result,
-    RuntimeTask, SnapshotExportCompletion, SnapshotExportResult, SnapshotInstallCompletion,
-    TransactionWakeup, ValidationCompletion, VecDeque, anyhow, request_fresh_transaction_wakeup,
-    supervised,
+    ActionCompletion, Arc, CompletionDisposition, ConsensusFailureContext, LocalWorkBody,
+    LocalWorkTask, ProposalCompletion, ProposalResult, Result, RuntimeTask, TransactionWakeup,
+    ValidationCompletion, VecDeque, anyhow, request_fresh_transaction_wakeup, supervised,
 };
 use super::{SYNC_INITIAL_RETRY_DELAY, SYNC_MAX_RETRY_DELAY, SyncWorkerContext};
 
@@ -15,15 +13,14 @@ use super::{SYNC_INITIAL_RETRY_DELAY, SYNC_MAX_RETRY_DELAY, SyncWorkerContext};
 pub(super) enum LocalWorkClass {
     Proposal,
     Validation,
-    Snapshot,
 }
 
-pub(super) fn local_work_class(work: &LocalWorkBody) -> LocalWorkClass {
+pub(super) fn local_work_class(work: &LocalWorkBody) -> Result<LocalWorkClass> {
     match work {
-        LocalWorkBody::BuildProposal { .. } => LocalWorkClass::Proposal,
-        LocalWorkBody::ValidateBlock { .. } => LocalWorkClass::Validation,
+        LocalWorkBody::BuildProposal { .. } => Ok(LocalWorkClass::Proposal),
+        LocalWorkBody::ValidateBlock { .. } => Ok(LocalWorkClass::Validation),
         LocalWorkBody::ExportSnapshot { .. } | LocalWorkBody::InstallSnapshot { .. } => {
-            LocalWorkClass::Snapshot
+            Err(anyhow!("execution snapshots are unsupported"))
         }
     }
 }
@@ -34,17 +31,14 @@ pub(super) fn spawn_local_work_workers(
     failure: &ConsensusFailureContext,
     capacity: usize,
     max_pending_actions: usize,
-    durable_commit_gate: &Arc<tokio::sync::Mutex<()>>,
     transaction_wakeup: &TransactionWakeup,
 ) -> Vec<RuntimeTask> {
     let capacity = capacity.max(1);
-    let class_capacity = capacity.div_ceil(3).max(1);
+    let class_capacity = capacity.div_ceil(2).max(1);
     let (proposal_sender, proposal_receiver) = tokio::sync::mpsc::channel(class_capacity);
     let (validation_sender, validation_receiver) = tokio::sync::mpsc::channel(class_capacity);
-    let (checkpoint_sender, checkpoint_receiver) = tokio::sync::mpsc::channel(class_capacity);
     let proposal_receiver = Arc::new(tokio::sync::Mutex::new(proposal_receiver));
     let validation_receiver = Arc::new(tokio::sync::Mutex::new(validation_receiver));
-    let checkpoint_receiver = Arc::new(tokio::sync::Mutex::new(checkpoint_receiver));
     // Each validation executes on the configured consensus pool; size the
     // concurrent validation lanes from that budget rather than host CPUs.
     let validation_workers = context.coordinator.consensus_verifier.workers().clamp(1, 4);
@@ -52,13 +46,7 @@ pub(super) fn spawn_local_work_workers(
         supervised(
             "local-work-dispatch",
             failure.clone(),
-            local_work_dispatch_loop(
-                receiver,
-                proposal_sender,
-                validation_sender,
-                checkpoint_sender,
-                capacity,
-            ),
+            local_work_dispatch_loop(receiver, proposal_sender, validation_sender, capacity),
         ),
         supervised(
             "local-work-proposal",
@@ -66,7 +54,6 @@ pub(super) fn spawn_local_work_workers(
             local_work_loop(
                 proposal_receiver,
                 context.clone(),
-                Arc::clone(durable_commit_gate),
                 transaction_wakeup.clone(),
                 max_pending_actions,
             ),
@@ -77,18 +64,6 @@ pub(super) fn spawn_local_work_workers(
             local_work_loop(
                 Arc::clone(&validation_receiver),
                 context.clone(),
-                Arc::clone(durable_commit_gate),
-                transaction_wakeup.clone(),
-                max_pending_actions,
-            ),
-        ),
-        supervised(
-            "local-work-checkpoint",
-            failure.clone(),
-            local_work_loop(
-                checkpoint_receiver,
-                context.clone(),
-                Arc::clone(durable_commit_gate),
                 transaction_wakeup.clone(),
                 max_pending_actions,
             ),
@@ -101,7 +76,6 @@ pub(super) fn spawn_local_work_workers(
             local_work_loop(
                 Arc::clone(&validation_receiver),
                 context.clone(),
-                Arc::clone(durable_commit_gate),
                 transaction_wakeup.clone(),
                 max_pending_actions,
             ),
@@ -114,15 +88,13 @@ pub(super) async fn local_work_dispatch_loop(
     mut receiver: tokio::sync::mpsc::Receiver<LocalWorkTask>,
     proposal: tokio::sync::mpsc::Sender<LocalWorkTask>,
     validation: tokio::sync::mpsc::Sender<LocalWorkTask>,
-    checkpoint: tokio::sync::mpsc::Sender<LocalWorkTask>,
     max_pending: usize,
 ) -> Result<()> {
     let mut proposal_pending = VecDeque::new();
     let mut validation_pending = VecDeque::new();
-    let mut snapshot_pending = VecDeque::new();
     let mut source_closed = false;
     loop {
-        let pending = proposal_pending.len() + validation_pending.len() + snapshot_pending.len();
+        let pending = proposal_pending.len() + validation_pending.len();
         if source_closed && pending == 0 {
             return Ok(());
         }
@@ -137,17 +109,11 @@ pub(super) async fn local_work_dispatch_loop(
                     .map_err(|_| anyhow!("validation local-work queue is closed"))?
                     .send(validation_pending.pop_front().expect("validation pending item exists"));
             }
-            permit = checkpoint.reserve(), if !snapshot_pending.is_empty() => {
-                permit
-                    .map_err(|_| anyhow!("checkpoint local-work queue is closed"))?
-                    .send(snapshot_pending.pop_front().expect("checkpoint pending item exists"));
-            }
             task = receiver.recv(), if !source_closed && pending < max_pending => {
                 match task {
-                    Some(task) => match local_work_class(&task.work) {
+                    Some(task) => match local_work_class(&task.work)? {
                         LocalWorkClass::Proposal => proposal_pending.push_back(task),
                         LocalWorkClass::Validation => validation_pending.push_back(task),
-                        LocalWorkClass::Snapshot => snapshot_pending.push_back(task),
                     },
                     None => source_closed = true,
                 }
@@ -206,7 +172,6 @@ async fn next_local_work(
 pub(super) async fn local_work_loop(
     receiver: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<LocalWorkTask>>>,
     context: SyncWorkerContext,
-    durable_commit_gate: Arc<tokio::sync::Mutex<()>>,
     transaction_wakeup: TransactionWakeup,
     max_pending_actions: usize,
 ) -> Result<()> {
@@ -238,105 +203,17 @@ pub(super) async fn local_work_loop(
         if attempt > 1 && !host.validation_is_live(task.context.ticket).await? {
             continue;
         }
-        let checkpoint_request = match &task.work {
-            LocalWorkBody::InstallSnapshot {
-                snapshot_ref,
-                last_contiguous_slot,
-                subject,
-                ..
-            } => Some((snapshot_ref.clone(), *last_contiguous_slot, subject.clone())),
-            _ => None,
-        };
-        let deferred_checkpoint_ref = match &task.work {
-            LocalWorkBody::InstallSnapshot { snapshot_ref, .. } => Some(snapshot_ref),
-            _ => None,
-        };
-        let supplied_checkpoint_bytes = deferred_checkpoint_ref.and_then(|snapshot_ref| {
-            task.context
-                .content_attachments
-                .iter()
-                .find_map(|attachment| {
-                    (attachment.object_kind == snapshot_ref.object_kind
-                        && attachment.object_id == snapshot_ref.object_id)
-                        .then(|| Arc::clone(&attachment.canonical_bytes))
-                })
-        });
-        // A supplied snapshot is inserted as the same shared Arc, so the
-        // content cache takes over its byte accounting without copying it. If
-        // no attachment was supplied, exclude only that declaration here and
-        // let the dedicated bounded checkpoint-read stage load it outside the
-        // coordinator actor.
-        let content_attachments = Arc::clone(&task.context.content_attachments);
-        let declared_object_refs = content_refs_for_acquisition(
-            &task.context.declared_object_refs,
-            deferred_checkpoint_ref,
-            supplied_checkpoint_bytes.is_some(),
-        );
         let leased_refs = coordinator
             .acquire_content(
                 task.context.ticket.lifecycle_generation,
-                content_attachments,
-                declared_object_refs,
+                Arc::clone(&task.context.content_attachments),
+                Arc::clone(&task.context.declared_object_refs),
             )
             .await?;
         task.context.mark_attachments_transferred();
-        let mut durable_commit_guard = None;
-        let mut snapshot_install_result = None;
-        if let Some((snapshot_ref, last_contiguous_slot, subject)) = checkpoint_request {
-            loop {
-                // The process-local gate serializes checkpoint and finalization
-                // cursor changes. Materialization stays outside the host claim
-                // so ordinary engine turns are frozen only for the final CAS,
-                // durable install, and correlated completion.
-                let guard = Arc::clone(&durable_commit_gate).lock_owned().await;
-                let materialized = coordinator
-                    .materialize_snapshot_install(
-                        task.context.ticket.lifecycle_generation,
-                        snapshot_ref.clone(),
-                        last_contiguous_slot,
-                        subject.clone(),
-                        supplied_checkpoint_bytes.clone(),
-                    )
-                    .await?;
-                let capacity_changed = host.capacity_changed();
-                match host.claim_durable_action(task.context.ticket).await {
-                    Ok(CompletionDisposition::Applied) => {
-                        snapshot_install_result = Some(match materialized {
-                            Some(materialized) => {
-                                coordinator.commit_snapshot_install(materialized).await?
-                            }
-                            None => false,
-                        });
-                        durable_commit_guard = Some(guard);
-                        break;
-                    }
-                    Ok(CompletionDisposition::StaleGeneration | CompletionDisposition::Retired) => {
-                        drop(guard);
-                        coordinator
-                            .release_content(task.context.ticket.lifecycle_generation, leased_refs)
-                            .await?;
-                        continue 'tasks;
-                    }
-                    Err(HostError::Backpressured {
-                        lane: "durable-commit",
-                        ..
-                    }) => {
-                        // Another lane owns, or an earlier durable action must
-                        // own, the exact commit turn. Release the gate before
-                        // retrying so that earlier worker can make progress,
-                        // then recapture the checkpoint stamp from scratch.
-                        drop(guard);
-                        tokio::task::yield_now().await;
-                        capacity_changed.await;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
         let mut proposal_followup = None;
         let mut retry_proposal = false;
         let mut held_execution = None;
-        let mut snapshot_installed = false;
         let completion = match task.work {
             LocalWorkBody::BuildProposal {
                 parent_block_id,
@@ -472,58 +349,16 @@ pub(super) async fn local_work_loop(
                     completion,
                 }
             }
-            LocalWorkBody::ExportSnapshot {
-                range,
-                expected_snapshot_id,
-                ..
-            } => {
-                let completion = match coordinator
-                    .export_snapshot(
-                        task.context.ticket.lifecycle_generation,
-                        range,
-                        expected_snapshot_id,
-                    )
-                    .await?
-                {
-                    SnapshotExportResult::Ready(snapshot_ref) => {
-                        SnapshotExportCompletion::Ready { snapshot_ref }
-                    }
-                    SnapshotExportResult::SourceUnavailable => {
-                        SnapshotExportCompletion::SourceUnavailable
-                    }
-                    SnapshotExportResult::Overloaded => SnapshotExportCompletion::Overloaded,
-                };
-                ActionCompletion::SnapshotExport {
-                    ticket: task.context.ticket,
-                    completion,
-                }
-            }
-            LocalWorkBody::InstallSnapshot { .. } => {
-                let valid = snapshot_install_result
-                    .expect("checkpoint installation was prepared before completion");
-                snapshot_installed = valid;
-                ActionCompletion::SnapshotInstall {
-                    ticket: task.context.ticket,
-                    completion: if valid {
-                        SnapshotInstallCompletion::Valid
-                    } else {
-                        SnapshotInstallCompletion::Invalid
-                    },
-                }
+            LocalWorkBody::ExportSnapshot { .. } | LocalWorkBody::InstallSnapshot { .. } => {
+                return Err(anyhow!("execution snapshots are unsupported"));
             }
         };
         let completion_disposition = host.complete_with_backpressure(completion).await?;
         drop(held_execution);
-        // Exact completion releases the host claim and fully correlates the
-        // durable cursor change. Do not serialize cache release or the
-        // level-triggered wake behind the process-local durable gate.
-        drop(durable_commit_guard);
         coordinator
             .release_content(task.context.ticket.lifecycle_generation, leased_refs)
             .await?;
-        if completion_disposition == CompletionDisposition::Applied
-            && (snapshot_installed || retry_proposal)
-        {
+        if completion_disposition == CompletionDisposition::Applied && retry_proposal {
             request_fresh_transaction_wakeup(coordinator, &transaction_wakeup).await?;
         }
         if completion_disposition == CompletionDisposition::Applied
@@ -535,50 +370,36 @@ pub(super) async fn local_work_loop(
     }
 }
 
-fn content_refs_for_acquisition(
-    declared_refs: &Arc<[ActionObjectRef]>,
-    checkpoint_ref: Option<&ActionObjectRef>,
-    supplied_checkpoint: bool,
-) -> Arc<[ActionObjectRef]> {
-    match (checkpoint_ref, supplied_checkpoint) {
-        (Some(snapshot_ref), false) => declared_refs
-            .iter()
-            .filter(|object_ref| snapshot_ref != *object_ref)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into(),
-        _ => Arc::clone(declared_refs),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use types::{ActionObjectKind, Hash32};
+    use types::{ActionObjectKind, Hash32, WorkClass, WorkSubject};
 
     #[test]
-    fn content_refs_are_shared_unless_a_missing_checkpoint_must_be_deferred() {
-        let block_ref = ActionObjectRef {
-            object_kind: ActionObjectKind::RegularBlock,
-            object_id: Hash32([1; 32]),
+    fn snapshot_work_is_rejected_before_dispatch() {
+        let subject = WorkSubject::Snapshot {
+            anchor_block_id: types::BlockId([1; 32]),
+            snapshot_id: Hash32([2; 32]),
         };
-        let snapshot_ref = ActionObjectRef {
-            object_kind: ActionObjectKind::ExecutionSnapshot,
-            object_id: Hash32([2; 32]),
+        let work = LocalWorkBody::InstallSnapshot {
+            snapshot_ref: types::ActionObjectRef {
+                object_kind: ActionObjectKind::ExecutionSnapshot,
+                object_id: Hash32([2; 32]),
+            },
+            last_contiguous_slot: 1,
+            subject: subject.clone(),
+            source: types::NodeId(1),
+            operation_id: Hash32([3; 32]),
+            request_digest: Hash32([4; 32]),
+            class: WorkClass::StateTransfer,
+            authorization_digest: Hash32([5; 32]),
         };
-        let declared_refs: Arc<[ActionObjectRef]> =
-            vec![block_ref.clone(), snapshot_ref.clone()].into();
-
-        for (checkpoint, supplied) in [(None, false), (Some(&snapshot_ref), true)] {
-            let refs = content_refs_for_acquisition(&declared_refs, checkpoint, supplied);
-            assert!(Arc::ptr_eq(&refs, &declared_refs));
-        }
-        let refs = content_refs_for_acquisition(&declared_refs, Some(&snapshot_ref), false);
-        assert_eq!(refs.as_ref(), [block_ref]);
-        assert_eq!(
-            declared_refs.len(),
-            2,
-            "the shared declarations stay unchanged"
+        types::Validate::validate(&work).unwrap();
+        assert!(
+            local_work_class(&work)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported")
         );
     }
 }

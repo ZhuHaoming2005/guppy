@@ -7,22 +7,18 @@ use super::{
     ExternalCommand, Hash32, HostActor, HostConfig, HostError, HostStatus, LanePermits,
     LaneSenders, LocalWorkBody, LocalWorkTask, MAX_CONSECUTIVE_PRIORITY_COMMANDS, MessageId,
     PendingAction, PendingKind, PlannedTask, PriorityCommand, ProposalCompletion,
-    ProtocolStateJournal, SNAPSHOT_EXPORT_OVERLOADED, SNAPSHOT_EXPORT_READY,
-    SNAPSHOT_EXPORT_SOURCE_UNAVAILABLE, SNAPSHOT_INSTALL_INVALID, SNAPSHOT_INSTALL_VALID,
-    SendPeerTask, SharedContentAttachment, SnapshotExportCompletion, SnapshotInstallCompletion,
-    SyncObjectSelector, SyncTask, TaskCounts, TimerKey, TimerOperation, TimerTask, TimerToken,
-    Validate, ValidationCompletion, WorkAuthorization, authority_operation_id, completion_name,
-    durable_claim_backpressure, hash_borsh, map_engine_error, mpsc, next_turn_sequence, oneshot,
-    pending_local_work, require_active_timer, reserve_admitted_transition,
-    retained_attachment_bytes, timer_token, validate_data_source, watch, work_request_id,
+    SNAPSHOT_EXPORT_OVERLOADED, SNAPSHOT_EXPORT_READY, SNAPSHOT_EXPORT_SOURCE_UNAVAILABLE,
+    SNAPSHOT_INSTALL_INVALID, SNAPSHOT_INSTALL_VALID, SendPeerTask, SharedContentAttachment,
+    SnapshotExportCompletion, SnapshotInstallCompletion, SyncObjectSelector, SyncTask, TaskCounts,
+    TimerKey, TimerOperation, TimerTask, TimerToken, Validate, ValidationCompletion,
+    WorkAuthorization, authority_operation_id, completion_name, durable_claim_backpressure,
+    hash_borsh, map_engine_error, mpsc, next_turn_sequence, oneshot, pending_local_work,
+    require_active_timer, reserve_admitted_transition, retained_attachment_bytes, timer_token,
+    validate_data_source, watch, work_request_id,
 };
 
 impl HostActor {
-    pub(super) fn new(
-        config: HostConfig,
-        engine: Box<dyn ConsensusEngine>,
-        journal: Arc<dyn ProtocolStateJournal>,
-    ) -> Self {
+    pub(super) fn new(config: HostConfig, engine: Box<dyn ConsensusEngine>) -> Self {
         let attachment_budget = Arc::new(AttachmentByteBudget::new(
             config.max_inflight_attachment_bytes,
         ));
@@ -33,7 +29,6 @@ impl HostActor {
                 engine.status().recovery_complete,
             )),
             engine,
-            journal,
             turn_sequence: 0,
             authority_counter: 0,
             pending: BTreeMap::new(),
@@ -61,7 +56,7 @@ impl HostActor {
             if external_open && consecutive_priority_commands >= MAX_CONSECUTIVE_PRIORITY_COMMANDS {
                 match external_commands.try_recv() {
                     Ok(command) => {
-                        self.dispatch_input(command, &lanes, false).await?;
+                        self.dispatch_input(command, &lanes, false)?;
                         consecutive_priority_commands = 0;
                         continue;
                     }
@@ -92,7 +87,7 @@ impl HostActor {
                         external_open = false;
                         continue;
                     };
-                    self.dispatch_input(command, &lanes, false).await?;
+                    self.dispatch_input(command, &lanes, false)?;
                     consecutive_priority_commands = 0;
                 }
                 else => return Ok(()),
@@ -202,7 +197,7 @@ impl HostActor {
                     _ => false,
                 };
                 if local {
-                    self.dispatch_input(command, lanes, true).await?;
+                    self.dispatch_input(command, lanes, true)?;
                 } else {
                     let _ = command.reply.send(Err(HostError::InvalidExternalEvent(
                         "only host events and local loopback may use the local lane".into(),
@@ -224,7 +219,7 @@ impl HostActor {
                     let received = ingress
                         .as_ref()
                         .map_or_else(super::event_unix_ms, |i| Ok(i.received_unix_ms()))?;
-                    self.handle_completion(*completion, lanes, received).await
+                    self.handle_completion(*completion, lanes, received)
                 };
                 if self.durable_claim == Some(ticket)
                     && !matches!(
@@ -278,7 +273,7 @@ impl HostActor {
         }
     }
 
-    async fn dispatch_input(
+    fn dispatch_input(
         &mut self,
         ExternalCommand {
             event,
@@ -296,7 +291,6 @@ impl HostActor {
             Err(durable_claim_backpressure())
         } else {
             self.handle_input(event, lanes, local, received_unix_ms)
-                .await
         };
         let fatal_error = result
             .as_ref()
@@ -310,7 +304,7 @@ impl HostActor {
         Ok(())
     }
 
-    async fn handle_input(
+    fn handle_input(
         &mut self,
         event: Arc<EngineEvent>,
         lanes: &LaneSenders,
@@ -336,12 +330,11 @@ impl HostActor {
         // A loopback SEND cannot complete until its local input runs, so only
         // remote ingress leaves the configured completion progress reserve.
         let event = Arc::try_unwrap(event).unwrap_or_else(|shared| shared.as_ref().clone());
-        self.apply_admitted_event(event, lanes, !local, received_unix_ms)
-            .await?;
+        self.apply_admitted_event(event, lanes, !local, received_unix_ms)?;
         Ok(EventDisposition::Applied)
     }
 
-    async fn handle_completion(
+    fn handle_completion(
         &mut self,
         completion: ActionCompletion,
         lanes: &LaneSenders,
@@ -399,9 +392,7 @@ impl HostActor {
         if !nonterminal {
             self.retire(ticket.action_id, &pending);
         }
-        let result = self
-            .apply_admitted_event(event, lanes, false, received_unix_ms)
-            .await;
+        let result = self.apply_admitted_event(event, lanes, false, received_unix_ms);
         if !nonterminal && result.as_ref().is_err_and(|error| !error.is_fatal()) {
             self.restore(ticket.action_id, pending);
         }
@@ -562,22 +553,19 @@ impl HostActor {
             let transition =
                 self.engine
                     .on_event_with_admission(event, &mut |candidate, active| {
-                        admission = Some(
-                            Self::validate_transition(self.config.retain_protocol_state, candidate)
-                                .and_then(|()| {
-                                    reserve_admitted_transition(
-                                        &self.config,
-                                        &self.pending,
-                                        &self.pending_sync,
-                                        &self.attachment_budget,
-                                        lanes,
-                                        candidate,
-                                        &active.iter().cloned().collect(),
-                                        false,
-                                    )
-                                    .map(drop)
-                                }),
-                        );
+                        admission = Some(Self::validate_transition(candidate).and_then(|()| {
+                            reserve_admitted_transition(
+                                &self.config,
+                                &self.pending,
+                                &self.pending_sync,
+                                &self.attachment_budget,
+                                lanes,
+                                candidate,
+                                &active.iter().cloned().collect(),
+                                false,
+                            )
+                            .map(drop)
+                        }));
                         false
                     });
             match transition {
@@ -875,7 +863,7 @@ impl HostActor {
         }
     }
 
-    async fn apply_admitted_event(
+    fn apply_admitted_event(
         &mut self,
         event: EngineEvent,
         lanes: &LaneSenders,
@@ -933,9 +921,8 @@ impl HostActor {
         let ((permits, attachments), active) = reservation.ok_or_else(|| {
             HostError::InvalidTransition("engine bypassed transition admission".into())
         })?;
-        Self::validate_transition(self.config.retain_protocol_state, &transition)?;
-        self.publish_transition(transition, lanes, permits, attachments, active)
-            .await?;
+        Self::validate_transition(&transition)?;
+        self.publish_transition(transition, lanes, permits, attachments, active)?;
         self.engine_recovery_complete.store(
             self.engine.status().recovery_complete,
             super::Ordering::Release,
@@ -943,14 +930,11 @@ impl HostActor {
         Ok(())
     }
 
-    fn validate_transition(
-        retain_protocol_state: bool,
-        transition: &EngineTransition,
-    ) -> Result<(), HostError> {
+    fn validate_transition(transition: &EngineTransition) -> Result<(), HostError> {
         transition
             .validate()
             .map_err(|error| HostError::InvalidTransition(error.to_string()))?;
-        if !retain_protocol_state && !transition.stable_delta.operations.is_empty() {
+        if !transition.stable_delta.operations.is_empty() {
             return Err(HostError::InvalidTransition(
                 "stateless engine emitted protocol-state mutations".into(),
             ));
@@ -980,7 +964,7 @@ impl HostActor {
         Ok(())
     }
 
-    async fn publish_transition(
+    fn publish_transition(
         &mut self,
         transition: EngineTransition,
         lanes: &LaneSenders,
@@ -1121,19 +1105,7 @@ impl HostActor {
             ));
         }
         lanes.ensure_open()?;
-        // The actor is the only producer for these lanes. Once preflight has
-        // proven the actual turn fits, dropping the borrowed permits before durable
-        // I/O is safe: while this serialized turn awaits, receivers can only
-        // increase capacity. This also keeps the actor future Send.
-        drop(permits);
-        Self::apply_journal(
-            Arc::clone(&self.journal),
-            self.config.lifecycle_generation,
-            &transition.stable_delta,
-        )
-        .await?;
-        let mut permits = LanePermits::try_reserve_committed_turn(lanes, counts.lanes())?;
-
+        let mut permits = permits;
         for action_id in retire {
             self.pending.remove(&action_id);
             self.pending_sync.remove(&action_id);
@@ -1154,20 +1126,6 @@ impl HostActor {
         lanes.ensure_open()?;
         self.attachment_budget.capacity_changed.notify_waiters();
         Ok(())
-    }
-
-    async fn apply_journal(
-        journal: Arc<dyn ProtocolStateJournal>,
-        lifecycle_generation: u64,
-        stable_delta: &consensus_api::StableDelta,
-    ) -> Result<(), HostError> {
-        if stable_delta.operations.is_empty() {
-            return Ok(());
-        }
-        journal
-            .apply(lifecycle_generation, stable_delta)
-            .await
-            .map_err(|error| HostError::Journal(error.to_string()))
     }
 
     #[allow(clippy::too_many_arguments)]

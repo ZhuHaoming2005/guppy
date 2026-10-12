@@ -143,29 +143,9 @@ impl<T> BoundedSequenceMap<T> {
     }
 
     fn allocate_ordinal(&mut self) -> u128 {
-        if self.next_ordinal == u128::MAX {
-            self.resequence();
-        }
         let ordinal = self.next_ordinal;
-        self.next_ordinal += 1;
+        self.next_ordinal = ordinal.checked_add(1).expect("diagnostic ordinal overflow");
         ordinal
-    }
-
-    fn resequence(&mut self) {
-        let entries = &self.entries;
-        self.order.retain(|(ordinal, block_id)| {
-            entries
-                .get(block_id)
-                .is_some_and(|entry| entry.ordinal == *ordinal)
-        });
-        for (index, (ordinal, block_id)) in self.order.iter_mut().enumerate() {
-            *ordinal = u128::try_from(index).expect("usize ordinal fits u128");
-            self.entries
-                .get_mut(block_id)
-                .expect("compacted order entry remains resident")
-                .ordinal = *ordinal;
-        }
-        self.next_ordinal = u128::try_from(self.order.len()).expect("usize order length fits u128");
     }
 }
 

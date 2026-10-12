@@ -158,6 +158,7 @@ impl OutboundFragments {
         limits: FrameLimits,
         encoder: &mut crate::delta::Encoder,
     ) -> Result<Self, TransportError> {
+        let reuse_history = matches!(body, SessionBody::Protocol(_));
         let completion = WriteCompletion::for_body(&body);
         let chunk_bytes = limits
             .wire
@@ -177,11 +178,15 @@ impl OutboundFragments {
         }
         let deadline =
             tokio::time::Instant::now() + crate::bridge::frame_write_timeout(bytes.len());
-        let (bytes, decoded_bytes) = encoder.encode_shared(
-            &bytes,
-            limits.max_frame_bytes,
-            content.as_ref().map(|content| &content.delta),
-        )?;
+        let (bytes, decoded_bytes) = if reuse_history {
+            encoder.encode_shared(
+                &bytes,
+                limits.max_frame_bytes,
+                content.as_ref().map(|content| &content.delta),
+            )?
+        } else {
+            encoder.literal_shared(&bytes, limits.max_frame_bytes)?
+        };
         Ok(Self {
             deadline,
             bytes,
@@ -311,6 +316,40 @@ impl InboundFragments {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protocol_repeats_compress_after_literal_sync_on_the_same_lane() {
+        let sync = SessionBody::Sync(wire::SyncFrame {
+            kind: Some(6),
+            body_borsh: vec![2; 32768],
+        });
+        let protocol = SessionBody::Protocol(wire::ProtocolFrame {
+            message_core_borsh: Bytes::from(vec![3; 128]),
+            payload_borsh: Bytes::from(vec![7; 32768]),
+            auth_tag: vec![9; 64],
+            ..Default::default()
+        });
+        let mut encoder = crate::delta::Encoder::default();
+        let mut incoming = InboundFragments::default();
+        for (round, body) in [sync.clone(), protocol.clone(), sync, protocol]
+            .into_iter()
+            .enumerate()
+        {
+            let mut fragments =
+                OutboundFragments::with_encoder(body.clone(), None, limits(), &mut encoder)
+                    .unwrap();
+            if matches!(body, SessionBody::Sync(_)) {
+                assert_eq!(fragments.decoded_bytes, 0);
+            }
+            if round == 3 {
+                assert_ne!(fragments.decoded_bytes, 0);
+            }
+            let mut restored = None;
+            while !fragments.complete() {
+                restored = incoming.accept(fragments.next(1), limits()).unwrap();
+            }
+            assert_eq!(restored, Some(body));
+        }
+    }
 
     #[test]
     fn small_references_survive_mixed_history_and_protobuf_length_boundaries() {
@@ -426,6 +465,7 @@ mod tests {
                 )
                 .unwrap()
             });
+            assert!(outgoing.iter().all(|body| body.decoded_bytes == 0));
             let mut completed = [false; 3];
             while !completed.into_iter().all(|value| value) {
                 for index in 0..3 {
@@ -445,7 +485,7 @@ mod tests {
                         );
                         assert!(
                             InboundFragments::default()
-                                .accept(fragment.clone(), limits())
+                                .accept(SessionBody::Fragment(corrupt), limits())
                                 .is_err()
                         );
                     }

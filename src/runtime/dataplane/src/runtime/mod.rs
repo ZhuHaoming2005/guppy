@@ -21,15 +21,14 @@ use std::time::Instant;
 
 use crate::{
     AdmissionError, AdmissionLimits, AdmissionPool, AdmissionStatus, BoundedContentCache,
-    ContentInsertError, LedgerBlockingError, LedgerHandle, LedgerWorker, RestartBlocks,
-    RestartReferences, TransactionVerifier, content_byte_bound,
+    ContentInsertError, LedgerBlockingError, LedgerHandle, LedgerWorker, TransactionVerifier,
+    content_byte_bound,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use borsh::{BorshDeserialize, BorshSerialize};
 use consensus_api::{
     AvailableObject, EngineBootstrap, EngineEvent, EngineEventBody, EngineRuntimeContext,
-    FactoryError, ProtocolFactory, ProtocolStateRetention, SharedContentAttachment, StableDelta,
-    StableKvOp, StableStateEntry,
+    FactoryError, ProtocolFactory, ProtocolStateRetention, SharedContentAttachment,
 };
 use execution::StateSnapshot;
 use execution::{
@@ -38,27 +37,24 @@ use execution::{
 };
 use runtime_host::{
     ActionCompletion, ActionLanes, CompletionDisposition, DataSource, DeliveryTask,
-    DisabledProtocolStateJournal, EventDisposition, HostConfig, HostError, HostHandle,
-    HostRuntimeBindings, JournalError, JournalPersistence, LaneCapacities, LocalWorkTask,
-    MemoryProtocolStateJournal, ProposalCompletion, ProtocolStateJournal, RunMode, SendPeerTask,
-    SnapshotExportCompletion, SnapshotInstallCompletion, SyncTask, TransportOutcome,
+    EventDisposition, HostConfig, HostError, HostHandle, HostRuntimeBindings, LaneCapacities,
+    LocalWorkTask, ProposalCompletion, RunMode, SendPeerTask, SyncTask, TransportOutcome,
     ValidationCompletion, run_timer_lane, shared_attachment_byte_bound, spawn_host_with_bindings,
 };
 use runtime_transport::{AuthenticatedProtocol, LocalProtocolAuthenticator};
 use store::{
-    CheckpointSnapshotRecord, CheckpointStateInstall, FinalityRecord, FinalizedBatch,
-    FinalizedCursor, Head, InitialState, ProtocolStateMutation, Store, StoreDomain, StoreMode,
+    FinalityRecord, FinalizedBatch, FinalizedCursor, Head, InitialState, Store, StoreDomain,
+    StoreMode,
 };
 use tokio::task::JoinHandle;
 use types::{
-    ActionId, ActionObjectKind, ActionObjectRef, Address32, BlockId, BlockValue, ChainId,
-    ChangedAccount, ClientNativeProofPolicy, DecisionEvidence, DecisionValue, DeliveryBatchCore,
-    DeliveryCore, DeliveryIntent, FinalityEvidenceBundle, FinalityReferenceCore,
-    FinalityReferenceKind, FinalizedDeliveryCursor, FinalizedExecutionAnchor, FullBlock,
-    GenesisBlockCore, GenesisContext, Hash32, HistoricalLedgerRange, LocalWorkBody, MessageId,
-    NativeProofRef, NodeId, Nonce, ProtocolMessage, ReceiptMatchCore, ReplicaFinalizedReceipt,
-    ResolvedReceiptSet, SchedulerKind, SyncObjectSelector, SyncRequestCore, SyncScope, TxId,
-    Validate, ValidationError, WorkSubject,
+    ActionId, ActionObjectKind, ActionObjectRef, Address32, BlockId, BlockValue, ChangedAccount,
+    ClientNativeProofPolicy, DecisionEvidence, DecisionValue, DeliveryBatchCore, DeliveryCore,
+    DeliveryIntent, FinalityEvidenceBundle, FinalityReferenceCore, FinalityReferenceKind,
+    FinalizedDeliveryCursor, FinalizedExecutionAnchor, FullBlock, GenesisBlockCore, GenesisContext,
+    Hash32, LocalWorkBody, MessageId, NativeProofRef, NodeId, Nonce, ProtocolMessage,
+    ReceiptMatchCore, ReplicaFinalizedReceipt, ResolvedReceiptSet, SchedulerKind,
+    SyncObjectSelector, SyncRequestCore, SyncScope, TxId, Validate, ValidationError,
 };
 
 use self::bindings::{AbsoluteTiming, ProtocolBindings, timer_deadline};
@@ -71,15 +67,11 @@ pub mod bindings;
 
 mod coordinator;
 mod delivery;
-mod journal;
 mod send;
 mod sync;
 mod work;
-use coordinator::{
-    CoordinatorHandle, ProposalResult, SnapshotExportResult, spawn_coordinator_with_fatal,
-};
+use coordinator::{CoordinatorHandle, ProposalResult, spawn_coordinator_with_fatal};
 use delivery::{delivery_loop, request_fresh_transaction_wakeup};
-use journal::CoordinatorProtocolStateJournal;
 use send::{SendWorkerContext, send_loop, send_resident_capacity};
 use sync::{SyncWorkerContext, sync_loop};
 use work::spawn_local_work_workers;
@@ -625,7 +617,6 @@ struct ConsensusAssembly {
     signing_key: Arc<crypto::Ed25519KeyPair>,
     agreement_secret: Arc<crypto::X25519Secret>,
     resources: ResourceLimits,
-    protocol_state_journal: Arc<dyn ProtocolStateJournal>,
     absolute_timing: Option<Arc<dyn AbsoluteTiming>>,
     #[cfg(feature = "benchmark")]
     performance_metrics: Arc<PerformanceMetrics>,
@@ -678,13 +669,11 @@ impl ValidatorRuntime {
         }
         let boot_id = crypto::generate_boot_id()?;
         ensure!(
-            (verifier.descriptor().state_retention != ProtocolStateRetention::None)
-                == verifier.restart_state_codec().is_some(),
-            "protocol state retention and restart-state codec disagree"
+            verifier.descriptor().state_retention == ProtocolStateRetention::None
+                && verifier.restart_state_codec().is_none()
+                && !verifier.descriptor().execution_snapshots,
+            "private restart state and execution snapshots are unsupported"
         );
-        let retain_protocol_state = verifier
-            .descriptor()
-            .retains_protocol_state(!mode.memory_only());
         let fatal = Arc::new(RuntimeFailure::new());
         let coordinator = spawn_coordinator_with_fatal(
             node_id,
@@ -701,18 +690,6 @@ impl ValidatorRuntime {
         // Only runtime owners share this guard. Accepted storage jobs
         // may retain the coordinator, but cannot keep retrying after final exit.
         let storage_retry_lifecycle = Arc::new(coordinator.ledger.storage_retry_lifecycle());
-        let protocol_state_journal: Arc<dyn ProtocolStateJournal> =
-            match (retain_protocol_state, mode) {
-                (false, _) => Arc::new(DisabledProtocolStateJournal),
-                (true, NodeRunMode::Default) => Arc::new(CoordinatorProtocolStateJournal {
-                    coordinator: coordinator.clone(),
-                    verifier: Arc::clone(&verifier),
-                }),
-                #[cfg(not(feature = "performance"))]
-                (true, NodeRunMode::Debug) => Arc::new(MemoryProtocolStateJournal::new()),
-                #[cfg(feature = "performance")]
-                (true, NodeRunMode::Performance) => Arc::new(MemoryProtocolStateJournal::new()),
-            };
         let assembly = ConsensusAssembly {
             protocol: protocol.clone(),
             node_id,
@@ -723,7 +700,6 @@ impl ValidatorRuntime {
             signing_key: Arc::clone(&signing_key),
             agreement_secret: Arc::clone(&agreement_secret),
             resources: resources.clone(),
-            protocol_state_journal: Arc::clone(&protocol_state_journal),
             absolute_timing: absolute_timing.clone(),
             #[cfg(feature = "benchmark")]
             performance_metrics: Arc::clone(&performance_metrics),
@@ -1256,8 +1232,8 @@ impl ValidatorRuntime {
         self.consensus_changed.notify_waiters();
         if let Some(previous) = previous {
             previous.stop().await;
-            // Accepted journal/ledger writes own their completion even after
-            // the old host stops. Do not reload a projection ahead of them.
+            // Accepted ledger writes own their completion even after the old
+            // host stops. Advance only after their cursor update completes.
             self.coordinator.advance_generation().await?;
         }
         Ok(())
@@ -1483,7 +1459,6 @@ async fn start_consensus(
         signing_key,
         agreement_secret,
         resources,
-        protocol_state_journal: journal,
         absolute_timing,
         #[cfg(feature = "benchmark")]
         performance_metrics,
@@ -1508,12 +1483,7 @@ async fn start_consensus(
     let factory = Arc::clone(&protocol.factory);
     let verifier = factory.verifier_bundle();
     let descriptor = verifier.descriptor().clone();
-    let retain_protocol_state = descriptor.retains_protocol_state(!mode.memory_only());
     let startup = coordinator.startup_snapshot().await?;
-    let journal_for_load = Arc::clone(&journal);
-    let protocol_state_entries = tokio::task::spawn_blocking(move || journal_for_load.load())
-        .await?
-        .map_err(|error| anyhow!(error))?;
     let anchor = finalized_anchor(genesis_hash, startup.cursor.head);
     let restore = descriptor.semantics.capability.restore_projection_bits;
     let bootstrap = EngineBootstrap {
@@ -1524,11 +1494,7 @@ async fn start_consensus(
             last_contiguous_slot: startup.cursor.last_contiguous_slot,
             anchor: anchor.clone(),
         }),
-        protocol_state_entries: if restore & 0x0004 != 0 {
-            protocol_state_entries
-        } else {
-            Vec::new()
-        },
+        protocol_state_entries: Vec::new(),
     };
     bootstrap
         .validate()
@@ -1617,7 +1583,6 @@ async fn start_consensus(
     let running = spawn_host_with_bindings(
         HostConfig {
             mode: host_mode(mode),
-            retain_protocol_state,
             node_id,
             boot_id,
             lifecycle_generation: startup.lifecycle_generation,
@@ -1636,7 +1601,6 @@ async fn start_consensus(
             ingress_action_reserve,
         },
         engine,
-        journal,
         &HostRuntimeBindings { runtime_context },
     )?;
     let host = running.handle.clone();
@@ -1896,7 +1860,6 @@ fn spawn_lane_workers(
         failure,
         spool_capacity,
         max_pending_actions,
-        &durable_commit_gate,
         transaction_wakeup,
     ));
     tasks

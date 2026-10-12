@@ -15,8 +15,6 @@ mod admission;
 mod content;
 mod gossip;
 mod ledger;
-mod restart;
-mod snapshots;
 mod speculative;
 
 pub(crate) use adapter::TransactionVerifier;
@@ -27,10 +25,7 @@ pub(crate) use content::{BoundedContentCache, ContentInsertError, content_byte_b
 pub(crate) use gossip::{
     GossipBatch, GossipCoalescer, GossipConfig, GossipDisposition, GossipError, GossipRetryCursor,
 };
-pub(crate) use ledger::{
-    LedgerBlockingError, LedgerHandle, LedgerReadResponse, LedgerSubmitError, LedgerWorker,
-};
-pub(crate) use restart::{RestartBlocks, RestartReferences};
+pub(crate) use ledger::{LedgerBlockingError, LedgerHandle, LedgerSubmitError, LedgerWorker};
 pub(crate) use speculative::{RetainedBlock, reclaim_executed_branches};
 
 #[cfg(test)]

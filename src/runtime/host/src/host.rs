@@ -31,8 +31,8 @@ use types::{
 use crate::{
     ActionCompletion, ActionContext, ActionLanes, ActionTicket, AttachmentByteBudget,
     AttachmentByteReservation, DataSource, DeliveryTask, HostConfig, LaneCapacities, LaneSenders,
-    LocalWorkTask, ProposalCompletion, ProtocolStateJournal, RunMode, SendPeerTask,
-    SnapshotExportCompletion, SnapshotInstallCompletion, SyncTask, TimerTask, ValidationCompletion,
+    LocalWorkTask, ProposalCompletion, RunMode, SendPeerTask, SnapshotExportCompletion,
+    SnapshotInstallCompletion, SyncTask, TimerTask, ValidationCompletion,
     shared_attachment_byte_bound,
 };
 
@@ -101,8 +101,6 @@ pub enum HostError {
     ProtocolSafetyEvidence(Arc<ProtocolSafetyFault>),
     #[error("invalid engine transition: {0}")]
     InvalidTransition(String),
-    #[error("protocol-state journal failed: {0}")]
-    Journal(String),
     #[error("{0} action lane is closed")]
     LaneClosed(&'static str),
     #[error(
@@ -136,7 +134,6 @@ impl HostError {
             Self::EngineFault(_)
                 | Self::ProtocolSafetyEvidence(_)
                 | Self::InvalidTransition(_)
-                | Self::Journal(_)
                 | Self::LaneClosed(_)
                 | Self::Identity(_)
         )
@@ -516,26 +513,20 @@ pub struct HostRuntimeBindings {
 /// # Errors
 ///
 /// Returns [`HostError::InvalidConfiguration`] when queue bounds, identity,
-/// journal schema, or mode persistence do not match.
+/// or run-mode bindings do not match.
 pub fn spawn_host(
     config: HostConfig,
     engine: Box<dyn ConsensusEngine>,
-    journal: Arc<dyn ProtocolStateJournal>,
 ) -> Result<RunningHost, HostError> {
     let mut runtime_context = EngineRuntimeContext::new(config.boot_id, None);
     runtime_context.durable_storage = matches!(config.mode, RunMode::Default);
     runtime_context.inspect_full_state = matches!(config.mode, RunMode::Debug);
     runtime_context.proposal_pace_ms = config.mode.proposal_pace_ms();
-    spawn_host_with_bindings(
-        config,
-        engine,
-        journal,
-        &HostRuntimeBindings { runtime_context },
-    )
+    spawn_host_with_bindings(config, engine, &HostRuntimeBindings { runtime_context })
 }
 
 /// Starts a host after rebinding absolute-schedule evidence.
-/// This is the restart entry point for protocols that consume those ABI inputs.
+/// The engine receives the current process identity and schedule observation.
 ///
 /// # Errors
 ///
@@ -544,12 +535,9 @@ pub fn spawn_host(
 pub fn spawn_host_with_bindings(
     config: HostConfig,
     mut engine: Box<dyn ConsensusEngine>,
-    journal: Arc<dyn ProtocolStateJournal>,
     bindings: &HostRuntimeBindings,
 ) -> Result<RunningHost, HostError> {
-    let config = config
-        .validate(journal.as_ref())
-        .map_err(HostError::InvalidConfiguration)?;
+    let config = config.validate().map_err(HostError::InvalidConfiguration)?;
     let expected_durable_storage = matches!(config.mode, RunMode::Default);
     let expected_full_inspection = matches!(config.mode, RunMode::Debug);
     if bindings.runtime_context.boot_id != config.boot_id
@@ -578,7 +566,7 @@ pub fn spawn_host_with_bindings(
         timer: timer_tx,
         delivery: delivery_tx,
     };
-    let actor = HostActor::new(config, engine, journal);
+    let actor = HostActor::new(config, engine);
     let sync_actions = actor.sync_actions.subscribe();
     let safety_fault = Arc::clone(&actor.safety_fault);
     let ingress = Arc::clone(&actor.ingress);
@@ -666,7 +654,6 @@ enum PriorityCommand {
 struct HostActor {
     config: HostConfig,
     engine: Box<dyn ConsensusEngine>,
-    journal: Arc<dyn ProtocolStateJournal>,
     turn_sequence: u64,
     authority_counter: u64,
     pending: BTreeMap<ActionId, PendingAction>,
@@ -1178,20 +1165,6 @@ impl<'a> LanePermits<'a> {
                 limits.delivery,
                 progress.delivery,
             )?,
-        })
-    }
-
-    fn try_reserve_committed_turn(
-        lanes: &'a LaneSenders,
-        limits: LaneCapacities,
-    ) -> Result<Self, HostError> {
-        Self::try_reserve_turn(lanes, limits, LaneCapacities::uniform(0)).map_err(|error| {
-            match error {
-                HostError::Backpressured { .. } => HostError::Identity(
-                    "preflight lane headroom disappeared during a serialized turn".into(),
-                ),
-                other => other,
-            }
         })
     }
 }

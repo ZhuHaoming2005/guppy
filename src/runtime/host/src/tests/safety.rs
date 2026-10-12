@@ -70,9 +70,8 @@ async fn fault_is_shared_before_mailbox_close_and_survives_actor_teardown() {
     let fault = diagnostic();
     let original_bytes = fault.evidence.canonical_evidence_bytes.as_ptr();
     let running = spawn_host(
-        host_config(RunMode::Debug, false),
+        host_config(RunMode::Debug),
         Box::new(FaultEngine(Some(fault))),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     assert!(running.handle.protocol_safety_fault().is_none());

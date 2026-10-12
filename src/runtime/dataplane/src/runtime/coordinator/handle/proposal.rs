@@ -128,13 +128,10 @@ impl CoordinatorHandle {
         let mut reclaimed = false;
         loop {
             let result = self
-                .with_protocol_write_async(async || {
-                    self.call_async(false, |reply| CoordinatorCommand::InstallProposal {
-                        plan: Arc::clone(&plan),
-                        executed: Arc::clone(&executed),
-                        reply,
-                    })
-                    .await
+                .call_async(false, |reply| CoordinatorCommand::InstallProposal {
+                    plan: Arc::clone(&plan),
+                    executed: Arc::clone(&executed),
+                    reply,
                 })
                 .await;
             if !matches!(&result, Err(error) if error.to_string() == SPECULATIVE_CACHE_FULL) {
@@ -215,7 +212,6 @@ impl CoordinatorHandle {
             ParentReplayCapture::Ready(execution) => {
                 return Ok(ParentReplayResult::Ready(execution));
             }
-            ParentReplayCapture::Retry => return Ok(ParentReplayResult::Retry),
             ParentReplayCapture::Unavailable => return Ok(ParentReplayResult::Unavailable),
             ParentReplayCapture::Replay(plan) => plan,
         };
@@ -274,9 +270,7 @@ impl CoordinatorHandle {
                             ParentReplayResult::Ready(execution)
                         }
                         ParentReplayCapture::Unavailable => ParentReplayResult::Unavailable,
-                        ParentReplayCapture::Retry | ParentReplayCapture::Replay(_) => {
-                            ParentReplayResult::Retry
-                        }
+                        ParentReplayCapture::Replay(_) => ParentReplayResult::Retry,
                     });
                 }
                 Err(error) if error.to_string() == SPECULATIVE_CACHE_FULL => {}

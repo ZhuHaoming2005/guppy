@@ -12,9 +12,7 @@ use consensus_api::{
 };
 use types::{BootId, CanonicalActionBody, NodeId, TxId};
 
-use crate::{
-    ActionLanes, DisabledProtocolStateJournal, HostConfig, LaneCapacities, RunMode, spawn_host,
-};
+use crate::{ActionLanes, HostConfig, LaneCapacities, RunMode, spawn_host};
 
 use super::*;
 
@@ -84,7 +82,6 @@ async fn naturally_fired_timer_can_reschedule_the_same_scope() {
     let running = spawn_host(
         HostConfig {
             mode: RunMode::Debug,
-            retain_protocol_state: false,
             node_id: NodeId(1),
             boot_id: BootId([0x72; 32]),
             lifecycle_generation: 1,
@@ -96,7 +93,6 @@ async fn naturally_fired_timer_can_reschedule_the_same_scope() {
             ingress_action_reserve: LaneCapacities::uniform(1),
         },
         Box::new(ReschedulingTimerEngine { fired: 0 }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn timer host");
     let ActionLanes {

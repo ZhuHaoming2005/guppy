@@ -4,30 +4,24 @@ use super::{
     ActionObjectRef, Address32, AdmissionFailure, AdmissionInstallResult, AdmissionJob,
     AdmissionReply, AdmissionReservation, Arc, AvailableObject, BTreeMap, BlockId,
     BlockSyncResolvePlan, BlockValidationCapture, BlockValidationResult, BlockValue, BytePermit,
-    COMPACT_CHAIN_RESPONSE_BASE_BYTES, COORDINATOR_SNAPSHOT_TIMEOUT, CheckpointSnapshotRecord,
-    CheckpointStateInstall, CompactChainBlock, CoordinatorCommand, CoordinatorHandle,
-    DeliveryIntent, DeliveryResult, Duration, ExecutedBlock, ExecutionError,
-    ExecutionSnapshotResolvePlan, FinalizationPlan, FinalizationUpdate, FinalizedBatch,
-    GenerationAdvance, GossipRescanPage, HOST_BACKPRESSURE_RETRY_DELAY, Hash32, Head,
-    HistoricalLedgerRange, HostHandle, ImportedSyncObjects, Lifecycle, MaterializedSnapshotExport,
-    MaterializedSnapshotInstall, Nonce, Ordering, P2pHandle, ParentStamp, ParentState,
-    PeerBlockPlan, PreparedFinalization, ProposalFollowup, ProposalPlan, ProposalResult,
-    ProtocolStateMutation, ProtocolWritePlan, Reply, RestartReferences, Result, RuntimeSnapshot,
-    SPECULATIVE_CACHE_FULL, SharedContentAttachment, SnapshotExportPlan, SnapshotExportResult,
-    SnapshotInstallPlan, SyncObjectSelector, SyncResolvePlan, TxId, VecDeque, WorkSubject,
-    admission_input_charge, anyhow, bail, checkpoint_snapshot_object, ensure,
-    materialize_block_sync_objects, peer_input_charge, prepare_finalization, prepare_peer_blocks,
+    COMPACT_CHAIN_RESPONSE_BASE_BYTES, COORDINATOR_SNAPSHOT_TIMEOUT, CompactChainBlock,
+    CoordinatorCommand, CoordinatorHandle, DeliveryIntent, DeliveryResult, Duration, ExecutedBlock,
+    ExecutionError, FinalizationPlan, FinalizationUpdate, FinalizedBatch, GenerationAdvance,
+    GossipRescanPage, HOST_BACKPRESSURE_RETRY_DELAY, HostHandle, ImportedSyncObjects, Lifecycle,
+    Nonce, Ordering, P2pHandle, ParentStamp, ParentState, PeerBlockPlan, PreparedFinalization,
+    ProposalFollowup, ProposalPlan, ProposalResult, Reply, Result, RuntimeSnapshot,
+    SPECULATIVE_CACHE_FULL, SharedContentAttachment, SyncObjectSelector, SyncResolvePlan, TxId,
+    VecDeque, admission_input_charge, anyhow, bail, ensure, materialize_block_sync_objects,
+    peer_input_charge, prepare_finalization, prepare_peer_blocks,
 };
 #[cfg(feature = "benchmark")]
 use super::{CommittedBlockMeasurement, Instant};
 use super::{ParentReplayCapture, ParentReplayResult, block_value};
 
 mod admission;
-mod checkpoint;
 pub(super) mod content;
 mod content_leases;
 mod delivery;
-mod projection;
 mod proposal;
 mod queries;
 mod sync;

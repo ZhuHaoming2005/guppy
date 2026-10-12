@@ -63,12 +63,7 @@ async fn replacing_sync_authorization_retires_old_tickets_even_after_returning_t
         handle,
         mut lanes,
         task,
-    } = spawn_host(
-        host_config(RunMode::Debug, false),
-        Box::new(engine),
-        Arc::new(DisabledProtocolStateJournal),
-    )
-    .unwrap();
+    } = spawn_host(host_config(RunMode::Debug), Box::new(engine)).unwrap();
     let mut tickets = Vec::new();
     for serial in 0..3 {
         handle
@@ -207,7 +202,7 @@ impl ConsensusEngine for SaturatedSyncEngine {
 }
 
 async fn exercise_saturated_sync_rotation(block_lane: bool, retain_old: bool) {
-    let mut config = host_config(RunMode::Debug, false);
+    let mut config = host_config(RunMode::Debug);
     config.max_pending_actions = 10;
     config.ingress_action_reserve = LaneCapacities::uniform(1);
     config.lanes.sync = 5;
@@ -221,7 +216,6 @@ async fn exercise_saturated_sync_rotation(block_lane: bool, retain_old: bool) {
             retain_old,
             ..Default::default()
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     handle.submit_external(transaction_event(7)).await.unwrap();

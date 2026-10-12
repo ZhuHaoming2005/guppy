@@ -336,7 +336,6 @@ fn validate_resources(resources: &ResourceLimits) -> Result<()> {
     ensure!(
         resources.state_storage.max_cache_nodes > 0
             && resources.state_storage.max_database_bytes >= 1_048_576
-            && resources.state_storage.max_snapshot_archive_bytes >= 1_048_576
             && resources.max_pending_transactions > 0
             && resources.max_candidates_per_spend_key > 0
             && resources.max_delivery_items_per_batch > 0

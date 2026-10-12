@@ -147,31 +147,6 @@ pub struct FinalizedBatch {
     pub blocks: Vec<CommitBatch>,
 }
 
-/// One verified public execution snapshot installed at a certified checkpoint.
-///
-/// The snapshot replaces the complete account projection and advances the
-/// public head/slot cursor in one transaction. It does not synthesize missing
-/// blocks, transactions, certificates, or protocol-private state.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckpointStateInstall {
-    pub expected: FinalizedCursor,
-    pub target: Head,
-    pub last_contiguous_slot: u64,
-    pub state: execution::StateSnapshot,
-    pub snapshot: CheckpointSnapshotRecord,
-    pub max_retained_snapshots: usize,
-}
-
-/// Canonical public execution-snapshot bytes and their indexed anchor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckpointSnapshotRecord {
-    pub snapshot_id: Hash32,
-    pub anchor_block_id: BlockId,
-    pub height: u64,
-    pub state_root: Hash32,
-    pub canonical_bytes: Vec<u8>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredAccount {
     pub address: Address32,
@@ -274,50 +249,9 @@ pub struct StoredFinalizedTransaction {
     pub ledger_revision: u64,
 }
 
-/// One protocol-opaque update for the optional Default-mode host projection.
-///
-/// Host actions, ingress messages, and timers are outside this store. The
-/// store neither interprets protocol keys nor couples them to block commits.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProtocolStateMutation {
-    Put { key: Vec<u8>, value: Vec<u8> },
-    Delete { key: Vec<u8> },
-}
-
-impl ProtocolStateMutation {
-    #[must_use]
-    pub fn key(&self) -> &[u8] {
-        match self {
-            Self::Put { key, .. } | Self::Delete { key } => key,
-        }
-    }
-}
-
-/// Complete protocol-private projection loaded before engine construction.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredProtocolState {
-    pub lifecycle_generation: u64,
-    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-/// Executed public body retained for a private restart reference, not a vote log.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProtocolBlock {
-    pub block_id: BlockId,
-    pub height: u64,
-    pub canonical_bytes: Arc<[u8]>,
-}
-
-/// Body insertions and reclamation share the private-state transaction.
-#[derive(Clone, Debug, Default)]
-pub struct ProtocolBlockUpdate {
-    pub inserted: Vec<ProtocolBlock>,
-    pub removed: Vec<BlockId>,
-}
-
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("checkpoint state read failed: {0}")]
+    #[error("application state read failed: {0}")]
     StateRead(String),
     #[error("SQLite store operation failed: {0}")]
     Database(#[from] rusqlite::Error),
@@ -341,18 +275,6 @@ pub enum StoreError {
     LastContiguousSlotOverflow,
     #[error("ledger revision overflowed")]
     LedgerRevisionOverflow,
-    #[error("checkpoint execution height or delivery slot moved backwards")]
-    CheckpointRegression,
-    #[error("checkpoint at the current height does not name the current public head")]
-    CheckpointConflict,
-    #[error("checkpoint delivery slot trails its execution height")]
-    CheckpointSlotBehindHeight,
-    #[error("checkpoint snapshot catalog limit and bytes must be non-zero")]
-    InvalidCheckpointSnapshot,
-    #[error("checkpoint snapshot record does not match the install target")]
-    CheckpointSnapshotMismatch,
-    #[error("one checkpoint snapshot identity resolved to different public data")]
-    CheckpointSnapshotCollision,
     #[error(
         "finalized batch contains {blocks} blocks but advances only {delivered_slots} delivery slots"
     )]
@@ -375,12 +297,6 @@ pub enum StoreError {
     IntegerRange(&'static str),
     #[error("head height overflowed")]
     HeightOverflow,
-    #[error("protocol-state lifecycle generation must be non-zero")]
-    InvalidProtocolStateDomain,
-    #[error("protocol-state mutations must have non-empty, strictly ascending keys")]
-    ProtocolStateOrder,
-    #[error("protocol-state lifecycle generation moved backwards")]
-    ProtocolStateGenerationRegression,
 }
 
 /// Single-connection store intended to be owned by the ledger worker.
@@ -800,99 +716,6 @@ fn multi_value_placeholders(row_count: usize, parameters_per_row: usize) -> Stri
     vec![row; row_count].join(", ")
 }
 
-fn validate_checkpoint_snapshot(
-    snapshot: &CheckpointSnapshotRecord,
-    max_retained_snapshots: usize,
-) -> Result<(), StoreError> {
-    if snapshot.snapshot_id.is_zero()
-        || snapshot.canonical_bytes.is_empty()
-        || max_retained_snapshots == 0
-    {
-        return Err(StoreError::InvalidCheckpointSnapshot);
-    }
-    Ok(())
-}
-
-fn store_checkpoint_snapshot(
-    transaction: &rusqlite::Transaction<'_>,
-    snapshot: &CheckpointSnapshotRecord,
-    max_retained_snapshots: usize,
-) -> Result<(), StoreError> {
-    let height = sql_i64(snapshot.height, "checkpoint snapshot height")?;
-    if let Some(identical) = transaction
-        .query_row(
-            "SELECT anchor_block_id = ?2 AND height = ?3 AND state_root = ?4
-                    AND snapshot_bytes = ?5
-             FROM checkpoint_snapshots WHERE snapshot_id = ?1",
-            params![
-                snapshot.snapshot_id.as_bytes().as_slice(),
-                snapshot.anchor_block_id.as_bytes().as_slice(),
-                height,
-                snapshot.state_root.as_bytes().as_slice(),
-                snapshot.canonical_bytes.as_slice(),
-            ],
-            |row| row.get::<_, bool>(0),
-        )
-        .optional()?
-    {
-        if !identical {
-            return Err(StoreError::CheckpointSnapshotCollision);
-        }
-    } else if transaction
-        .query_row(
-            "SELECT 1 FROM checkpoint_snapshots
-             WHERE anchor_block_id = ?1 AND height = ?2 AND state_root = ?3",
-            params![
-                snapshot.anchor_block_id.as_bytes().as_slice(),
-                height,
-                snapshot.state_root.as_bytes().as_slice(),
-            ],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some()
-    {
-        return Err(StoreError::CheckpointSnapshotCollision);
-    } else {
-        transaction.execute(
-            "INSERT INTO checkpoint_snapshots(
-                 snapshot_id, anchor_block_id, height, state_root, snapshot_bytes
-             ) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                snapshot.snapshot_id.as_bytes().as_slice(),
-                snapshot.anchor_block_id.as_bytes().as_slice(),
-                height,
-                snapshot.state_root.as_bytes().as_slice(),
-                snapshot.canonical_bytes.as_slice(),
-            ],
-        )?;
-    }
-
-    let limit = i64::try_from(max_retained_snapshots)
-        .map_err(|_| StoreError::IntegerRange("checkpoint snapshot retention"))?;
-    let current = query_head(transaction)?.ok_or(StoreError::NotInitialized)?;
-    transaction.execute(
-        "DELETE FROM checkpoint_snapshots
-         WHERE snapshot_id NOT IN (
-              SELECT snapshot_id FROM checkpoint_snapshots
-              ORDER BY CASE
-                 WHEN snapshot_id = ?1 THEN 0
-                 WHEN anchor_block_id = ?2 AND height = ?3 AND state_root = ?4 THEN 1
-                 ELSE 2
-              END,
-             height DESC, snapshot_id DESC LIMIT ?5
-         )",
-        params![
-            snapshot.snapshot_id.as_bytes().as_slice(),
-            current.block_id.as_bytes().as_slice(),
-            sql_i64(current.height, "current checkpoint-retention height")?,
-            current.state_root.as_bytes().as_slice(),
-            limit,
-        ],
-    )?;
-    Ok(())
-}
-
 fn ensure_account_order(accounts: &[ChangedAccount]) -> Result<(), StoreError> {
     if accounts
         .windows(2)
@@ -916,40 +739,6 @@ fn validate_inline_finality_record(certificate: &[u8]) -> Result<(), &'static st
 }
 
 type RawBlock = (Vec<u8>, i64, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
-
-type RawCheckpointSnapshot = (Vec<u8>, Vec<u8>, i64, Vec<u8>, Vec<u8>);
-
-fn raw_checkpoint_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawCheckpointSnapshot> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-    ))
-}
-
-fn decode_checkpoint_snapshot(
-    raw: RawCheckpointSnapshot,
-) -> Result<CheckpointSnapshotRecord, StoreError> {
-    let (snapshot_id, anchor_block_id, height, state_root, canonical_bytes) = raw;
-    if canonical_bytes.is_empty() {
-        return Err(StoreError::Corrupt("empty checkpoint snapshot bytes"));
-    }
-    Ok(CheckpointSnapshotRecord {
-        snapshot_id: Hash32::new(fixed_bytes::<32>(snapshot_id, "checkpoint snapshot ID")?),
-        anchor_block_id: BlockId::new(fixed_bytes::<32>(
-            anchor_block_id,
-            "checkpoint snapshot anchor block ID",
-        )?),
-        height: nonnegative_u64(height, "checkpoint snapshot height")?,
-        state_root: Hash32::new(fixed_bytes::<32>(
-            state_root,
-            "checkpoint snapshot state root",
-        )?),
-        canonical_bytes,
-    })
-}
 
 fn raw_block_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawBlock> {
     Ok((

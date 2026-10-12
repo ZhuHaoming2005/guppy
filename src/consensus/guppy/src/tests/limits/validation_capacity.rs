@@ -74,7 +74,6 @@ async fn exercise_capacity() {
             node_id: NodeId(1),
             boot_id: types::BootId([77; 32]),
             lifecycle_generation: 1,
-            retain_protocol_state: false,
             engine_mailbox_capacity: 8,
             max_pending_actions: 64,
             lanes: LaneCapacities::uniform(16),
@@ -86,7 +85,6 @@ async fn exercise_capacity() {
             engine,
             now: now.clone(),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     let host = running.handle.clone();

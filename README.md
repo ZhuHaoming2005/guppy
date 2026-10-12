@@ -109,7 +109,7 @@ Detailed guides:
 | Topic | Document |
 |---|---|
 | Protocol ABI, registry features and extension steps | [Consensus integration](src/consensus/README.md) |
-| Scheduling, backpressure, transport, state and snapshots | [Runtime ownership](src/runtime/README.md) |
+| Scheduling, backpressure, transport and state | [Runtime ownership](src/runtime/README.md) |
 | Guppy rules, timing, configuration and tests | [Guppy implementation](src/consensus/guppy/README.md) |
 | Goldfish rules, proposal validation and configuration | [Goldfish implementation](src/consensus/goldfish/README.md) |
 | Filters, outputs and diagnostic loss limits | [Logging](src/apps/logging/README.md) |

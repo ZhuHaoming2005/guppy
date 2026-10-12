@@ -11,8 +11,7 @@ use execution::{
     ExecutionConfig, ExecutionPool, VerificationCache, VerificationCacheLimits, VerifiedTransaction,
 };
 use store::{
-    CommitBatch, FinalizedBatch, Head, InitialState, ProtocolStateMutation, Store, StoreDomain,
-    StoreError, StoreMode, StoredProtocolState,
+    CommitBatch, FinalizedBatch, Head, InitialState, Store, StoreDomain, StoreError, StoreMode,
 };
 use types::{
     Address32, Amount, Balance, BlockId, ChainId, ChangedAccount, Hash32, NodeId, Nonce,
@@ -234,129 +233,6 @@ fn sender_nonce_index_keeps_future_candidates_and_tracks_every_removal() {
             .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
-}
-
-#[test]
-fn restart_retention_keeps_ancestor_bodies_without_execution_or_rewrites() {
-    let parent = execution::ParentState {
-        block_id: BlockId([1; 32]),
-        height: 0,
-        state: execution::StateSnapshot::from_accounts::<types::InitialAccount>(&[]).unwrap(),
-    };
-    let first = execution::build_block_from_verified_allowing_empty(
-        execution_config(),
-        &parent,
-        [],
-        1,
-        1_000_000,
-    )
-    .unwrap();
-    let second = execution::build_block_from_verified_allowing_empty(
-        execution_config(),
-        &execution::ParentState {
-            block_id: first.block_id(),
-            height: 1,
-            state: first.post_state().clone(),
-        },
-        [],
-        1,
-        1_000_000,
-    )
-    .unwrap();
-    let first_id = first.block_id();
-    let second_id = second.block_id();
-    let graph = std::collections::BTreeMap::from([
-        (first_id, RetainedBlock::from_executed(&first)),
-        (second_id, RetainedBlock::from_executed(&second)),
-    ]);
-    drop(first);
-    drop(second);
-    // Sparse and dense reference indexes must retain the same resident chain.
-    // The dense case includes references whose bodies have already left memory.
-    for extras in [0, 16] {
-        let mut refs = vec![second_id];
-        refs.extend((0..extras).map(|byte| BlockId([byte + 32; 32])));
-        let mut indexed = RestartBlocks::new(
-            RestartReferences::from([(b"lock".to_vec(), Some(refs))]),
-            BTreeSet::new(),
-        );
-        assert_eq!(indexed.roots(&graph).collect::<Vec<_>>(), vec![second_id]);
-        let update = indexed.plan(&RestartReferences::new(), &graph, 0);
-        assert_eq!(
-            update
-                .inserted
-                .iter()
-                .map(|block| block.block_id)
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from([first_id, second_id])
-        );
-        indexed.committed(RestartReferences::new(), &update);
-        let release = RestartReferences::from([(b"lock".to_vec(), None)]);
-        let update = indexed.plan(&release, &graph, 0);
-        assert_eq!(update.inserted, [] as [store::ProtocolBlock; 0]);
-        assert_eq!(
-            update.removed.into_iter().collect::<BTreeSet<_>>(),
-            BTreeSet::from([first_id, second_id])
-        );
-    }
-    let empty = RestartBlocks::default();
-    assert_eq!(empty.roots(&graph).count(), 0);
-    assert_eq!(
-        empty.plan(&RestartReferences::new(), &graph, 0).inserted,
-        [] as [store::ProtocolBlock; 0]
-    );
-    let mut retention = RestartBlocks::default();
-    let changes = RestartReferences::from([(b"lock".to_vec(), Some(vec![second_id]))]);
-    let missing = retention.plan(&changes, &std::collections::BTreeMap::new(), 0);
-    assert!(missing.inserted.is_empty() && missing.removed.is_empty());
-    retention.committed(changes.clone(), &missing);
-    let update = retention.plan(&RestartReferences::new(), &graph, 0);
-    assert_eq!(
-        update.inserted.len(),
-        2,
-        "a child retains its unfinalized parent body without either execution"
-    );
-    retention.committed(RestartReferences::new(), &update);
-    let unchanged = retention.plan(&changes, &graph, 0);
-    assert!(unchanged.inserted.is_empty() && unchanged.removed.is_empty());
-    // Counts include duplicate references and references shared by distinct keys.
-    // Planning a rejected write must leave the committed roots intact.
-    let shared = RestartReferences::from([(b"other".to_vec(), Some(vec![second_id, second_id]))]);
-    let update = retention.plan(&shared, &graph, 0);
-    retention.committed(shared, &update);
-    let replacement = RestartReferences::from([(b"lock".to_vec(), Some(vec![first_id]))]);
-    let update = retention.plan(&replacement, &graph, 0);
-    assert!(update.inserted.is_empty() && update.removed.is_empty());
-    retention.committed(replacement, &update);
-    let remove_shared = RestartReferences::from([(b"other".to_vec(), None)]);
-    let update = retention.plan(&remove_shared, &graph, 0);
-    assert_eq!(update.removed, vec![second_id]);
-    assert!(retention.roots(&graph).any(|id| id == second_id));
-    retention.committed(remove_shared, &update);
-    let update = retention.plan(&changes, &graph, 0);
-    assert_eq!(update.inserted.len(), 1);
-    assert_eq!(update.inserted[0].block_id, second_id);
-    retention.committed(changes.clone(), &update);
-    let advanced = retention.plan(&changes, &graph, 1);
-    assert_eq!(advanced.removed, vec![first_id]);
-    retention.committed(changes, &advanced);
-    let released = retention.plan(
-        &RestartReferences::from([(b"lock".to_vec(), None)]),
-        &graph,
-        1,
-    );
-    assert_eq!(released.removed, vec![second_id]);
-    // Loading the reference index reconstructs the same retention plan.
-    let restored = RestartBlocks::new(
-        RestartReferences::from([(b"lock".to_vec(), Some(vec![second_id, second_id]))]),
-        BTreeSet::from([second_id]),
-    );
-    let restored_release = restored.plan(
-        &RestartReferences::from([(b"lock".to_vec(), None)]),
-        &graph,
-        1,
-    );
-    assert_eq!(restored_release.removed, released.removed);
 }
 
 #[test]
@@ -1387,25 +1263,6 @@ fn ledger_worker_commits_once_and_serves_reads_on_the_owner_thread() {
         .wait()
         .expect("stale response");
     assert!(matches!(stale, Err(StoreError::HeadMismatch)));
-    cloned_handle
-        .apply_protocol_state_blocking(
-            1,
-            vec![ProtocolStateMutation::Put {
-                key: b"stable".to_vec(),
-                value: vec![9],
-            }],
-            store::ProtocolBlockUpdate::default(),
-        )
-        .expect("apply protocol state through high-priority lane");
-    assert_eq!(
-        cloned_handle
-            .load_protocol_state_blocking()
-            .expect("load protocol state through high-priority lane"),
-        Some(StoredProtocolState {
-            lifecycle_generation: 1,
-            entries: vec![(b"stable".to_vec(), vec![9])],
-        }),
-    );
     let store = worker.shutdown().expect("join ledger worker");
     assert_eq!(
         store.load_head().expect("head after join"),

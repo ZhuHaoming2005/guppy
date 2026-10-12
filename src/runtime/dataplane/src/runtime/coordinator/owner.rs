@@ -68,10 +68,7 @@ pub(crate) async fn run_coordinator(
                 plan,
                 executed,
                 reply,
-            } => respond(
-                reply,
-                state.install_proposal_and_capture_write(&plan, executed),
-            ),
+            } => respond(reply, state.install_proposal(&plan, executed)),
             CoordinatorCommand::ReclaimSpeculative {
                 lifecycle_generation,
                 roots,
@@ -162,10 +159,7 @@ pub(crate) async fn run_coordinator(
                 plan,
                 staged_parent_first,
                 reply,
-            } => respond(
-                reply,
-                state.install_peer_blocks_and_capture_write(&plan, staged_parent_first),
-            ),
+            } => respond(reply, state.install_peer_blocks(&plan, staged_parent_first)),
             CoordinatorCommand::IngestContent {
                 lifecycle_generation,
                 attachments,
@@ -202,84 +196,6 @@ pub(crate) async fn run_coordinator(
                 reply,
                 state.cache_block_content(lifecycle_generation, &prepared),
             ),
-            CoordinatorCommand::CaptureSnapshotExport {
-                lifecycle_generation,
-                range,
-                expected_snapshot_id,
-                reply,
-            } => {
-                let result = state
-                    .ensure_generation(lifecycle_generation)
-                    .and_then(|()| {
-                        state.capture_snapshot_export_plan(
-                            lifecycle_generation,
-                            range,
-                            expected_snapshot_id,
-                        )
-                    });
-                respond(reply, result);
-            }
-            CoordinatorCommand::PublishSnapshotExport {
-                lifecycle_generation,
-                object,
-                reply,
-            } => {
-                let result = state
-                    .ensure_generation(lifecycle_generation)
-                    .and_then(|()| state.publish_snapshot_export(object));
-                respond(reply, result);
-            }
-            CoordinatorCommand::CaptureSnapshotInstall {
-                lifecycle_generation,
-                snapshot_ref,
-                last_contiguous_slot,
-                subject,
-                reply,
-            } => {
-                let result = state.ensure_generation(lifecycle_generation).map(|()| {
-                    state.capture_snapshot_install_plan(
-                        lifecycle_generation,
-                        &snapshot_ref,
-                        last_contiguous_slot,
-                        &subject,
-                    )
-                });
-                respond(reply, result);
-            }
-            CoordinatorCommand::AuthorizeSnapshotInstall {
-                stamp,
-                snapshot_id,
-                target,
-                last_contiguous_slot,
-                canonical_bytes,
-                reply,
-            } => {
-                let result = state.authorize_snapshot_install(
-                    stamp,
-                    snapshot_id,
-                    target,
-                    last_contiguous_slot,
-                    canonical_bytes,
-                );
-                respond(reply, result);
-            }
-            CoordinatorCommand::CompleteSnapshotInstall {
-                authorization,
-                cursor,
-                state: checkpoint_state,
-                reply,
-            } => {
-                let result =
-                    state.complete_snapshot_install(authorization, cursor, checkpoint_state);
-                respond(reply, result);
-            }
-            CoordinatorCommand::CancelSnapshotInstall {
-                authorization,
-                reply,
-            } => {
-                state.cancel_snapshot_install(authorization);
-                respond(reply, Ok(()));
-            }
             CoordinatorCommand::CaptureFinalization {
                 lifecycle_generation,
                 prepared,
@@ -311,22 +227,6 @@ pub(crate) async fn run_coordinator(
             ),
             CoordinatorCommand::PendingTransaction { tx_id, reply } => {
                 respond(reply, Ok(state.pending_transaction(tx_id)));
-            }
-            CoordinatorCommand::CaptureProtocolWrite {
-                lifecycle_generation,
-                mutations,
-                references,
-                reply,
-            } => respond(
-                reply,
-                state.capture_protocol_write(lifecycle_generation, mutations, references),
-            ),
-            CoordinatorCommand::CompleteProtocolWrite {
-                plan,
-                stored,
-                reply,
-            } => {
-                respond(reply, state.complete_protocol_write(plan, stored));
             }
             CoordinatorCommand::AdvanceGeneration { reply } => {
                 respond(reply, state.advance_generation());

@@ -1,12 +1,10 @@
 //! Sync work outside the coordinator owner.
 
 use super::{
-    Arc, AvailableObject, BlockSyncResolvePlan, BytePermit, CheckpointSnapshotRecord,
-    CoordinatorCommand, CoordinatorHandle, ExecutedBlock, ExecutionSnapshotResolvePlan, HostHandle,
-    ImportedSyncObjects, ParentReplayResult, ParentState, PeerBlockPlan, Result,
-    SPECULATIVE_CACHE_FULL, SyncObjectSelector, SyncResolvePlan, anyhow, bail,
-    checkpoint_snapshot_object, ensure, materialize_block_sync_objects, peer_input_charge,
-    prepare_peer_blocks,
+    Arc, AvailableObject, BlockSyncResolvePlan, BytePermit, CoordinatorCommand, CoordinatorHandle,
+    ExecutedBlock, HostHandle, ImportedSyncObjects, ParentReplayResult, ParentState, PeerBlockPlan,
+    Result, SPECULATIVE_CACHE_FULL, SyncObjectSelector, SyncResolvePlan, anyhow, bail, ensure,
+    materialize_block_sync_objects, peer_input_charge, prepare_peer_blocks,
 };
 use anyhow::Context;
 use types::Validate;
@@ -83,12 +81,7 @@ impl CoordinatorHandle {
     ) -> Result<Vec<AvailableObject>> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            this.resolve_sync_request_blocking(
-                generation,
-                request.selector.clone(),
-                Some(&request),
-                || {},
-            )
+            this.resolve_sync_request_blocking(generation, request.selector.clone(), || {})
         })
         .await?
     }
@@ -99,42 +92,16 @@ impl CoordinatorHandle {
         selector: SyncObjectSelector,
         before_materialize: impl FnOnce(),
     ) -> Result<Vec<AvailableObject>> {
-        self.resolve_sync_request_blocking(generation, selector, None, before_materialize)
+        self.resolve_sync_request_blocking(generation, selector, before_materialize)
     }
 
     fn resolve_sync_request_blocking(
         &self,
         lifecycle_generation: u64,
         selector: SyncObjectSelector,
-        request: Option<&types::SyncRequestCore>,
         before_materialize: impl FnOnce(),
     ) -> Result<Vec<AvailableObject>> {
         selector.validate()?;
-        if let SyncObjectSelector::ContentObject {
-            content_object_kind: 9,
-            object_id,
-        } = selector
-        {
-            let bytes = if let Some(request) = request {
-                self.snapshot_archive()?.serve_page(
-                    request,
-                    object_id,
-                    self.peer_max_object_bytes,
-                )?
-            } else {
-                let Some(bytes) = self.snapshot_archive()?.page(object_id)? else {
-                    return Ok(Vec::new());
-                };
-                bytes
-            };
-            return Ok(vec![AvailableObject {
-                object_ref: types::ActionObjectRef {
-                    object_kind: types::ActionObjectKind::ExecutionSnapshotPage,
-                    object_id,
-                },
-                canonical_bytes: bytes,
-            }]);
-        }
         let archive_selector = match &selector {
             SyncObjectSelector::ProtocolObject {
                 protocol_object_kind,
@@ -184,9 +151,6 @@ impl CoordinatorHandle {
                 Ok(objects)
             }
             SyncResolvePlan::Blocks(plan) => self.materialize_block_sync(plan),
-            SyncResolvePlan::ExecutionSnapshot(plan) => {
-                self.materialize_execution_snapshot_sync(&plan, request)
-            }
         }
     }
 
@@ -247,83 +211,6 @@ impl CoordinatorHandle {
         .map_err(anyhow::Error::msg)
     }
 
-    pub(in crate::runtime) fn materialize_execution_snapshot_sync(
-        &self,
-        plan: &ExecutionSnapshotResolvePlan,
-        request: Option<&types::SyncRequestCore>,
-    ) -> Result<Vec<AvailableObject>> {
-        let read = self.ledger.reserve_checkpoint_snapshot_read_by_anchor(
-            plan.anchor_block_id,
-            plan.height,
-            plan.state_root,
-            self.peer_max_object_bytes,
-        );
-        let mut stored = self.snapshot_archive()?.read_snapshot(read)?;
-        if let Some(crate::snapshots::ArchivedSnapshot {
-            record,
-            lease: _lease,
-        }) = stored.take()
-        {
-            ensure!(
-                record.anchor_block_id == plan.anchor_block_id
-                    && record.height == plan.height
-                    && record.state_root == plan.state_root,
-                "stored execution snapshot differs from its requested anchor"
-            );
-            let object = plan
-                .codec
-                .validate_snapshot_record(record)
-                .map_err(anyhow::Error::msg)?;
-            self.retain_source_manifest(request, &object)?;
-            return Ok(vec![object]);
-        }
-        let Some(state) = &plan.captured_state else {
-            return Ok(Vec::new());
-        };
-        let archived = plan
-            .codec
-            .materialize_snapshot_record(plan.anchor_block_id, plan.height, state)
-            .map_err(anyhow::Error::msg)?;
-        let crate::snapshots::ArchivedSnapshot {
-            record,
-            lease: _lease,
-        } = archived;
-        ensure!(
-            record.anchor_block_id == plan.anchor_block_id
-                && record.height == plan.height
-                && record.state_root == plan.state_root,
-            "materialized execution snapshot differs from its requested anchor"
-        );
-        let record = self
-            .store_checkpoint_snapshot_blocking(record, plan.max_retained_snapshots)
-            .map_err(|error| anyhow!(error.to_string()))?;
-        let object = checkpoint_snapshot_object(record);
-        self.retain_source_manifest(request, &object)?;
-        Ok(vec![object])
-    }
-
-    fn retain_source_manifest(
-        &self,
-        request: Option<&types::SyncRequestCore>,
-        object: &AvailableObject,
-    ) -> Result<()> {
-        if let Some(request) = request {
-            let manifest = crate::snapshots::decode_manifest(
-                &object.object_ref,
-                &object.canonical_bytes,
-                request.scope.chain_id,
-                request.scope.genesis_hash,
-                self.peer_max_object_bytes,
-            )?;
-            self.snapshot_archive()?.serve_manifest(
-                request,
-                object.object_ref.object_id,
-                &manifest,
-            )?;
-        }
-        Ok(())
-    }
-
     pub(in crate::runtime) async fn import_peer_sync(
         &self,
         host: Option<HostHandle>,
@@ -341,63 +228,10 @@ impl CoordinatorHandle {
                 });
         }
         let this = self.clone();
-        if matches!(selector, SyncObjectSelector::ExecutionSnapshot { .. }) {
-            let permit = self
-                .peer_budget
-                .try_acquire(peer_input_charge(&objects)?)
-                .context("peer snapshot preparation byte budget is full")?;
-            return tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                ensure!(objects.len() == 1, "snapshot SYNC must return one object");
-                let plan = this.call(false, |reply| CoordinatorCommand::CaptureSync {
-                    lifecycle_generation,
-                    selector,
-                    reply,
-                })?;
-                let SyncResolvePlan::ExecutionSnapshot(plan) = plan else {
-                    bail!("snapshot SYNC captured a non-snapshot plan");
-                };
-                let object = objects.into_iter().next().expect("snapshot count checked");
-                object.object_ref.validate()?;
-                let manifest = plan
-                    .codec
-                    .validate_snapshot_object(
-                        &object,
-                        plan.anchor_block_id,
-                        plan.height,
-                        plan.state_root,
-                    )
-                    .map_err(anyhow::Error::msg)?;
-                // Peer data is fully checked before it enters the durable catalog.
-                plan.codec.archive.reconstruct(
-                    &manifest,
-                    plan.codec.max_object_bytes,
-                    plan.codec.storage.clone(),
-                )?;
-                let _archived = this.snapshot_archive()?.publish(&manifest)?;
-                let record = this.store_checkpoint_snapshot_blocking(
-                    CheckpointSnapshotRecord {
-                        snapshot_id: object.object_ref.object_id,
-                        anchor_block_id: plan.anchor_block_id,
-                        height: plan.height,
-                        state_root: plan.state_root,
-                        canonical_bytes: object.canonical_bytes,
-                    },
-                    plan.max_retained_snapshots,
-                )?;
-                let object = checkpoint_snapshot_object(record);
-                this.call(false, |reply| CoordinatorCommand::PublishSnapshotExport {
-                    lifecycle_generation,
-                    object: object.clone(),
-                    reply,
-                })?;
-                Ok(ImportedSyncObjects {
-                    objects: vec![object],
-                    execution: None,
-                })
-            })
-            .await?;
-        }
+        ensure!(
+            !matches!(selector, SyncObjectSelector::ExecutionSnapshot { .. }),
+            "execution snapshots are unsupported"
+        );
         if !matches!(
             selector,
             SyncObjectSelector::Block { .. } | SyncObjectSelector::BlockAncestry { .. }
@@ -560,13 +394,10 @@ impl CoordinatorHandle {
         let mut reclaimed = false;
         loop {
             let result = self
-                .with_protocol_write_async(async || {
-                    self.call_async(false, |reply| CoordinatorCommand::InstallPeerBlocks {
-                        plan: Arc::clone(plan),
-                        staged_parent_first: staged_parent_first.to_vec(),
-                        reply,
-                    })
-                    .await
+                .call_async(false, |reply| CoordinatorCommand::InstallPeerBlocks {
+                    plan: Arc::clone(plan),
+                    staged_parent_first: staged_parent_first.to_vec(),
+                    reply,
                 })
                 .await;
             if !matches!(&result, Err(error) if error.to_string() == SPECULATIVE_CACHE_FULL) {

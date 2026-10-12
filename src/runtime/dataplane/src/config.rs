@@ -102,8 +102,6 @@ impl Default for NetworkTuning {
 pub struct StateStorageLimits {
     pub max_cache_nodes: usize,
     pub max_database_bytes: u64,
-    #[serde(default = "default_snapshot_archive_bytes")]
-    pub max_snapshot_archive_bytes: u64,
 }
 
 impl Default for StateStorageLimits {
@@ -111,7 +109,6 @@ impl Default for StateStorageLimits {
         Self {
             max_cache_nodes: 32768,
             max_database_bytes: 4 * 1024 * 1024 * 1024,
-            max_snapshot_archive_bytes: default_snapshot_archive_bytes(),
         }
     }
 }
@@ -157,8 +154,4 @@ impl core::fmt::Debug for LoadedP2pConfig {
             .field("peer_tls_leaf_count", &self.peers_by_tls_leaf.len())
             .finish_non_exhaustive()
     }
-}
-
-const fn default_snapshot_archive_bytes() -> u64 {
-    128 * 1024 * 1024
 }

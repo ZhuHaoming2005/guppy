@@ -1,7 +1,5 @@
 use types::{BootId, NodeId};
 
-use crate::{JournalPersistence, ProtocolStateJournal};
-
 /// Mutable-storage and evidence boundary selected by the node composition root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunMode {
@@ -93,8 +91,6 @@ impl LaneCapacities {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostConfig {
     pub mode: RunMode,
-    /// Whether the selected engine owns a restart projection in this mode.
-    pub retain_protocol_state: bool,
     pub node_id: NodeId,
     pub boot_id: BootId,
     pub lifecycle_generation: u64,
@@ -121,7 +117,7 @@ pub struct HostConfig {
 }
 
 impl HostConfig {
-    pub(crate) fn validate(self, journal: &dyn ProtocolStateJournal) -> Result<Self, String> {
+    pub(crate) fn validate(self) -> Result<Self, String> {
         if self.node_id.get() == 0 || self.boot_id.is_zero() || self.lifecycle_generation == 0 {
             return Err("node_id, boot_id, and lifecycle_generation must be non-zero".into());
         }
@@ -167,21 +163,6 @@ impl HostConfig {
                     .into(),
             );
         }
-        let persistence = journal.persistence();
-        match (self.retain_protocol_state, self.mode, persistence) {
-            (false, _, JournalPersistence::Disabled) => Ok(self),
-            (false, _, _) => Err("stateless protocols must use a disabled journal".into()),
-            (true, RunMode::Default, JournalPersistence::Durable)
-            | (true, RunMode::Debug | RunMode::Performance, JournalPersistence::Volatile) => {
-                Ok(self)
-            }
-            (true, RunMode::Default, _) => {
-                Err("Default mode requires a durable protocol-state journal".into())
-            }
-            (true, RunMode::Debug | RunMode::Performance, _) => Err(
-                "Debug and Performance modes require a process-volatile protocol-state journal"
-                    .into(),
-            ),
-        }
+        Ok(self)
     }
 }

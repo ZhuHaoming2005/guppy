@@ -1,20 +1,17 @@
 use super::{
-    Address32, Arc, BLOCK_ANCESTRY_QUERY, BTreeSet, BlockId, CheckpointSnapshotRecord,
-    CheckpointStateInstall, Connection, Duration, FinalityRecord, FinalizedBatch, FinalizedCursor,
-    Hash32, Head, InitialState, MAX_SQL_PARAMETERS, OptionalExtension, PreparedFinalizedBatch,
-    ProtocolBlock, ProtocolBlockUpdate, ProtocolStateMutation, RECENT_CHAIN_BLOCK_BYTES,
-    RECENT_CHAIN_PAGE_SIZE, RecentChainBlock, RecentChainPage, SCHEMA, Store, StoreDomain,
-    StoreError, StoreMode, StoredAccount, StoredBlock, StoredFinalizedBlock,
-    StoredFinalizedTransaction, StoredProtocolState, StoredTransaction, TransactionBehavior, TxId,
-    configure_connection, decode_account, decode_account_row, decode_block,
-    decode_block_ancestry_row, decode_checkpoint_snapshot, decode_finality_record,
+    Address32, BLOCK_ANCESTRY_QUERY, BTreeSet, BlockId, Connection, Duration, FinalityRecord,
+    FinalizedBatch, FinalizedCursor, Hash32, Head, InitialState, MAX_SQL_PARAMETERS,
+    OptionalExtension, PreparedFinalizedBatch, RECENT_CHAIN_BLOCK_BYTES, RECENT_CHAIN_PAGE_SIZE,
+    RecentChainBlock, RecentChainPage, SCHEMA, Store, StoreDomain, StoreError, StoreMode,
+    StoredAccount, StoredBlock, StoredFinalizedBlock, StoredFinalizedTransaction,
+    StoredTransaction, TransactionBehavior, TxId, configure_connection, decode_account,
+    decode_account_row, decode_block, decode_block_ancestry_row, decode_finality_record,
     decode_recent_chain_row, ensure_account_order, fixed_bytes, insert_finalized_blocks,
     insert_transaction_index, nonnegative_u32, nonnegative_u64, params, params_from_iter,
     project_recent_chain_block, query_finalized_cursor, query_head, raw_block_row,
-    raw_checkpoint_snapshot_row, recent_chain_block_charge, sql_i64, store_checkpoint_snapshot,
-    upsert_accounts, upsert_prepared_accounts, validate_block_chain, validate_checkpoint_snapshot,
-    validate_finalized_transaction_projection, validate_inline_finality_record,
-    validate_stored_block_projection,
+    recent_chain_block_charge, sql_i64, upsert_accounts, upsert_prepared_accounts,
+    validate_block_chain, validate_finalized_transaction_projection,
+    validate_inline_finality_record, validate_stored_block_projection,
 };
 
 pub(super) fn account_page_query(after: Option<Address32>) -> &'static str {
@@ -322,237 +319,6 @@ impl Store {
                 bytes.ok_or(StoreError::Corrupt("missing public protocol object bytes"))
             })
             .transpose()
-    }
-
-    fn stage_checkpoint_accounts(
-        &mut self,
-        state: &execution::StateSnapshot,
-        height: i64,
-    ) -> Result<(), StoreError> {
-        // Only inactive tables are cleared. The visible accounts/head pair is
-        // unchanged throughout materialization and any failed final CAS.
-        self.connection.execute_batch(
-            "DROP TABLE IF EXISTS accounts_stage;
-            CREATE TABLE accounts_stage (
-                address BLOB PRIMARY KEY CHECK(length(address)=32),
-                balance BLOB NOT NULL CHECK(length(balance)=16),
-                next_nonce BLOB NOT NULL CHECK(length(next_nonce)=8),
-                updated_height INTEGER NOT NULL CHECK(updated_height>=0)
-            ) WITHOUT ROWID, STRICT;",
-        )?;
-        let transaction = self.connection.transaction()?;
-        {
-            let mut insert =
-                transaction.prepare_cached("INSERT INTO accounts_stage VALUES(?1,?2,?3,?4)")?;
-            for account in state.try_iter_accounts(false) {
-                let (address, account) =
-                    account.map_err(|error| StoreError::StateRead(error.to_string()))?;
-                insert.execute(params![
-                    address.as_bytes().as_slice(),
-                    account.balance.get().to_be_bytes().as_slice(),
-                    account.next_nonce.get().to_be_bytes().as_slice(),
-                    height
-                ])?;
-            }
-        }
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Returns the bounded durable checkpoint catalog for archive retention.
-    /// # Errors
-    /// Returns a database or malformed-identifier error.
-    pub fn load_checkpoint_snapshot_ids(&self) -> Result<Vec<Hash32>, StoreError> {
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT snapshot_id FROM checkpoint_snapshots ORDER BY snapshot_id")?;
-        let mut rows = statement.query([])?;
-        let mut ids = Vec::new();
-        while let Some(row) = rows.next()? {
-            ids.push(Hash32(fixed_bytes::<32>(row.get(0)?, "snapshot ID")?));
-        }
-        Ok(ids)
-    }
-
-    /// Atomically installs a verified public checkpoint snapshot.
-    ///
-    /// The caller is responsible for validating the snapshot's content ID,
-    /// state root, chain domain, and certified anchor. This narrow store
-    /// transaction checks cursor monotonicity, replaces the full account
-    /// projection, and advances the public head without inventing historical
-    /// block or transaction rows.
-    ///
-    /// # Errors
-    /// Returns a cursor, monotonicity, account-order, integer-range, or database
-    /// error. No partial account/head update is committed.
-    pub fn install_checkpoint_state(
-        &mut self,
-        install: &CheckpointStateInstall,
-    ) -> Result<FinalizedCursor, StoreError> {
-        if install.target.height < install.expected.head.height
-            || install.last_contiguous_slot < install.expected.last_contiguous_slot
-        {
-            return Err(StoreError::CheckpointRegression);
-        }
-        if install.last_contiguous_slot < install.target.height {
-            return Err(StoreError::CheckpointSlotBehindHeight);
-        }
-        if install.snapshot.anchor_block_id != install.target.block_id
-            || install.snapshot.height != install.target.height
-            || install.snapshot.state_root != install.target.state_root
-        {
-            return Err(StoreError::CheckpointSnapshotMismatch);
-        }
-        validate_checkpoint_snapshot(&install.snapshot, install.max_retained_snapshots)?;
-        if install.target.height == install.expected.head.height
-            && install.target != install.expected.head
-        {
-            return Err(StoreError::CheckpointConflict);
-        }
-
-        let height = sql_i64(install.target.height, "checkpoint height")?;
-        let slot = sql_i64(
-            install.last_contiguous_slot,
-            "checkpoint last contiguous slot",
-        )?;
-        let replace_accounts = install.target != install.expected.head;
-        if replace_accounts {
-            self.stage_checkpoint_accounts(&install.state, height)?;
-        }
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let actual = query_finalized_cursor(&transaction)?.ok_or(StoreError::NotInitialized)?;
-        if actual.head != install.expected.head {
-            return Err(StoreError::HeadMismatch);
-        }
-        if actual.ledger_revision != install.expected.ledger_revision
-            || actual.last_contiguous_slot != install.expected.last_contiguous_slot
-        {
-            return Err(StoreError::FinalizedCursorMismatch);
-        }
-        if install.target == actual.head
-            && install.last_contiguous_slot == actual.last_contiguous_slot
-        {
-            store_checkpoint_snapshot(
-                &transaction,
-                &install.snapshot,
-                install.max_retained_snapshots,
-            )?;
-            transaction.commit()?;
-            return Ok(actual);
-        }
-
-        let ledger_revision = actual
-            .ledger_revision
-            .checked_add(1)
-            .ok_or(StoreError::LedgerRevisionOverflow)?;
-        let revision = sql_i64(ledger_revision, "checkpoint ledger revision")?;
-        if replace_accounts {
-            transaction.execute_batch(
-                "ALTER TABLE accounts RENAME TO accounts_retired;
-                ALTER TABLE accounts_stage RENAME TO accounts;
-                 DROP TABLE accounts_retired;",
-            )?;
-        }
-        store_checkpoint_snapshot(
-            &transaction,
-            &install.snapshot,
-            install.max_retained_snapshots,
-        )?;
-        let updated = transaction.execute(
-            "UPDATE head SET
-                 height = ?1,
-                 block_id = ?2,
-                 state_root = ?3,
-                 ledger_revision = ?4,
-                 last_contiguous_slot = ?5
-             WHERE singleton = 1",
-            params![
-                height,
-                install.target.block_id.as_bytes().as_slice(),
-                install.target.state_root.as_bytes().as_slice(),
-                revision,
-                slot,
-            ],
-        )?;
-        if updated != 1 {
-            return Err(StoreError::Corrupt("head singleton is missing"));
-        }
-        transaction.commit()?;
-        Ok(FinalizedCursor {
-            head: install.target,
-            ledger_revision,
-            last_contiguous_slot: install.last_contiguous_slot,
-        })
-    }
-
-    /// Saves one validated canonical execution snapshot in the bounded public
-    /// checkpoint catalog.
-    ///
-    /// # Errors
-    /// Returns an identity, limit, integer-range, or database error. An
-    /// identity collision and catalog pruning are covered by one transaction.
-    pub fn store_checkpoint_snapshot(
-        &mut self,
-        snapshot: &CheckpointSnapshotRecord,
-        max_retained_snapshots: usize,
-    ) -> Result<(), StoreError> {
-        validate_checkpoint_snapshot(snapshot, max_retained_snapshots)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        store_checkpoint_snapshot(&transaction, snapshot, max_retained_snapshots)?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Loads one checkpoint snapshot by its canonical content ID.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] when a row cannot be decoded.
-    pub fn load_checkpoint_snapshot(
-        &self,
-        snapshot_id: Hash32,
-    ) -> Result<Option<CheckpointSnapshotRecord>, StoreError> {
-        let raw = self
-            .connection
-            .query_row(
-                "SELECT snapshot_id, anchor_block_id, height, state_root, snapshot_bytes
-                 FROM checkpoint_snapshots WHERE snapshot_id = ?1",
-                [snapshot_id.as_bytes().as_slice()],
-                raw_checkpoint_snapshot_row,
-            )
-            .optional()?;
-        raw.map(decode_checkpoint_snapshot).transpose()
-    }
-
-    /// Loads the exact checkpoint snapshot indexed by an execution anchor.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] when a row cannot be decoded.
-    pub fn load_checkpoint_snapshot_by_anchor(
-        &self,
-        anchor_block_id: BlockId,
-        height: u64,
-        state_root: Hash32,
-    ) -> Result<Option<CheckpointSnapshotRecord>, StoreError> {
-        let height = sql_i64(height, "checkpoint lookup height")?;
-        let raw = self
-            .connection
-            .query_row(
-                "SELECT snapshot_id, anchor_block_id, height, state_root, snapshot_bytes
-                 FROM checkpoint_snapshots
-                 WHERE anchor_block_id = ?1 AND height = ?2 AND state_root = ?3",
-                params![
-                    anchor_block_id.as_bytes().as_slice(),
-                    height,
-                    state_root.as_bytes().as_slice(),
-                ],
-                raw_checkpoint_snapshot_row,
-            )
-            .optional()?;
-        raw.map(decode_checkpoint_snapshot).transpose()
     }
 
     /// Loads the current finalized cursor.
@@ -1062,184 +828,21 @@ impl Store {
         })
     }
 
-    /// Loads the complete optional protocol-private host projection in key order.
+    /// Rejects unsupported private restart projections without altering stored data.
     ///
     /// # Errors
-    /// Returns [`StoreError`] when metadata or a row is outside the narrow schema.
-    pub fn load_protocol_state(&self) -> Result<Option<StoredProtocolState>, StoreError> {
-        let metadata = self
-            .connection
-            .query_row(
-                "SELECT lifecycle_generation
-                 FROM protocol_state_meta WHERE singleton = 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        let Some(lifecycle_generation) = metadata else {
-            let count =
-                self.connection
-                    .query_row("SELECT COUNT(*) FROM protocol_state", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?;
-            if count != 0 {
-                return Err(StoreError::Corrupt(
-                    "protocol state rows exist without metadata",
-                ));
-            }
-            return Ok(None);
-        };
-        let lifecycle_generation =
-            nonnegative_u64(lifecycle_generation, "protocol-state lifecycle generation")?;
-        if lifecycle_generation == 0 {
-            return Err(StoreError::Corrupt("zero protocol-state metadata"));
-        }
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT key, value FROM protocol_state ORDER BY key")?;
-        let mut rows = statement.query([])?;
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next()? {
-            let key = row.get::<_, Vec<u8>>(0)?;
-            if key.is_empty() {
-                return Err(StoreError::Corrupt("empty protocol-state key"));
-            }
-            entries.push((key, row.get::<_, Vec<u8>>(1)?));
-        }
-        Ok(Some(StoredProtocolState {
-            lifecycle_generation,
-            entries,
-        }))
-    }
-
-    /// Applies one protocol-state delta in a single short `SQLite` transaction.
-    ///
-    /// This path exists only for protocols with the documented host projection;
-    /// it does not retain actions, inbox messages, evidence, or replay metadata.
-    ///
-    /// # Errors
-    /// Returns a domain/order error or rolls back the complete delta on a
-    /// database failure.
-    pub fn apply_protocol_state(
-        &mut self,
-        lifecycle_generation: u64,
-        mutations: &[ProtocolStateMutation],
-        blocks: &ProtocolBlockUpdate,
-    ) -> Result<(), StoreError> {
-        if lifecycle_generation == 0 {
-            return Err(StoreError::InvalidProtocolStateDomain);
-        }
-        if mutations.iter().any(|mutation| mutation.key().is_empty())
-            || mutations
-                .windows(2)
-                .any(|pair| pair[0].key() >= pair[1].key())
-        {
-            return Err(StoreError::ProtocolStateOrder);
-        }
-        let generation = sql_i64(lifecycle_generation, "protocol-state lifecycle generation")?;
-        if mutations.is_empty() && blocks.inserted.is_empty() && blocks.removed.is_empty() {
-            let existing = self
-                .connection
-                .query_row(
-                    "SELECT lifecycle_generation
-                     FROM protocol_state_meta WHERE singleton = 1",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?;
-            if let Some(existing_generation) = existing
-                && existing_generation > generation
-            {
-                return Err(StoreError::ProtocolStateGenerationRegression);
-            }
-            return Ok(());
-        }
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = transaction
-            .query_row(
-                "SELECT lifecycle_generation
-                 FROM protocol_state_meta WHERE singleton = 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        if let Some(existing_generation) = existing {
-            if existing_generation > generation {
-                return Err(StoreError::ProtocolStateGenerationRegression);
-            }
-            transaction.execute(
-                "UPDATE protocol_state_meta SET lifecycle_generation = ?1 WHERE singleton = 1",
-                [generation],
-            )?;
-        } else {
-            transaction.execute(
-                "INSERT INTO protocol_state_meta(singleton, lifecycle_generation)
-                 VALUES (1, ?1)",
-                [generation],
-            )?;
-        }
-        {
-            let mut put = transaction.prepare_cached(
-                "INSERT INTO protocol_state(key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )?;
-            let mut delete =
-                transaction.prepare_cached("DELETE FROM protocol_state WHERE key = ?1")?;
-            for mutation in mutations {
-                match mutation {
-                    ProtocolStateMutation::Put { key, value } => {
-                        put.execute(params![key.as_slice(), value.as_slice()])?;
-                    }
-                    ProtocolStateMutation::Delete { key } => {
-                        delete.execute([key.as_slice()])?;
-                    }
-                }
-            }
-        }
-        {
-            let mut put = transaction.prepare_cached(
-                "INSERT INTO protocol_blocks(block_id, height, block_bytes) VALUES (?1, ?2, ?3)",
-            )?;
-            let mut delete =
-                transaction.prepare_cached("DELETE FROM protocol_blocks WHERE block_id = ?1")?;
-            for block in &blocks.inserted {
-                put.execute(params![
-                    block.block_id.0.as_slice(),
-                    sql_i64(block.height, "protocol block height")?,
-                    block.canonical_bytes.as_ref()
-                ])?;
-            }
-            for block_id in &blocks.removed {
-                delete.execute([block_id.0.as_slice()])?;
-            }
-        }
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Loads the bounded restart bodies in execution order before spawning workers.
-    ///
-    /// # Errors
-    /// Returns a database or malformed-row error. Execution validates the bodies.
-    pub fn load_protocol_blocks(&self) -> Result<Vec<ProtocolBlock>, StoreError> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT block_id, height, block_bytes FROM protocol_blocks ORDER BY height, block_id",
+    /// Returns a database error or an unsupported-projection error.
+    pub fn reject_private_protocol_state(&self) -> Result<(), StoreError> {
+        let present: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM protocol_state_meta)
+                 OR EXISTS(SELECT 1 FROM protocol_state)
+                 OR EXISTS(SELECT 1 FROM protocol_blocks)",
+            [],
+            |row| row.get(0),
         )?;
-        let mut rows = statement.query([])?;
-        let mut blocks = Vec::new();
-        while let Some(row) = rows.next()? {
-            let id: Vec<u8> = row.get(0)?;
-            blocks.push(ProtocolBlock {
-                block_id: BlockId(
-                    id.try_into()
-                        .map_err(|_| StoreError::Corrupt("protocol block ID"))?,
-                ),
-                height: nonnegative_u64(row.get(1)?, "protocol block height")?,
-                canonical_bytes: Arc::from(row.get::<_, Vec<u8>>(2)?),
-            });
+        if present {
+            return Err(StoreError::Corrupt("private restart state is unsupported"));
         }
-        Ok(blocks)
+        Ok(())
     }
 }

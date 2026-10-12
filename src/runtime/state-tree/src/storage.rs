@@ -2,9 +2,10 @@
 
 use super::{AccountState, Address32, Hash32, PatriciaNode, StateError};
 use borsh::{BorshDeserialize, BorshSerialize};
+use hashlink::LruCache;
 use rusqlite::{Connection, params_from_iter};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, hash_map::RandomState},
     path::Path,
     sync::{Arc, Mutex, mpsc},
 };
@@ -44,45 +45,13 @@ enum NodeRecord {
 
 struct StorageInner {
     connection: Connection,
-    cache: HashMap<Hash32, (u64, Arc<PatriciaNode>)>,
-    cache_order: BTreeMap<u64, Hash32>,
-    clock: u64,
+    cache: LruCache<Hash32, Arc<PatriciaNode>, RandomState>,
     roots: BTreeMap<Hash32, usize>,
-    max_cache_nodes: usize,
     gc_at: u64,
     gc_step: u64,
     inserted_bytes: u64,
     collecting: bool,
     collection_error: Option<String>,
-}
-
-impl StorageInner {
-    fn cache_node(&mut self, key: Hash32, node: Arc<PatriciaNode>) {
-        let age = self.next_cache_age();
-        if let Some((old_age, cached)) = self.cache.get_mut(&key) {
-            self.cache_order.remove(old_age);
-            *old_age = age;
-            *cached = node;
-        } else {
-            if self.cache.len() == self.max_cache_nodes
-                && let Some((_, oldest)) = self.cache_order.pop_first()
-            {
-                self.cache.remove(&oldest);
-            }
-            self.cache.insert(key, (age, node));
-        }
-        self.cache_order.insert(age, key);
-    }
-
-    fn next_cache_age(&mut self) -> u64 {
-        if self.clock == u64::MAX {
-            self.cache.clear();
-            self.cache_order.clear();
-            self.clock = 0;
-        }
-        self.clock += 1;
-        self.clock
-    }
 }
 
 /// Disposable public execution data. The ledger remains the restart authority.
@@ -164,11 +133,8 @@ impl StateStorage {
         let storage = Arc::new(Self {
             inner: Mutex::new(StorageInner {
                 connection,
-                cache: HashMap::new(),
+                cache: LruCache::with_hasher(max_cache_nodes, RandomState::new()),
                 roots: BTreeMap::new(),
-                cache_order: BTreeMap::new(),
-                clock: 0,
-                max_cache_nodes,
                 gc_at: max_bytes / 3,
                 gc_step: max_bytes / 6,
                 inserted_bytes: 0,
@@ -214,14 +180,14 @@ impl StateStorage {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let age = inner.next_cache_age();
-        if let Some((cached_age, node)) = inner.cache.get_mut(&descriptor.key) {
+        if let Some(node) = inner.cache.peek(&descriptor.key) {
             check_descriptor(node, descriptor)?;
-            let old_age = std::mem::replace(cached_age, age);
-            let node = Arc::clone(node);
-            inner.cache_order.remove(&old_age);
-            inner.cache_order.insert(age, descriptor.key);
-            return Ok(node);
+            return Ok(Arc::clone(
+                inner
+                    .cache
+                    .get(&descriptor.key)
+                    .expect("validated cached node"),
+            ));
         }
         let bytes: Vec<u8> = inner
             .connection
@@ -275,11 +241,8 @@ impl StateStorage {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let node = inner
-            .cache
-            .get(&descriptor.key)
-            .map_or(node, |(_, cached)| Arc::clone(cached));
-        inner.cache_node(descriptor.key, Arc::clone(&node));
+        let node = inner.cache.get(&descriptor.key).map_or(node, Arc::clone);
+        inner.cache.insert(descriptor.key, Arc::clone(&node));
         Ok(node)
     }
 
@@ -313,7 +276,7 @@ impl StateStorage {
         if added != 0 {
             for record in records {
                 if !inner.cache.contains_key(&record.key) {
-                    inner.cache_node(record.key, record.into_cached_node());
+                    inner.cache.insert(record.key, record.into_cached_node());
                 }
             }
         }
@@ -490,7 +453,6 @@ mod tests {
         {
             let mut inner = storage.inner.lock().unwrap();
             inner.cache.clear();
-            inner.cache_order.clear();
         }
         let second = snapshot.backed_by(Arc::clone(&storage)).unwrap();
         let inner = storage.inner.lock().unwrap();
@@ -522,7 +484,7 @@ mod tests {
         let backed = memory.backed_by(Arc::clone(&storage)).unwrap();
         let inner = storage.inner.lock().unwrap();
         assert_eq!(inner.cache.len(), 15);
-        for (_, node) in inner.cache.values() {
+        for (_, node) in &inner.cache {
             if let PatriciaNode::Branch { left, right, .. } = node.as_ref() {
                 assert!(matches!(left.as_ref(), PatriciaNode::Stored(_)));
                 assert!(matches!(right.as_ref(), PatriciaNode::Stored(_)));
@@ -530,6 +492,35 @@ mod tests {
         }
         drop(inner);
         assert_eq!(backed.ordered_accounts(), memory.ordered_accounts());
+    }
+
+    #[test]
+    fn cache_hits_refresh_lru_but_invalid_descriptors_do_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateStorage::temporary(directory.path(), 2, 1_048_576).unwrap();
+        let (first, _first_lease) = persist_leaf(&storage, 1);
+        let (second, _second_lease) = persist_leaf(&storage, 2);
+        let cached = storage.load(first).unwrap();
+        assert!(
+            storage
+                .load(NodeDescriptor {
+                    hash: Hash32::ZERO,
+                    ..second
+                })
+                .is_err()
+        );
+        let (_, _third_lease) = persist_leaf(&storage, 3);
+        assert_eq!(storage.cached_nodes(), 2);
+        assert!(
+            !storage
+                .inner
+                .lock()
+                .unwrap()
+                .cache
+                .contains_key(&second.key)
+        );
+        assert!(Arc::ptr_eq(&cached, &storage.load(first).unwrap()));
+        storage.load(second).unwrap();
     }
 
     #[test]
@@ -592,8 +583,7 @@ mod tests {
         let (loading, lease) = persist_leaf(&storage, 2);
         {
             let mut inner = storage.inner.lock().unwrap();
-            let (age, _) = inner.cache.remove(&loading.key).unwrap();
-            inner.cache_order.remove(&age);
+            inner.cache.remove(&loading.key).unwrap();
         }
         let (paused, pause) = mpsc::sync_channel(1);
         let (release, resume) = mpsc::sync_channel(1);
@@ -756,21 +746,22 @@ mod tests {
     }
 
     #[test]
-    fn collection_keeps_live_cached_nodes_and_their_lru_ages() {
+    fn collection_keeps_live_cached_nodes_and_their_lru_order() {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateStorage::temporary(directory.path(), 2, 1_048_576).unwrap();
         let (dead, dead_lease) = persist_leaf(&storage, 1);
         let (live, live_lease) = persist_leaf(&storage, 2);
         storage.load(dead).unwrap();
         let cached = storage.load(live).unwrap();
-        let age = storage.inner.lock().unwrap().cache[&live.key].0;
         drop(dead_lease);
         storage.collect().unwrap();
         {
             let inner = storage.inner.lock().unwrap();
             assert_eq!(inner.cache.len(), 1);
-            assert_eq!(inner.cache[&live.key].0, age);
-            assert_eq!(inner.cache_order, BTreeMap::from([(age, live.key)]));
+            assert_eq!(
+                inner.cache.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+                [live.key]
+            );
         }
         assert!(storage.load(dead).is_err());
         assert!(Arc::ptr_eq(&cached, &storage.load(live).unwrap()));
@@ -798,12 +789,15 @@ mod tests {
                     [live.key.as_bytes().as_slice()],
                 )
                 .unwrap();
-            inner.cache_order.clone()
+            inner.cache.iter().map(|(key, _)| *key).collect::<Vec<_>>()
         };
         assert!(storage.collect().is_err());
         let inner = storage.inner.lock().unwrap();
         assert_eq!(inner.cache.len(), 2);
-        assert_eq!(inner.cache_order, prior_order);
+        assert_eq!(
+            inner.cache.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            prior_order
+        );
         let rows: u64 = inner
             .connection
             .query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))

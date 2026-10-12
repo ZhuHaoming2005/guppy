@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 borsh.workspace = true
+hashlink.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 crypto = { path = "../../core/crypto" }

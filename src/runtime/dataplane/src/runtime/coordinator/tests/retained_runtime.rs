@@ -202,7 +202,6 @@ fn test_host(engine: Box<dyn ConsensusEngine>) -> runtime_host::RunningHost {
             node_id: NodeId(1),
             boot_id: BootId([7; 32]),
             lifecycle_generation: STARTUP_GENERATION,
-            retain_protocol_state: false,
             engine_mailbox_capacity: 8,
             max_pending_actions: 64,
             max_inflight_attachment_bytes: 2 * 1024 * 1024,
@@ -211,7 +210,6 @@ fn test_host(engine: Box<dyn ConsensusEngine>) -> runtime_host::RunningHost {
             ingress_action_reserve: LaneCapacities::uniform(4),
         },
         engine,
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap()
 }
@@ -1247,7 +1245,6 @@ async fn shutdown_completes_before_a_busy_or_timed_out_snapshot_query() {
             signing_key: Arc::new(crypto::Ed25519KeyPair::from_seed([7; 32]).unwrap()),
             agreement_secret: Arc::new(crypto::X25519Secret::from_bytes([8; 32])),
             resources,
-            protocol_state_journal: Arc::new(DisabledProtocolStateJournal),
             absolute_timing: None,
             #[cfg(feature = "benchmark")]
             performance_metrics: Arc::new(PerformanceMetrics::default()),
@@ -1380,7 +1377,6 @@ async fn revoked_validation_cancels_its_network_wait_and_releases_the_only_worke
             boot_id: BootId([7; 32]),
             local_node_id: NodeId(1),
         },
-        Arc::new(tokio::sync::Mutex::new(())),
         TransactionWakeup::new(),
         64,
     ));
@@ -1711,4 +1707,87 @@ async fn known_send_completes_with_full_ack_window_and_blocked_full_queue() {
     drop(occupied);
     host.shutdown().await.unwrap();
     running.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_snapshot_requests_preserve_the_finalized_cursor() {
+    let genesis = retained_genesis();
+    let (_directory, coordinator) = coordinator_for(&genesis);
+    let before = coordinator.snapshot().await.unwrap().cursor;
+    let selector = SyncObjectSelector::ExecutionSnapshot {
+        anchor_block_id: before.head.block_id,
+        height: before.head.height,
+        state_root: before.head.state_root,
+    };
+    assert!(
+        coordinator
+            .resolve_sync(STARTUP_GENERATION, selector.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported")
+    );
+    assert!(
+        coordinator
+            .import_peer_sync(None, STARTUP_GENERATION, selector, Vec::new())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported")
+    );
+    let refs = vec![ActionObjectRef {
+        object_kind: ActionObjectKind::ExecutionSnapshot,
+        object_id: Hash32([9; 32]),
+    }]
+    .into();
+    assert!(
+        coordinator
+            .acquire_content(STARTUP_GENERATION, Arc::from([]), refs)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported")
+    );
+    assert_eq!(coordinator.snapshot().await.unwrap().cursor, before);
+}
+
+#[test]
+fn unsupported_private_projection_cannot_initialize_a_ledger() {
+    let genesis = retained_genesis();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ledger.sqlite3");
+    drop(Store::open(StoreMode::default_at(&path)).unwrap());
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute("INSERT INTO protocol_state VALUES(x'01', x'02')", [])
+        .unwrap();
+    drop(connection);
+    let error = spawn_coordinator_with_fatal(
+        NodeId(1),
+        NodeRunMode::Default,
+        &genesis,
+        crypto::genesis_hash(&genesis.genesis).unwrap(),
+        directory.path(),
+        &test_resources(),
+        Arc::new(RuntimeFailure::new()),
+        #[cfg(feature = "benchmark")]
+        Arc::new(PerformanceMetrics::default()),
+        consensus_registry::create_verifier_bundle(genesis.clone())
+            .unwrap()
+            .into(),
+    )
+    .err()
+    .expect("private projection is unsupported");
+    assert!(error.to_string().contains("unsupported"));
+    let store = Store::open(StoreMode::default_at(&path)).unwrap();
+    assert_eq!(store.load_finalized_cursor().unwrap(), None);
+    assert_eq!(store.load_accounts().unwrap(), []);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT value FROM protocol_state", [], |row| row
+                .get::<_, Vec<u8>>(0))
+            .unwrap(),
+        [2]
+    );
 }

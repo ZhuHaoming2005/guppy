@@ -1,10 +1,9 @@
 use super::{
-    Address32, Arc, BTreeSet, BlockId, CheckpointSnapshotRecord, CheckpointStateInstall,
-    FinalizedBatch, FinalizedCursor, HighPriorityCommand, LedgerBlockingError, LedgerHandle,
-    LedgerReadResponse, LedgerSubmitError, LedgerTicket, Ordering, ProtocolBlockUpdate,
-    ProtocolStateMutation, ReadCommand, RecentChainPage, Response, StorageRetryLifecycle,
-    StoredAccount, StoredBlock, StoredFinalizedTransaction, StoredProtocolState, TrySendError,
-    TxId, WeightedCommand, high_command_weight, read_command_weight,
+    Address32, Arc, BTreeSet, BlockId, FinalizedBatch, FinalizedCursor, HighPriorityCommand,
+    LedgerBlockingError, LedgerHandle, LedgerReadResponse, LedgerSubmitError, LedgerTicket,
+    Ordering, ReadCommand, RecentChainPage, Response, StorageRetryLifecycle, StoredAccount,
+    StoredBlock, StoredFinalizedTransaction, TrySendError, TxId, WeightedCommand,
+    high_command_weight, read_command_weight,
 };
 
 impl LedgerHandle {
@@ -22,13 +21,6 @@ impl LedgerHandle {
             },
             receiver,
         )
-    }
-
-    pub(crate) fn checkpoint_snapshot_ids(
-        &self,
-    ) -> Result<Vec<types::Hash32>, LedgerBlockingError> {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.enqueue_high_blocking(HighPriorityCommand::LoadSnapshotIds { reply }, receiver)
     }
 
     /// Allows an already waiting store operation to finish with its contention
@@ -102,133 +94,6 @@ impl LedgerHandle {
             receiver,
         )
         .await
-    }
-
-    /// Persists a declared restart projection before the caller publishes actions.
-    /// # Errors
-    /// Returns a closed-lane or exact storage error.
-    pub async fn apply_protocol_state(
-        &self,
-        lifecycle_generation: u64,
-        mutations: Vec<ProtocolStateMutation>,
-        blocks: ProtocolBlockUpdate,
-    ) -> Result<(), LedgerBlockingError> {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.enqueue_high_async(
-            HighPriorityCommand::ApplyProtocolState {
-                lifecycle_generation,
-                mutations,
-                blocks,
-                reply,
-            },
-            receiver,
-        )
-        .await
-    }
-
-    /// Installs one accepted checkpoint after waiting for bounded
-    /// high-priority-lane space and its store result.
-    ///
-    /// # Errors
-    /// Returns the exact storage error, or [`LedgerBlockingError::Closed`] when
-    /// the owner cannot accept or complete the command.
-    pub fn install_checkpoint_blocking(
-        &self,
-        install: CheckpointStateInstall,
-    ) -> Result<FinalizedCursor, LedgerBlockingError> {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.enqueue_high_blocking(
-            HighPriorityCommand::InstallCheckpoint {
-                install: Box::new(install),
-                reply,
-            },
-            receiver,
-        )
-    }
-
-    /// Enqueues one canonical public checkpoint snapshot for bounded retention.
-    ///
-    /// # Errors
-    /// Returns a bounded-queue error.
-    #[cfg(test)]
-    pub fn try_store_checkpoint_snapshot(
-        &self,
-        snapshot: CheckpointSnapshotRecord,
-        max_retained_snapshots: usize,
-    ) -> Result<LedgerTicket<CheckpointSnapshotRecord>, LedgerSubmitError> {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.try_enqueue_high(
-            HighPriorityCommand::StoreCheckpointSnapshot {
-                snapshot: Box::new(snapshot),
-                max_retained_snapshots,
-                reply,
-            },
-            receiver,
-        )
-    }
-
-    /// Stores one checkpoint snapshot after waiting for bounded priority-lane space.
-    ///
-    /// Accepted sync/install work and startup reconstruction use this form so
-    /// transient queue pressure backpressures the caller instead of turning a
-    /// valid snapshot into a fail-stop worker error.
-    ///
-    /// # Errors
-    /// Returns a storage error or [`LedgerBlockingError::Closed`].
-    pub fn store_checkpoint_snapshot_blocking(
-        &self,
-        snapshot: CheckpointSnapshotRecord,
-        max_retained_snapshots: usize,
-    ) -> Result<CheckpointSnapshotRecord, LedgerBlockingError> {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.enqueue_high_blocking(
-            HighPriorityCommand::StoreCheckpointSnapshot {
-                snapshot: Box::new(snapshot),
-                max_retained_snapshots,
-                reply,
-            },
-            receiver,
-        )
-    }
-
-    /// Loads the protocol projection through the high-priority owner lane.
-    ///
-    /// This waits for bounded queue space; startup cannot silently lose the read
-    /// because an ordinary `try_*` queue was full.
-    ///
-    /// # Errors
-    /// Returns a store error or [`LedgerBlockingError::Closed`].
-    pub fn load_protocol_state_blocking(
-        &self,
-    ) -> Result<Option<StoredProtocolState>, LedgerBlockingError> {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.enqueue_high_blocking(HighPriorityCommand::LoadProtocolState { reply }, receiver)
-    }
-
-    /// Applies one protocol-state delta through the high-priority owner lane.
-    ///
-    /// This intentionally blocks for bounded queue space and completion. Once an
-    /// engine transition accepts a delta, ordinary queue overload cannot drop it.
-    ///
-    /// # Errors
-    /// Returns a domain/storage error or [`LedgerBlockingError::Closed`].
-    #[cfg(test)]
-    pub fn apply_protocol_state_blocking(
-        &self,
-        lifecycle_generation: u64,
-        mutations: Vec<ProtocolStateMutation>,
-        blocks: ProtocolBlockUpdate,
-    ) -> Result<(), LedgerBlockingError> {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.enqueue_high_blocking(
-            HighPriorityCommand::ApplyProtocolState {
-                lifecycle_generation,
-                mutations,
-                blocks,
-                reply,
-            },
-            receiver,
-        )
     }
 
     /// Enqueues an account lookup on the bounded read lane.
@@ -371,116 +236,6 @@ impl LedgerHandle {
         )
     }
 
-    /// Enqueues an execution-snapshot lookup by canonical content ID.
-    ///
-    /// `max_response_bytes` is the trusted snapshot bound. The read lane
-    /// reserves it before enqueue and the returned wrapper retains that
-    /// reservation until the caller drops the response.
-    ///
-    /// # Errors
-    /// Returns a bounded-queue error.
-    #[cfg(test)]
-    pub fn try_load_checkpoint_snapshot(
-        &self,
-        snapshot_id: types::Hash32,
-        max_response_bytes: usize,
-    ) -> Result<LedgerTicket<LedgerReadResponse<Option<CheckpointSnapshotRecord>>>, LedgerSubmitError>
-    {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.try_enqueue_read(
-            ReadCommand::CheckpointSnapshot {
-                snapshot_id,
-                max_response_bytes,
-                reply,
-            },
-            receiver,
-        )
-    }
-
-    /// Enqueues an exact execution-snapshot lookup by public anchor.
-    ///
-    /// `max_response_bytes` is the trusted snapshot bound. The read lane
-    /// reserves it before enqueue and the returned wrapper retains that
-    /// reservation until the caller drops the response.
-    ///
-    /// # Errors
-    /// Returns a bounded-queue error.
-    #[cfg(test)]
-    pub fn try_load_checkpoint_snapshot_by_anchor(
-        &self,
-        anchor_block_id: BlockId,
-        height: u64,
-        state_root: types::Hash32,
-        max_response_bytes: usize,
-    ) -> Result<LedgerTicket<LedgerReadResponse<Option<CheckpointSnapshotRecord>>>, LedgerSubmitError>
-    {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.try_enqueue_read(
-            ReadCommand::CheckpointSnapshotByAnchor {
-                anchor_block_id,
-                height,
-                state_root,
-                max_response_bytes,
-                reply,
-            },
-            receiver,
-        )
-    }
-
-    /// Waits for response bytes without holding the snapshot archive lock.
-    pub(crate) fn reserve_checkpoint_snapshot_read(
-        &self,
-        snapshot_id: types::Hash32,
-        max_response_bytes: usize,
-    ) -> super::ReservedSnapshotRead {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.reserve_snapshot_read(
-            ReadCommand::CheckpointSnapshot {
-                snapshot_id,
-                max_response_bytes,
-                reply,
-            },
-            receiver,
-        )
-    }
-
-    /// Reserves response bytes for a lookup whose snapshot ID is not yet known.
-    pub(crate) fn reserve_checkpoint_snapshot_read_by_anchor(
-        &self,
-        anchor_block_id: BlockId,
-        height: u64,
-        state_root: types::Hash32,
-        max_response_bytes: usize,
-    ) -> super::ReservedSnapshotRead {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.reserve_snapshot_read(
-            ReadCommand::CheckpointSnapshotByAnchor {
-                anchor_block_id,
-                height,
-                state_root,
-                max_response_bytes,
-                reply,
-            },
-            receiver,
-        )
-    }
-
-    fn reserve_snapshot_read(
-        &self,
-        command: ReadCommand,
-        response: Response<LedgerReadResponse<Option<CheckpointSnapshotRecord>>>,
-    ) -> super::ReservedSnapshotRead {
-        let permit = self.read_byte_budget.acquire(read_command_weight(&command));
-        super::ReservedSnapshotRead {
-            handle: self.clone(),
-            command: WeightedCommand {
-                command,
-                _permit: permit,
-            },
-            response,
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn try_enqueue_high<T>(
         &self,
@@ -578,25 +333,6 @@ impl LedgerHandle {
             .map_err(LedgerBlockingError::from)
     }
 
-    fn enqueue_high_blocking<T>(
-        &self,
-        command: HighPriorityCommand,
-        receiver: Response<T>,
-    ) -> Result<T, LedgerBlockingError> {
-        let permit = self.high_byte_budget.acquire(high_command_weight(&command));
-        self.high_sender
-            .send(WeightedCommand {
-                command,
-                _permit: permit,
-            })
-            .map_err(|_| LedgerBlockingError::Closed)?;
-        self.wake_owner();
-        receiver
-            .blocking_recv()
-            .map_err(|_| LedgerBlockingError::Closed)?
-            .map_err(LedgerBlockingError::from)
-    }
-
     #[cfg(test)]
     fn enqueue_read_blocking<T>(
         &self,
@@ -621,5 +357,24 @@ impl LedgerHandle {
         // One queued notification covers both bounded lanes. A full wakeup
         // channel already guarantees a rescan; no periodic idle polling is needed.
         let _ = self.wakeup.try_send(());
+    }
+    #[cfg(test)]
+    fn enqueue_high_blocking<T>(
+        &self,
+        command: HighPriorityCommand,
+        receiver: Response<T>,
+    ) -> Result<T, LedgerBlockingError> {
+        let permit = self.high_byte_budget.acquire(high_command_weight(&command));
+        self.high_sender
+            .send(WeightedCommand {
+                command,
+                _permit: permit,
+            })
+            .map_err(|_| LedgerBlockingError::Closed)?;
+        self.wake_owner();
+        receiver
+            .blocking_recv()
+            .map_err(|_| LedgerBlockingError::Closed)?
+            .map_err(LedgerBlockingError::from)
     }
 }

@@ -21,7 +21,7 @@ Engines are deterministic, host-neutral event-to-action machines. They request
 `SEND`, `TIMER`, `SYNC`, `LOCAL_WORK` or `DELIVERY` and wait for the exact completion.
 `ConsensusEngine::on_event_with_admission` is transactional: errors and rejected
 admission leave the candidate unapplied; success publishes canonical attachments,
-action intents and optional restart projection data.
+action intents. Nonempty private restart transitions are rejected by the host.
 
 Admission includes the candidate's complete active work authorizations. The host
 indexes them and pending SYNC actions, discounts revoked tickets for capacity,
@@ -48,12 +48,13 @@ Opaque Ed25519 capabilities bind the exact key, message ID and signature;
 share exact successful checks; failures or unavailable cache capacity still verify
 inputs. Mutable eligibility and application validity remain outside these caches.
 
-Snapshot operations use generic `ExportSnapshot` / `SnapshotExported` and
-`InstallSnapshot` / `SnapshotInstalled` names. The descriptor's
-`execution_snapshots` flag controls public account snapshots and historical-state
-retention. `RestartStateCodec` is optional; neither registered protocol restores
-private consensus state after process restart. Human JSON/TOML configuration is
-behind `human-config`; other layers handle bounded opaque bytes.
+The ABI retains generic `ExportSnapshot` / `SnapshotExported` and
+`InstallSnapshot` / `SnapshotInstalled` discriminators. Both registered descriptors
+declare `execution_snapshots=false` and `state_retention=None`; the runtime rejects
+these optional features and provides no private restart codec implementation.
+Human JSON/TOML configuration is behind `human-config`; other layers handle bounded
+opaque bytes. Adding snapshot or private restart support requires a complete runtime
+implementation and its validation, rather than enabling a descriptor flag.
 
 ## Client acceptance
 

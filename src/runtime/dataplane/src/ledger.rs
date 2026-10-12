@@ -19,9 +19,8 @@ use std::{
 };
 
 use store::{
-    CheckpointSnapshotRecord, CheckpointStateInstall, FinalizedBatch, FinalizedCursor,
-    ProtocolBlockUpdate, ProtocolStateMutation, RecentChainPage, Store, StoreError, StoredAccount,
-    StoredBlock, StoredFinalizedTransaction, StoredProtocolState,
+    FinalizedBatch, FinalizedCursor, RecentChainPage, Store, StoreError, StoredAccount,
+    StoredBlock, StoredFinalizedTransaction,
 };
 use thiserror::Error;
 use types::{Address32, BlockId, TxId};
@@ -137,21 +136,6 @@ pub struct LedgerReadResponse<T> {
     _permit: BytePermit,
 }
 
-impl<T> LedgerReadResponse<T> {
-    /// Transforms the owned payload without releasing its response reservation.
-    #[must_use]
-    pub fn map<U>(self, transform: impl FnOnce(T) -> U) -> LedgerReadResponse<U> {
-        let Self {
-            value,
-            _permit: permit,
-        } = self;
-        LedgerReadResponse {
-            value: transform(value),
-            _permit: permit,
-        }
-    }
-}
-
 impl<T> std::ops::Deref for LedgerReadResponse<T> {
     type Target = T;
 
@@ -172,56 +156,10 @@ struct WeightedCommand<C> {
     _permit: BytePermit,
 }
 
-/// Reserves response bytes before a snapshot reader takes the archive lock.
-/// Enqueue/response waits then depend only on the ledger owner, never another
-/// consumer releasing a read response while it needs that archive lock.
-pub(crate) struct ReservedSnapshotRead {
-    handle: LedgerHandle,
-    command: WeightedCommand<ReadCommand>,
-    response: Response<LedgerReadResponse<Option<CheckpointSnapshotRecord>>>,
-}
-
-impl ReservedSnapshotRead {
-    pub(crate) fn read(
-        self,
-    ) -> Result<LedgerReadResponse<Option<CheckpointSnapshotRecord>>, LedgerBlockingError> {
-        self.handle
-            .read_sender
-            .send(self.command)
-            .map_err(|_| LedgerBlockingError::Closed)?;
-        self.handle.wake_owner();
-        self.response
-            .blocking_recv()
-            .map_err(|_| LedgerBlockingError::Closed)?
-            .map_err(LedgerBlockingError::from)
-    }
-}
-
 enum HighPriorityCommand {
     CommitFinalized {
         batch: Box<FinalizedBatch>,
         reply: Reply<FinalizedCursor>,
-    },
-    InstallCheckpoint {
-        install: Box<CheckpointStateInstall>,
-        reply: Reply<FinalizedCursor>,
-    },
-    StoreCheckpointSnapshot {
-        snapshot: Box<CheckpointSnapshotRecord>,
-        max_retained_snapshots: usize,
-        reply: Reply<CheckpointSnapshotRecord>,
-    },
-    LoadSnapshotIds {
-        reply: Reply<Vec<types::Hash32>>,
-    },
-    LoadProtocolState {
-        reply: Reply<Option<StoredProtocolState>>,
-    },
-    ApplyProtocolState {
-        lifecycle_generation: u64,
-        mutations: Vec<ProtocolStateMutation>,
-        blocks: ProtocolBlockUpdate,
-        reply: Reply<()>,
     },
     Shutdown {
         reply: SyncSender<()>,
@@ -260,18 +198,6 @@ enum ReadCommand {
         max_blocks: usize,
         max_response_bytes: usize,
         reply: Reply<LedgerReadResponse<RecentChainPage>>,
-    },
-    CheckpointSnapshot {
-        snapshot_id: types::Hash32,
-        max_response_bytes: usize,
-        reply: Reply<LedgerReadResponse<Option<CheckpointSnapshotRecord>>>,
-    },
-    CheckpointSnapshotByAnchor {
-        anchor_block_id: BlockId,
-        height: u64,
-        state_root: types::Hash32,
-        max_response_bytes: usize,
-        reply: Reply<LedgerReadResponse<Option<CheckpointSnapshotRecord>>>,
     },
 }
 
@@ -333,54 +259,10 @@ fn finalized_batch_heap_bytes(batch: &FinalizedBatch) -> usize {
         )
 }
 
-fn snapshot_heap_bytes(snapshot: &CheckpointSnapshotRecord) -> usize {
-    size_of::<CheckpointSnapshotRecord>().saturating_add(snapshot.canonical_bytes.capacity())
-}
-
-fn checkpoint_install_heap_bytes(install: &CheckpointStateInstall) -> usize {
-    size_of::<CheckpointStateInstall>().saturating_add(snapshot_heap_bytes(&install.snapshot))
-}
-
-fn protocol_mutations_heap_bytes(mutations: &[ProtocolStateMutation], capacity: usize) -> usize {
-    allocation_bytes::<ProtocolStateMutation>(capacity).saturating_add(
-        mutations
-            .iter()
-            .map(|mutation| match mutation {
-                ProtocolStateMutation::Put { key, value } => {
-                    key.capacity().saturating_add(value.capacity())
-                }
-                ProtocolStateMutation::Delete { key } => key.capacity(),
-            })
-            .fold(0, usize::saturating_add),
-    )
-}
-
 fn high_command_weight(command: &HighPriorityCommand) -> usize {
     let heap_bytes = match command {
         HighPriorityCommand::CommitFinalized { batch, .. } => finalized_batch_heap_bytes(batch),
-        HighPriorityCommand::InstallCheckpoint { install, .. } => {
-            checkpoint_install_heap_bytes(install)
-        }
-        HighPriorityCommand::StoreCheckpointSnapshot { snapshot, .. } => {
-            snapshot_heap_bytes(snapshot)
-        }
-        HighPriorityCommand::ApplyProtocolState {
-            mutations, blocks, ..
-        } => protocol_mutations_heap_bytes(mutations, mutations.capacity())
-            .saturating_add(allocation_bytes::<store::ProtocolBlock>(
-                blocks.inserted.capacity(),
-            ))
-            .saturating_add(allocation_bytes::<BlockId>(blocks.removed.capacity()))
-            .saturating_add(
-                blocks
-                    .inserted
-                    .iter()
-                    .map(|block| block.canonical_bytes.len())
-                    .fold(0, usize::saturating_add),
-            ),
-        HighPriorityCommand::LoadProtocolState { .. }
-        | HighPriorityCommand::LoadSnapshotIds { .. }
-        | HighPriorityCommand::Shutdown { .. } => 0,
+        HighPriorityCommand::Shutdown { .. } => 0,
     };
     size_of::<HighPriorityCommand>()
         .saturating_add(COMMAND_ALLOCATION_METADATA_BYTES)
@@ -400,12 +282,6 @@ fn read_command_weight(command: &ReadCommand) -> usize {
             max_response_bytes, ..
         }
         | ReadCommand::RecentChainPage {
-            max_response_bytes, ..
-        }
-        | ReadCommand::CheckpointSnapshot {
-            max_response_bytes, ..
-        }
-        | ReadCommand::CheckpointSnapshotByAnchor {
             max_response_bytes, ..
         } => fixed_bytes.max(*max_response_bytes),
         _ => fixed_bytes,
@@ -651,10 +527,7 @@ mod blocking_tests {
         time::{Duration, Instant},
     };
 
-    use store::{
-        CheckpointSnapshotRecord, CheckpointStateInstall, FinalizedBatch, FinalizedCursor, Head,
-        InitialState, StoreDomain, StoreMode,
-    };
+    use store::{FinalizedBatch, FinalizedCursor, Head, InitialState, StoreDomain, StoreMode};
     use types::{BlockId, Hash32};
 
     use super::*;
@@ -675,93 +548,6 @@ mod blocking_tests {
     }
 
     #[test]
-    fn either_lane_notifies_the_same_coalesced_wakeup() {
-        let (mut handle, _high_receiver, _read_receiver) = stopped_handle(
-            4,
-            4,
-            DEFAULT_LEDGER_BYTES_PER_SLOT,
-            DEFAULT_LEDGER_BYTES_PER_SLOT,
-        );
-        let (wakeup, notifications) = mpsc::sync_channel(1);
-        handle.wakeup = wakeup;
-
-        let _read = handle
-            .try_load_account(Address32::ZERO)
-            .expect("enqueue read");
-        let _write = handle
-            .try_store_checkpoint_snapshot(checkpoint_snapshot(1), 1)
-            .expect("enqueue write");
-        let _second_read = handle
-            .try_load_account(Address32::ZERO)
-            .expect("enqueue second read");
-        notifications.try_recv().expect("both lanes notify owner");
-        assert_eq!(notifications.try_recv(), Err(TryRecvError::Empty));
-
-        let _read_after_rescan = handle
-            .try_load_account(Address32::ZERO)
-            .expect("enqueue after rescan");
-        notifications.try_recv().expect("read wakes idle owner");
-        let _write_after_rescan = handle
-            .try_store_checkpoint_snapshot(checkpoint_snapshot(1), 1)
-            .expect("enqueue write after rescan");
-        notifications.try_recv().expect("write wakes idle owner");
-        assert_eq!(notifications.try_recv(), Err(TryRecvError::Empty));
-    }
-
-    #[test]
-    fn owner_serves_both_lanes_then_drains_when_all_handles_drop() {
-        let (store, _) = initialized_store();
-        let worker = LedgerWorker::spawn(store, 2, 2).expect("start owner");
-        let handle = worker.handle();
-        for _ in 0..3 {
-            let mut read = handle
-                .try_load_account(Address32::ZERO)
-                .expect("enqueue read");
-            assert_eq!(
-                read.receiver
-                    .recv_timeout(Duration::from_secs(3))
-                    .expect("read wakes the owner")
-                    .expect("account read"),
-                None,
-            );
-        }
-        let mut write = handle
-            .try_store_checkpoint_snapshot(checkpoint_snapshot(1), 1)
-            .expect("enqueue write");
-        write
-            .receiver
-            .recv_timeout(Duration::from_secs(3))
-            .expect("write wakes the owner")
-            .expect("snapshot write");
-
-        let last_read = handle
-            .try_load_account(Address32::ZERO)
-            .expect("enqueue final read");
-        let LedgerWorker {
-            handle: owner_handle,
-            join,
-            retry_lifecycle,
-        } = worker;
-        drop(handle);
-        drop(owner_handle);
-        drop(retry_lifecycle);
-        let (finished, completion) = mpsc::sync_channel(1);
-        thread::spawn(move || finished.send(join.join().is_ok()).expect("notify join"));
-        assert!(
-            completion
-                .recv_timeout(Duration::from_secs(3))
-                .expect("last sender drop wakes and stops owner"),
-        );
-        assert_eq!(
-            last_read
-                .wait()
-                .expect("final response")
-                .expect("account read"),
-            None,
-        );
-    }
-
-    #[test]
     fn blocking_finalization_waits_for_a_full_lane_then_commits() {
         let (store, initial) = initialized_store();
         let result = run_after_full_lane_drains(store, move |handle| {
@@ -776,73 +562,6 @@ mod blocking_tests {
         assert_eq!(result.head, initial.head);
         assert_eq!(result.ledger_revision, 1);
         assert_eq!(result.last_contiguous_slot, 1);
-    }
-
-    #[test]
-    fn blocking_checkpoint_install_waits_for_a_full_lane_then_installs() {
-        let (store, initial) = initialized_store();
-        let target = Head {
-            height: 1,
-            block_id: BlockId::new([0x41; 32]),
-            state_root: Hash32::new([0x42; 32]),
-        };
-        let result = run_after_full_lane_drains(store, move |handle| {
-            handle.install_checkpoint_blocking(CheckpointStateInstall {
-                expected: initial,
-                target,
-                last_contiguous_slot: 1,
-                state: execution::StateSnapshot::empty(),
-                snapshot: CheckpointSnapshotRecord {
-                    snapshot_id: Hash32::new([0x43; 32]),
-                    anchor_block_id: target.block_id,
-                    height: target.height,
-                    state_root: target.state_root,
-                    canonical_bytes: vec![0x44],
-                },
-                max_retained_snapshots: 1,
-            })
-        })
-        .expect("blocking checkpoint install eventually commits");
-
-        assert_eq!(result.head, target);
-        assert_eq!(result.ledger_revision, 1);
-        assert_eq!(result.last_contiguous_slot, 1);
-    }
-
-    #[test]
-    fn byte_limits_overload_each_lane_without_cross_lane_interference() {
-        let snapshot = checkpoint_snapshot(256);
-        let high_limit = checkpoint_snapshot_command_weight(&snapshot);
-        let tx_ids = vec![TxId::new([0x51; 32]); 8];
-        let read_limit = existing_transactions_command_weight(&tx_ids);
-        let (handle, high_receiver, read_receiver) = stopped_handle(4, 4, high_limit, read_limit);
-
-        let queued_snapshot = snapshot.clone();
-        let queued_high_bytes = checkpoint_snapshot_command_weight(&queued_snapshot);
-        let _high_ticket = handle
-            .try_store_checkpoint_snapshot(queued_snapshot, 1)
-            .expect("first high command fills only its byte lane");
-        let _read_ticket = handle
-            .try_load_existing_transaction_ids(tx_ids.clone())
-            .expect("read lane remains independent");
-        assert!(matches!(
-            handle.try_store_checkpoint_snapshot(snapshot, 1),
-            Err(LedgerSubmitError::Overloaded)
-        ));
-        assert!(matches!(
-            handle.try_load_existing_transaction_ids(tx_ids),
-            Err(LedgerSubmitError::Overloaded)
-        ));
-        assert_eq!(
-            *handle.high_byte_budget.used.lock().expect("high budget"),
-            queued_high_bytes
-        );
-        assert_eq!(
-            *handle.read_byte_budget.used.lock().expect("read budget"),
-            read_limit
-        );
-        assert_eq!(high_receiver.try_iter().count(), 1);
-        assert_eq!(read_receiver.try_iter().count(), 1);
     }
 
     #[test]
@@ -886,114 +605,6 @@ mod blocking_tests {
     }
 
     #[test]
-    fn checkpoint_snapshot_try_read_rejects_an_oversized_response_budget() {
-        const READ_LIMIT: usize = 64 * 1024;
-        let (handle, _high_receiver, read_receiver) =
-            stopped_handle(1, 2, DEFAULT_LEDGER_BYTES_PER_SLOT, READ_LIMIT);
-        let snapshot_id = Hash32::new([0x61; 32]);
-
-        assert!(matches!(
-            handle.try_load_checkpoint_snapshot(snapshot_id, READ_LIMIT + 1),
-            Err(LedgerSubmitError::Overloaded)
-        ));
-        let _ticket = handle
-            .try_load_checkpoint_snapshot(snapshot_id, READ_LIMIT)
-            .expect("oversized rejection leaves the byte budget available");
-        assert_eq!(read_receiver.try_iter().count(), 1);
-    }
-
-    #[test]
-    fn checkpoint_snapshot_reads_reserve_response_capacity_before_enqueue() {
-        const RESPONSE_BYTES: usize = 64 * 1024;
-        const RESIDENT_RESPONSES: usize = 2;
-        let (reply, _receiver) = tokio::sync::oneshot::channel();
-        let command_weight = read_command_weight(&ReadCommand::CheckpointSnapshot {
-            snapshot_id: Hash32::new([0x62; 32]),
-            max_response_bytes: RESPONSE_BYTES,
-            reply,
-        });
-        let (handle, _high_receiver, read_receiver) = stopped_handle(
-            1,
-            4,
-            DEFAULT_LEDGER_BYTES_PER_SLOT,
-            command_weight * RESIDENT_RESPONSES,
-        );
-
-        let _by_id = handle
-            .try_load_checkpoint_snapshot(Hash32::new([0x63; 32]), RESPONSE_BYTES)
-            .expect("first snapshot response fits");
-        let _by_anchor = handle
-            .try_load_checkpoint_snapshot_by_anchor(
-                BlockId::new([0x64; 32]),
-                1,
-                Hash32::new([0x65; 32]),
-                RESPONSE_BYTES,
-            )
-            .expect("second snapshot response fits");
-        assert!(matches!(
-            handle.try_load_checkpoint_snapshot(Hash32::new([0x66; 32]), RESPONSE_BYTES),
-            Err(LedgerSubmitError::Overloaded)
-        ));
-        assert_eq!(read_receiver.try_iter().count(), RESIDENT_RESPONSES);
-    }
-
-    #[test]
-    fn checkpoint_snapshot_response_keeps_its_byte_permit_until_drop() {
-        const RESPONSE_BYTES: usize = 64 * 1024;
-        let (mut store, _initial) = initialized_store();
-        let snapshot = checkpoint_snapshot(256);
-        store
-            .store_checkpoint_snapshot(&snapshot, 1)
-            .expect("store checkpoint snapshot");
-        let worker = LedgerWorker::spawn_with_byte_limits(
-            store,
-            1,
-            4,
-            DEFAULT_LEDGER_BYTES_PER_SLOT,
-            RESPONSE_BYTES,
-        )
-        .expect("spawn byte-bounded ledger owner");
-        let handle = worker.handle();
-
-        let response = handle
-            .try_load_checkpoint_snapshot(snapshot.snapshot_id, RESPONSE_BYTES)
-            .expect("enqueue snapshot lookup")
-            .wait()
-            .expect("snapshot response channel")
-            .expect("snapshot store response");
-        assert!(response.is_some());
-        let response =
-            response.map(|record| record.map(|record| Arc::<[u8]>::from(record.canonical_bytes)));
-        assert_eq!(response.as_ref().map(|bytes| bytes.len()), Some(1));
-        assert!(matches!(
-            handle.try_load_checkpoint_snapshot_by_anchor(
-                snapshot.anchor_block_id,
-                snapshot.height,
-                snapshot.state_root,
-                RESPONSE_BYTES,
-            ),
-            Err(LedgerSubmitError::Overloaded)
-        ));
-
-        drop(response);
-        let released = handle
-            .try_load_checkpoint_snapshot_by_anchor(
-                snapshot.anchor_block_id,
-                snapshot.height,
-                snapshot.state_root,
-                RESPONSE_BYTES,
-            )
-            .expect("released response permit admits another lookup")
-            .wait()
-            .expect("anchor response channel")
-            .expect("anchor store response");
-        assert!(released.is_some());
-        drop(released);
-        drop(handle);
-        worker.shutdown().expect("stop ledger owner");
-    }
-
-    #[test]
     fn read_response_keeps_its_byte_permit_until_the_caller_drops_it() {
         const RESPONSE_BYTES: usize = 64 * 1024;
         let (store, _initial) = initialized_store();
@@ -1034,81 +645,6 @@ mod blocking_tests {
         drop(released);
         drop(handle);
         worker.shutdown().expect("stop ledger owner");
-    }
-
-    #[test]
-    fn try_submission_rejects_one_oversized_command_without_spending_budget() {
-        let oversized = checkpoint_snapshot(256);
-        let fitting = oversized.clone();
-        let high_limit = checkpoint_snapshot_command_weight(&fitting);
-        assert!(checkpoint_snapshot_command_weight(&oversized) > high_limit);
-        let (handle, high_receiver, _read_receiver) =
-            stopped_handle(2, 1, high_limit, DEFAULT_LEDGER_BYTES_PER_SLOT);
-
-        assert!(matches!(
-            handle.try_store_checkpoint_snapshot(oversized, 1),
-            Err(LedgerSubmitError::Overloaded)
-        ));
-        let _ticket = handle
-            .try_store_checkpoint_snapshot(fitting, 1)
-            .expect("oversized rejection does not consume a permit");
-        assert_eq!(high_receiver.try_iter().count(), 1);
-    }
-
-    #[test]
-    fn blocking_submission_waits_until_byte_permit_is_released() {
-        let snapshot = checkpoint_snapshot(256);
-        let high_limit = checkpoint_snapshot_command_weight(&snapshot);
-        let (handle, high_receiver, _read_receiver) =
-            stopped_handle(4, 1, high_limit, DEFAULT_LEDGER_BYTES_PER_SLOT);
-        let _first_ticket = handle
-            .try_store_checkpoint_snapshot(snapshot.clone(), 1)
-            .expect("first command owns the byte permit");
-
-        let blocked_handle = handle.clone();
-        let (started, started_receiver) = mpsc::sync_channel(1);
-        let (finished, finished_receiver) = mpsc::sync_channel(1);
-        let writer = thread::spawn(move || {
-            started.send(()).expect("writer start");
-            let result = blocked_handle.store_checkpoint_snapshot_blocking(snapshot, 1);
-            finished.send(result).expect("writer result");
-        });
-        started_receiver.recv().expect("writer started");
-        let first = high_receiver.recv().expect("first queued command");
-        // Removing a command from the queue does not release its byte permit.
-        // The waiting writer must remain blocked while that command is held.
-        assert!(matches!(
-            high_receiver.recv_timeout(Duration::from_millis(20)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        assert!(matches!(
-            finished_receiver.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-
-        drop(first);
-        let WeightedCommand {
-            command,
-            _permit: permit,
-        } = high_receiver
-            .recv_timeout(Duration::from_secs(1))
-            .expect("blocked command acquires the released permit");
-        match command {
-            HighPriorityCommand::StoreCheckpointSnapshot {
-                snapshot, reply, ..
-            } => {
-                reply.send(Ok(*snapshot)).expect("complete blocked command");
-            }
-            _ => panic!("unexpected high-priority command"),
-        }
-        drop(permit);
-        assert!(
-            finished_receiver
-                .recv_timeout(Duration::from_secs(1))
-                .expect("blocking submission result")
-                .is_ok()
-        );
-        writer.join().expect("blocking writer");
     }
 
     fn initialized_store() -> (Store, FinalizedCursor) {
@@ -1298,24 +834,6 @@ mod blocking_tests {
         assert!(handle.stop_storage_retries.load(Ordering::Acquire));
     }
 
-    fn checkpoint_snapshot(canonical_capacity: usize) -> CheckpointSnapshotRecord {
-        let mut canonical_bytes = Vec::with_capacity(canonical_capacity);
-        canonical_bytes.push(0x44);
-        CheckpointSnapshotRecord {
-            snapshot_id: Hash32::new([0x43; 32]),
-            anchor_block_id: BlockId::new([0x41; 32]),
-            height: 1,
-            state_root: Hash32::new([0x42; 32]),
-            canonical_bytes,
-        }
-    }
-
-    fn checkpoint_snapshot_command_weight(snapshot: &CheckpointSnapshotRecord) -> usize {
-        size_of::<HighPriorityCommand>()
-            .saturating_add(COMMAND_ALLOCATION_METADATA_BYTES)
-            .saturating_add(snapshot_heap_bytes(snapshot))
-    }
-
     fn existing_transactions_command_weight(tx_ids: &[TxId]) -> usize {
         let (reply, _receiver) = tokio::sync::oneshot::channel();
         read_command_weight(&ReadCommand::ExistingTransactions {
@@ -1372,7 +890,15 @@ mod blocking_tests {
         let (filler_reply, filler_receiver) = tokio::sync::oneshot::channel();
         let filler = handle
             .try_enqueue_high(
-                HighPriorityCommand::LoadProtocolState {
+                HighPriorityCommand::CommitFinalized {
+                    batch: Box::new(FinalizedBatch {
+                        expected: FinalizedCursor {
+                            ledger_revision: u64::MAX,
+                            ..store.load_finalized_cursor().unwrap().unwrap()
+                        },
+                        delivered_slots: NonZeroU64::new(1).unwrap(),
+                        blocks: Vec::new(),
+                    }),
                     reply: filler_reply,
                 },
                 filler_receiver,
@@ -1418,13 +944,10 @@ mod blocking_tests {
                 &owner_stop,
             )
         });
-        assert_eq!(
-            filler
-                .wait()
-                .expect("filler response channel")
-                .expect("filler store read"),
-            None
-        );
+        assert!(matches!(
+            filler.wait().expect("filler response channel"),
+            Err(StoreError::FinalizedCursorMismatch)
+        ));
         let result = finished_receiver
             .recv_timeout(Duration::from_secs(1))
             .expect("blocking writer completes after owner starts");
@@ -1453,5 +976,216 @@ mod blocking_tests {
         owner.join().expect("owner thread");
         assert_eq!(*high_budget.used.lock().expect("released byte permits"), 0);
         result
+    }
+
+    fn empty_finalization(capacity: usize) -> FinalizedBatch {
+        FinalizedBatch {
+            expected: initialized_store().1,
+            delivered_slots: NonZeroU64::new(1).unwrap(),
+            blocks: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn finalization_command_weight(batch: &FinalizedBatch) -> usize {
+        size_of::<HighPriorityCommand>()
+            .saturating_add(COMMAND_ALLOCATION_METADATA_BYTES)
+            .saturating_add(finalized_batch_heap_bytes(batch))
+    }
+    #[test]
+    fn either_lane_notifies_the_same_coalesced_wakeup() {
+        let (mut handle, _high_receiver, _read_receiver) = stopped_handle(
+            4,
+            4,
+            DEFAULT_LEDGER_BYTES_PER_SLOT,
+            DEFAULT_LEDGER_BYTES_PER_SLOT,
+        );
+        let (wakeup, notifications) = mpsc::sync_channel(1);
+        handle.wakeup = wakeup;
+
+        let _read = handle
+            .try_load_account(Address32::ZERO)
+            .expect("enqueue read");
+        let _write = handle
+            .try_commit_finalized(empty_finalization(1))
+            .expect("enqueue write");
+        let _second_read = handle
+            .try_load_account(Address32::ZERO)
+            .expect("enqueue second read");
+        notifications.try_recv().expect("both lanes notify owner");
+        assert_eq!(notifications.try_recv(), Err(TryRecvError::Empty));
+
+        let _read_after_rescan = handle
+            .try_load_account(Address32::ZERO)
+            .expect("enqueue after rescan");
+        notifications.try_recv().expect("read wakes idle owner");
+        let _write_after_rescan = handle
+            .try_commit_finalized(empty_finalization(1))
+            .expect("enqueue write after rescan");
+        notifications.try_recv().expect("write wakes idle owner");
+        assert_eq!(notifications.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn owner_serves_both_lanes_then_drains_when_all_handles_drop() {
+        let (store, _) = initialized_store();
+        let worker = LedgerWorker::spawn(store, 2, 2).expect("start owner");
+        let handle = worker.handle();
+        for _ in 0..3 {
+            let mut read = handle
+                .try_load_account(Address32::ZERO)
+                .expect("enqueue read");
+            assert_eq!(
+                read.receiver
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("read wakes the owner")
+                    .expect("account read"),
+                None,
+            );
+        }
+        let mut write = handle
+            .try_commit_finalized(empty_finalization(1))
+            .expect("enqueue write");
+        write
+            .receiver
+            .recv_timeout(Duration::from_secs(3))
+            .expect("write wakes the owner")
+            .expect("finalization write");
+
+        let last_read = handle
+            .try_load_account(Address32::ZERO)
+            .expect("enqueue final read");
+        let LedgerWorker {
+            handle: owner_handle,
+            join,
+            retry_lifecycle,
+        } = worker;
+        drop(handle);
+        drop(owner_handle);
+        drop(retry_lifecycle);
+        let (finished, completion) = mpsc::sync_channel(1);
+        thread::spawn(move || finished.send(join.join().is_ok()).expect("notify join"));
+        assert!(
+            completion
+                .recv_timeout(Duration::from_secs(3))
+                .expect("last sender drop wakes and stops owner"),
+        );
+        assert_eq!(
+            last_read
+                .wait()
+                .expect("final response")
+                .expect("account read"),
+            None,
+        );
+    }
+
+    #[test]
+    fn byte_limits_overload_each_lane_without_cross_lane_interference() {
+        let batch = empty_finalization(256);
+        let high_limit = finalization_command_weight(&batch);
+        let tx_ids = vec![TxId::new([0x51; 32]); 8];
+        let read_limit = existing_transactions_command_weight(&tx_ids);
+        let (handle, high_receiver, read_receiver) = stopped_handle(4, 4, high_limit, read_limit);
+
+        let queued_batch = batch.clone();
+        let queued_high_bytes = finalization_command_weight(&queued_batch);
+        let _high_ticket = handle
+            .try_commit_finalized(queued_batch)
+            .expect("first high command fills only its byte lane");
+        let _read_ticket = handle
+            .try_load_existing_transaction_ids(tx_ids.clone())
+            .expect("read lane remains independent");
+        assert!(matches!(
+            handle.try_commit_finalized(batch),
+            Err(LedgerSubmitError::Overloaded)
+        ));
+        assert!(matches!(
+            handle.try_load_existing_transaction_ids(tx_ids),
+            Err(LedgerSubmitError::Overloaded)
+        ));
+        assert_eq!(
+            *handle.high_byte_budget.used.lock().expect("high budget"),
+            queued_high_bytes
+        );
+        assert_eq!(
+            *handle.read_byte_budget.used.lock().expect("read budget"),
+            read_limit
+        );
+        assert_eq!(high_receiver.try_iter().count(), 1);
+        assert_eq!(read_receiver.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn try_submission_rejects_one_oversized_command_without_spending_budget() {
+        let oversized = empty_finalization(256);
+        let fitting = oversized.clone();
+        let high_limit = finalization_command_weight(&fitting);
+        assert!(finalization_command_weight(&oversized) > high_limit);
+        let (handle, high_receiver, _read_receiver) =
+            stopped_handle(2, 1, high_limit, DEFAULT_LEDGER_BYTES_PER_SLOT);
+
+        assert!(matches!(
+            handle.try_commit_finalized(oversized),
+            Err(LedgerSubmitError::Overloaded)
+        ));
+        let _ticket = handle
+            .try_commit_finalized(fitting)
+            .expect("oversized rejection does not consume a permit");
+        assert_eq!(high_receiver.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn blocking_submission_waits_until_byte_permit_is_released() {
+        let batch = empty_finalization(256);
+        let high_limit = finalization_command_weight(&batch);
+        let (handle, high_receiver, _read_receiver) =
+            stopped_handle(4, 1, high_limit, DEFAULT_LEDGER_BYTES_PER_SLOT);
+        let _first_ticket = handle
+            .try_commit_finalized(batch.clone())
+            .expect("first command owns the byte permit");
+
+        let blocked_handle = handle.clone();
+        let (started, started_receiver) = mpsc::sync_channel(1);
+        let (finished, finished_receiver) = mpsc::sync_channel(1);
+        let writer = thread::spawn(move || {
+            started.send(()).expect("writer start");
+            let result = blocked_handle.commit_finalized_blocking(batch);
+            finished.send(result).expect("writer result");
+        });
+        started_receiver.recv().expect("writer started");
+        let first = high_receiver.recv().expect("first queued command");
+        // Removing a command from the queue does not release its byte permit.
+        // The waiting writer must remain blocked while that command is held.
+        assert!(matches!(
+            high_receiver.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(matches!(
+            finished_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        drop(first);
+        let WeightedCommand {
+            command,
+            _permit: permit,
+        } = high_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("blocked command acquires the released permit");
+        match command {
+            HighPriorityCommand::CommitFinalized { batch, reply } => {
+                reply
+                    .send(Ok(batch.expected))
+                    .expect("complete blocked command");
+            }
+            HighPriorityCommand::Shutdown { .. } => panic!("unexpected shutdown command"),
+        }
+        drop(permit);
+        assert!(
+            finished_receiver
+                .recv_timeout(Duration::from_secs(1))
+                .expect("blocking submission result")
+                .is_ok()
+        );
+        writer.join().expect("blocking writer");
     }
 }

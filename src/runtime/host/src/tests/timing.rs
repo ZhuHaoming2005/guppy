@@ -35,15 +35,10 @@ async fn cached_readiness_follows_admitted_engine_transitions_only() {
             Ok(Some(transition))
         }
     }
-    let mut config = host_config(RunMode::Debug, false);
+    let mut config = host_config(RunMode::Debug);
     config.lanes = LaneCapacities::uniform(2);
     config.ingress_action_reserve = LaneCapacities::uniform(1);
-    let mut running = spawn_host(
-        config,
-        Box::new(ReadinessEngine(false)),
-        Arc::new(DisabledProtocolStateJournal),
-    )
-    .unwrap();
+    let mut running = spawn_host(config, Box::new(ReadinessEngine(false))).unwrap();
     assert!(!running.handle.engine_recovery_complete());
     running
         .handle
@@ -112,9 +107,8 @@ impl ConsensusEngine for TimedEngine {
 async fn engine_observes_original_ingress_and_current_dispatch_times() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let running = spawn_host(
-        host_config(RunMode::Debug, false),
+        host_config(RunMode::Debug),
         Box::new(TimedEngine(Arc::clone(&observed))),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     let before = crate::event_unix_ms().unwrap();
@@ -160,9 +154,8 @@ async fn engine_observes_original_ingress_and_current_dispatch_times() {
 async fn cancelled_submitter_keeps_queued_ingress_visible_to_priority_turns() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let running = spawn_host(
-        host_config(RunMode::Debug, false),
+        host_config(RunMode::Debug),
         Box::new(TimedEngine(Arc::clone(&observed))),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     // Hold the actor while both mailboxes receive commands, then cancel the
@@ -277,15 +270,10 @@ async fn backpressure_retry_registration_holds_prefix_until_admission() {
         }
     }
     let observed = Arc::new(Mutex::new(Vec::new()));
-    let mut config = host_config(RunMode::Debug, false);
+    let mut config = host_config(RunMode::Debug);
     config.lanes = LaneCapacities::uniform(2);
     config.ingress_action_reserve = LaneCapacities::uniform(1);
-    let mut running = spawn_host(
-        config,
-        Box::new(RetryEngine(Arc::clone(&observed))),
-        Arc::new(DisabledProtocolStateJournal),
-    )
-    .unwrap();
+    let mut running = spawn_host(config, Box::new(RetryEngine(Arc::clone(&observed)))).unwrap();
     running
         .handle
         .submit_external(transaction_event(7))
@@ -353,16 +341,14 @@ async fn backpressure_retry_registration_holds_prefix_until_admission() {
 #[tokio::test]
 async fn ingress_registration_cannot_cross_host_lifetimes() {
     let first = spawn_host(
-        host_config(RunMode::Debug, false),
+        host_config(RunMode::Debug),
         Box::new(TimedEngine(Arc::default())),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     let observed = Arc::new(Mutex::new(Vec::new()));
     let second = spawn_host(
-        host_config(RunMode::Debug, false),
+        host_config(RunMode::Debug),
         Box::new(TimedEngine(Arc::clone(&observed))),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     let registered = first.handle.begin_ingress().unwrap();
@@ -433,9 +419,8 @@ async fn queued_sync_completion_retains_receipt_time_and_open_prefix() {
     }
     let records = Arc::new(Mutex::new(Vec::new()));
     let mut running = spawn_host(
-        host_config(RunMode::Debug, false),
+        host_config(RunMode::Debug),
         Box::new(SyncTimingEngine(Arc::clone(&records))),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     running

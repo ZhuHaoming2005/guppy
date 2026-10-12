@@ -7,7 +7,7 @@ use super::Instant;
 use super::{
     Address32, Arc, BTreeMap, CoordinatorCommand, CoordinatorHandle, DeliveryIntent,
     DeliveryResult, ExecutedBlock, FinalizationPlan, FinalizationUpdate, FinalizedBatch,
-    LedgerFinalization, Nonce, ParentState, PreparedFinalization, Result, VecDeque, ensure,
+    LedgerFinalization, Nonce, ParentState, PreparedFinalization, Result, ensure,
     prepare_finalization,
 };
 
@@ -84,7 +84,6 @@ impl CoordinatorHandle {
             expected,
             delivered_slots,
             finalized_parent,
-            max_cached_states,
             blocks,
             protocol_objects: archive_objects,
         } = plan;
@@ -93,7 +92,6 @@ impl CoordinatorHandle {
         let mut expected_parent = expected.head;
         let mut finalized_ids = Vec::new();
         let mut consumed_senders = BTreeMap::<Address32, Nonce>::new();
-        let mut finalized_states = VecDeque::with_capacity(max_cached_states.min(blocks.len()));
         let mut store_blocks = Vec::with_capacity(blocks.len());
         #[cfg(feature = "benchmark")]
         let mut measured_blocks = Vec::with_capacity(blocks.len());
@@ -135,17 +133,6 @@ impl CoordinatorHandle {
                 height: block.value.height,
                 state: executed.post_state().clone(),
             };
-            if max_cached_states > 0 {
-                if finalized_states.len() == max_cached_states {
-                    finalized_states.pop_front();
-                }
-                finalized_states.push_back((
-                    parent.block_id,
-                    parent.height,
-                    block.state_root,
-                    parent.state.clone(),
-                ));
-            }
             #[cfg(feature = "benchmark")]
             measured_blocks.push(CommittedBlockMeasurement {
                 block_id: parent.block_id,
@@ -187,7 +174,6 @@ impl CoordinatorHandle {
             delivery_batch_id: authorization.delivery_batch_id,
             finalized_ids,
             consumed_senders: consumed_senders.into_iter().collect(),
-            finalized_states: finalized_states.into(),
             next_finalized_parent: has_blocks.then_some(parent),
         };
         Ok(LedgerFinalization {

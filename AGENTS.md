@@ -49,9 +49,9 @@ All 19 Cargo packages and their ownership boundaries:
    ├─ runtime/
    │  ├─ state-tree/     [state-tree]    incremental sparse state versions
    │  ├─ execution/      [execution]     prepared deterministic execution
-   │  ├─ store/          [store]         finalized batches + Default projection
+   │  ├─ store/          [store]         finalized batches + public objects
    │  ├─ dataplane/      [dataplane]     bounded admission/ledger/peer pipeline
-   │  ├─ host/           [runtime-host]  action lanes, timers, projection port
+   │  ├─ host/           [runtime-host]  action lanes, timers, authorization
    │  ├─ node-api/       [node-api]      batch-first HTTP/OpenAPI contract
    │  └─ transport/      [runtime-transport] mTLS sessions and SYNC framing
    └─ apps/
@@ -90,8 +90,9 @@ match arms, payload decoders, or generic config parsers. See
   a contiguous ordered prefix.
 - State transfer installs verified public data and never synthesizes votes,
   locks, or certificates.
-- `ProtocolCodec` owns live payload/proof behavior. The restart codec is optional;
-  human configuration is separately compiled.
+- `ProtocolCodec` owns live payload/proof behavior; human configuration is separately
+  compiled. The runtime rejects private restart state and execution snapshots;
+  adding either requires implementation and validation across the owning layers.
 
 ## Protocol changes
 

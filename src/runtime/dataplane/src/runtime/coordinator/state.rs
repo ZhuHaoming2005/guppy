@@ -7,16 +7,12 @@ use super::{
     AdmissionReply, AdmissionResult, AdmissionStatus, Arc, AtomicU8, AvailableObject, BTreeSet,
     BlockId, BlockSyncResolvePlan, BlockValidationCapture, BlockValidationResult, BlockValue,
     BytePermit, ContentInsertError, CoordinatorState, DecisionValue, DeliveryResult, ExecutedBlock,
-    ExecutionSnapshotResolvePlan, FinalizationAuthorization, FinalizationPlan, FinalizationUpdate,
-    FinalizedCursor, FinalizedDeliveryCursor, GenerationAdvance, GossipRescanPage, Hash32, Head,
-    HistoricalLedgerRange, Lifecycle, Nonce, Ordering, ParentStamp, ParentState, PeerBlockPlan,
-    PendingProtocolWrite, PreparedFinalization, PreparedPeerBlocks, ProposalFollowup, ProposalPlan,
-    ProposalResult, ProtocolStateMutation, ProtocolWriteAuthorization, ProtocolWritePlan,
-    RestartReferences, Result, RuntimeSnapshot, SPECULATIVE_CACHE_FULL, SharedContentAttachment,
-    SnapshotCodec, SnapshotExportPlan, SnapshotExportResult, SnapshotInstallAuthorization,
-    SnapshotInstallPlan, SnapshotInstallStamp, StateSnapshot, SyncObjectSelector, SyncResolvePlan,
-    TxId, VerifiedTransaction, WorkSubject, block_value, delivered_slots, finalized_anchor,
-    regular_block_ref,
+    FinalizationAuthorization, FinalizationPlan, FinalizationUpdate, FinalizedCursor,
+    FinalizedDeliveryCursor, GenerationAdvance, GossipRescanPage, Hash32, Head, Lifecycle, Nonce,
+    Ordering, ParentStamp, ParentState, PeerBlockPlan, PreparedFinalization, PreparedPeerBlocks,
+    ProposalFollowup, ProposalPlan, ProposalResult, Result, RuntimeSnapshot,
+    SPECULATIVE_CACHE_FULL, SharedContentAttachment, SyncObjectSelector, SyncResolvePlan, TxId,
+    VerifiedTransaction, block_value, delivered_slots, finalized_anchor, regular_block_ref,
 };
 use super::{ParentReplayCapture, ParentReplayPlan, RetainedBlock};
 use types::Validate;
@@ -92,11 +88,6 @@ impl CoordinatorState {
         if Lifecycle::from_u8(lifecycle.load(Ordering::Acquire)) != Lifecycle::Awake {
             return Err(AdmissionFailure::Unavailable(
                 "node lifecycle is not awake".to_owned(),
-            ));
-        }
-        if self.snapshot_install_authorization.is_some() {
-            return Err(AdmissionFailure::Unavailable(
-                "checkpoint installation is in progress".to_owned(),
             ));
         }
         // Only the immutable version crosses the actor boundary; account reads
@@ -235,26 +226,6 @@ impl CoordinatorState {
         }))
     }
 
-    pub(super) fn retire_consumed_candidates(&mut self) -> Result<(), String> {
-        let senders = self
-            .pool
-            .iter_prepared()
-            .map(|prepared| prepared.sender())
-            .collect::<BTreeSet<_>>();
-        let senders = senders
-            .into_iter()
-            .map(|sender| {
-                self.finalized_parent
-                    .state
-                    .try_account(sender)
-                    .map(|account| (sender, account.next_nonce))
-                    .map_err(|error| error.to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.retire_consumed_senders(senders);
-        Ok(())
-    }
-
     pub(super) fn retire_consumed_senders(
         &mut self,
         senders: impl IntoIterator<Item = (Address32, Nonce)>,
@@ -324,9 +295,6 @@ impl CoordinatorState {
         if self.lifecycle_generation != plan.lifecycle_generation {
             return Ok(ProposalResult::Unavailable(plan.followup));
         }
-        if self.snapshot_install_authorization.is_some() {
-            return Ok(ProposalResult::Unavailable(plan.followup));
-        }
         let Some(current_parent) = self.parent(plan.parent_stamp.block_id) else {
             return Ok(ProposalResult::Unavailable(plan.followup));
         };
@@ -376,20 +344,6 @@ impl CoordinatorState {
         })
     }
 
-    pub(super) fn install_proposal_and_capture_write(
-        &mut self,
-        plan: &ProposalPlan,
-        executed: Arc<ExecutedBlock>,
-    ) -> Result<(ProposalResult, Option<ProtocolWritePlan>), String> {
-        let proposal = self.install_proposal(plan, executed)?;
-        let write = if matches!(&proposal, ProposalResult::Ready { .. }) {
-            self.capture_referenced_blocks()?
-        } else {
-            None
-        };
-        Ok((proposal, write))
-    }
-
     pub(super) fn reclaim_speculative(
         &mut self,
         lifecycle_generation: u64,
@@ -397,10 +351,6 @@ impl CoordinatorState {
         required: usize,
     ) -> Result<usize, String> {
         self.ensure_generation(lifecycle_generation)?;
-        roots.extend(self.restart_blocks.roots(&self.retained_blocks));
-        if let Some(write) = &self.protocol_write {
-            roots.extend(write.roots.iter().copied());
-        }
         roots.extend(self.content.pinned_refs().filter_map(|object| {
             (object.object_kind == ActionObjectKind::RegularBlock)
                 .then_some(BlockId(object.object_id.0))
@@ -450,9 +400,6 @@ impl CoordinatorState {
         if lifecycle_generation != self.lifecycle_generation {
             return Ok(ParentReplayCapture::Unavailable);
         }
-        if self.snapshot_install_authorization.is_some() {
-            return Ok(ParentReplayCapture::Retry);
-        }
         if self.parent(block_id).is_some() {
             return Ok(ParentReplayCapture::Ready(
                 self.speculative.get(&block_id).cloned(),
@@ -492,7 +439,6 @@ impl CoordinatorState {
     ) -> Result<bool, String> {
         if lifecycle_generation != self.lifecycle_generation
             || cursor != self.cursor
-            || self.snapshot_install_authorization.is_some()
             || !self.retained_blocks.contains_key(&executed.block_id())
         {
             return Ok(false);
@@ -530,9 +476,6 @@ impl CoordinatorState {
         };
         if parent.height.checked_add(1) != Some(value.height) {
             return complete(BlockValidationResult::Invalid);
-        }
-        if self.snapshot_install_authorization.is_some() {
-            return complete(BlockValidationResult::Unavailable);
         }
         BlockValidationCapture::Execute {
             parent_execution: self.speculative.get(&parent.block_id).cloned(),
@@ -590,130 +533,23 @@ impl CoordinatorState {
         Ok(())
     }
 
-    pub(super) fn capture_protocol_write(
-        &mut self,
-        lifecycle_generation: u64,
-        mutations: Vec<ProtocolStateMutation>,
-        references: RestartReferences,
-    ) -> Result<ProtocolWritePlan, String> {
-        self.ensure_generation(lifecycle_generation)?;
-        if !self.retain_protocol_state {
-            return Err("selected protocol does not retain restart state".to_owned());
-        }
-        let blocks =
-            self.restart_blocks
-                .plan(&references, &self.retained_blocks, self.cursor.head.height);
-        self.authorize_protocol_write(mutations, references, blocks)
-    }
-
-    // A private reference can precede its SYNC body without another private delta.
-    pub(super) fn capture_referenced_blocks(
-        &mut self,
-    ) -> Result<Option<ProtocolWritePlan>, String> {
-        if !self.retain_protocol_state {
-            return Ok(None);
-        }
-        let references = RestartReferences::new();
-        let blocks =
-            self.restart_blocks
-                .plan(&references, &self.retained_blocks, self.cursor.head.height);
-        if blocks.inserted.is_empty() && blocks.removed.is_empty() {
-            return Ok(None);
-        }
-        self.authorize_protocol_write(Vec::new(), references, blocks)
-            .map(Some)
-    }
-
-    fn authorize_protocol_write(
-        &mut self,
-        mutations: Vec<ProtocolStateMutation>,
-        references: RestartReferences,
-        blocks: store::ProtocolBlockUpdate,
-    ) -> Result<ProtocolWritePlan, String> {
-        if self.protocol_write.is_some() {
-            return Err("protocol-state write is already in flight".to_owned());
-        }
-        let authorization = ProtocolWriteAuthorization {
-            id: self.next_protocol_write_authorization,
-            lifecycle_generation: self.lifecycle_generation,
-        };
-        self.next_protocol_write_authorization = authorization
-            .id
-            .checked_add(1)
-            .ok_or_else(|| "protocol-state write authorization overflow".to_owned())?;
-        self.protocol_write = Some(PendingProtocolWrite {
-            authorization,
-            // Until storage confirms the new projection, GC must retain both
-            // the committed roots and the newly referenced body ancestry.
-            roots: references
-                .values()
-                .flat_map(|refs| refs.iter().flatten().copied())
-                .collect(),
-        });
-        Ok(ProtocolWritePlan {
-            authorization,
-            mutations,
-            references,
-            blocks,
-        })
-    }
-
-    pub(super) fn complete_protocol_write(
-        &mut self,
-        plan: ProtocolWritePlan,
-        stored: Result<(), String>,
-    ) -> Result<(), String> {
-        if self
-            .protocol_write
-            .as_ref()
-            .is_none_or(|pending| pending.authorization != plan.authorization)
-        {
-            return Err("protocol-state write authorization is no longer active".to_owned());
-        }
-        self.ensure_generation(plan.authorization.lifecycle_generation)?;
-        self.protocol_write = None;
-        stored?;
-        self.restart_blocks.committed(plan.references, &plan.blocks);
-        Ok(())
-    }
-
     pub(super) fn acquire_content(
         &mut self,
         attachments: &[SharedContentAttachment],
         declared_refs: &[ActionObjectRef],
     ) -> Result<super::ContentAcquisition, String> {
-        let present = attachments
-            .iter()
-            .map(|attachment| ActionObjectRef {
-                object_kind: attachment.object_kind,
-                object_id: attachment.object_id,
-            })
-            .collect::<BTreeSet<_>>();
-        let missing = declared_refs
-            .iter()
-            .filter(|object_ref| {
-                object_ref.object_kind == ActionObjectKind::ExecutionSnapshot
-                    && !self.content.contains_key(object_ref)
-                    && !present.contains(object_ref)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            return Ok(super::ContentAcquisition::MissingSnapshots {
-                codec: self.snapshot_codec()?,
-                refs: missing,
-            });
-        }
-        for attachment in attachments {
-            if let Some(archive) = &self.snapshot_archive {
-                archive.pin_content(
-                    &ActionObjectRef {
-                        object_kind: attachment.object_kind,
-                        object_id: attachment.object_id,
-                    },
-                    &attachment.canonical_bytes,
-                );
-            }
+        if attachments.iter().any(|attachment| {
+            matches!(
+                attachment.object_kind,
+                ActionObjectKind::ExecutionSnapshot | ActionObjectKind::ExecutionSnapshotPage
+            )
+        }) || declared_refs.iter().any(|object| {
+            matches!(
+                object.object_kind,
+                ActionObjectKind::ExecutionSnapshot | ActionObjectKind::ExecutionSnapshotPage
+            )
+        }) {
+            return Err("execution snapshots are unsupported".to_owned());
         }
         match self.content.acquire(attachments, declared_refs) {
             Ok(leased_refs) => Ok(super::ContentAcquisition::Acquired(leased_refs)),
@@ -773,33 +609,8 @@ impl CoordinatorState {
             | SyncObjectSelector::BlockAncestry { .. }) => self
                 .capture_block_sync_plan(selector)
                 .map(SyncResolvePlan::Blocks),
-            SyncObjectSelector::ExecutionSnapshot {
-                anchor_block_id,
-                height,
-                state_root,
-            } => {
-                let captured_state = if self.cursor.head
-                    == (Head {
-                        height,
-                        block_id: anchor_block_id,
-                        state_root,
-                    }) {
-                    Some(self.finalized_parent.state.clone())
-                } else {
-                    self.recent_finalized_states
-                        .get(&(anchor_block_id, height, state_root))
-                        .cloned()
-                };
-                Ok(SyncResolvePlan::ExecutionSnapshot(
-                    ExecutionSnapshotResolvePlan {
-                        codec: self.snapshot_codec()?,
-                        anchor_block_id,
-                        height,
-                        state_root,
-                        captured_state,
-                        max_retained_snapshots: self.max_retained_snapshots,
-                    },
-                ))
+            SyncObjectSelector::ExecutionSnapshot { .. } => {
+                Err("execution snapshots are unsupported".to_owned())
             }
             SyncObjectSelector::ProtocolObject { object_id, .. } => Ok(SyncResolvePlan::Immediate(
                 self.cached_object(ActionObjectKind::ProtocolObject, object_id),
@@ -952,9 +763,7 @@ impl CoordinatorState {
         plan: &PeerBlockPlan,
         staged_parent_first: Vec<Arc<ExecutedBlock>>,
     ) -> Result<Option<Arc<ExecutedBlock>>, String> {
-        if plan.lifecycle_generation != self.lifecycle_generation
-            || self.snapshot_install_authorization.is_some()
-        {
+        if plan.lifecycle_generation != self.lifecycle_generation {
             return Ok(None);
         }
         let Some(current_base) = self.parent(plan.base_stamp.block_id) else {
@@ -1020,217 +829,6 @@ impl CoordinatorState {
         Ok(self.speculative.get(&expected_head).cloned())
     }
 
-    pub(super) fn install_peer_blocks_and_capture_write(
-        &mut self,
-        plan: &PeerBlockPlan,
-        staged_parent_first: Vec<Arc<ExecutedBlock>>,
-    ) -> Result<(Option<Arc<ExecutedBlock>>, Option<ProtocolWritePlan>), String> {
-        let execution = self.install_peer_blocks(plan, staged_parent_first)?;
-        let write = if execution.is_some() {
-            self.capture_referenced_blocks()?
-        } else {
-            None
-        };
-        Ok((execution, write))
-    }
-
-    pub(super) fn capture_snapshot_export_plan(
-        &self,
-        lifecycle_generation: u64,
-        range: HistoricalLedgerRange,
-        expected_snapshot_id: Option<Hash32>,
-    ) -> Result<SnapshotExportPlan, String> {
-        range.validate().map_err(|error| error.to_string())?;
-        let captured_state = if range.end_anchor.genesis_hash == self.genesis_hash {
-            let current_anchor = finalized_anchor(self.genesis_hash, self.cursor.head);
-            if range.end_anchor == current_anchor {
-                Some(self.finalized_parent.state.clone())
-            } else {
-                self.recent_finalized_states
-                    .get(&(
-                        range.end_anchor.block_id,
-                        range.end_anchor.height,
-                        range.end_anchor.state_root,
-                    ))
-                    .cloned()
-            }
-        } else {
-            None
-        };
-        Ok(SnapshotExportPlan {
-            lifecycle_generation,
-            range,
-            expected_snapshot_id,
-            codec: self.snapshot_codec()?,
-            captured_state,
-            max_retained_snapshots: self.max_retained_snapshots,
-        })
-    }
-
-    pub(super) fn publish_snapshot_export(
-        &mut self,
-        object: AvailableObject,
-    ) -> Result<SnapshotExportResult, String> {
-        let object_ref = object.object_ref;
-        let bytes: Arc<[u8]> = Arc::from(object.canonical_bytes);
-        self.snapshot_archive
-            .as_ref()
-            .ok_or("account snapshots are disabled")?
-            .pin_content(&object_ref, &bytes);
-        match self
-            .content
-            .insert_shared_unpinned(object_ref.clone(), bytes)
-        {
-            Ok(()) | Err(ContentInsertError::Capacity) => {}
-            Err(error) => return Err(error.to_string()),
-        }
-        Ok(SnapshotExportResult::Ready(object_ref))
-    }
-
-    pub(super) fn snapshot_codec(&self) -> Result<SnapshotCodec, String> {
-        Ok(SnapshotCodec {
-            chain_id: self.chain_id,
-            genesis_hash: self.genesis_hash,
-            archive: Arc::clone(
-                self.snapshot_archive
-                    .as_ref()
-                    .ok_or("account snapshots are disabled")?,
-            ),
-            storage: self.state_storage.clone(),
-            max_object_bytes: self.content.max_object_bytes(),
-        })
-    }
-
-    pub(super) fn capture_snapshot_install_plan(
-        &self,
-        lifecycle_generation: u64,
-        snapshot_ref: &ActionObjectRef,
-        last_contiguous_slot: u64,
-        subject: &WorkSubject,
-    ) -> Option<SnapshotInstallPlan> {
-        let WorkSubject::Snapshot {
-            anchor_block_id,
-            snapshot_id,
-        } = subject
-        else {
-            return None;
-        };
-        if snapshot_ref.object_kind != ActionObjectKind::ExecutionSnapshot
-            || snapshot_ref.object_id != *snapshot_id
-            || self.snapshot_install_authorization.is_some()
-            || self.finalization_authorization.is_some()
-        {
-            return None;
-        }
-        Some(SnapshotInstallPlan {
-            stamp: SnapshotInstallStamp {
-                lifecycle_generation,
-                cursor: self.cursor,
-            },
-            snapshot_ref: snapshot_ref.clone(),
-            last_contiguous_slot,
-            anchor_block_id: *anchor_block_id,
-            codec: self.snapshot_codec().ok()?,
-            cached_bytes: self.content.get_shared(snapshot_ref),
-            max_retained_snapshots: self.max_retained_snapshots,
-        })
-    }
-
-    pub(super) fn authorize_snapshot_install(
-        &mut self,
-        stamp: SnapshotInstallStamp,
-        snapshot_id: Hash32,
-        target: Head,
-        last_contiguous_slot: u64,
-        canonical_bytes: Arc<[u8]>,
-    ) -> Result<Option<SnapshotInstallAuthorization>, String> {
-        if self.snapshot_install_authorization.is_some()
-            || self.finalization_authorization.is_some()
-            || stamp.lifecycle_generation != self.lifecycle_generation
-            || stamp.cursor != self.cursor
-            || target.height < stamp.cursor.head.height
-            || last_contiguous_slot < stamp.cursor.last_contiguous_slot
-            || last_contiguous_slot < target.height
-            || (target.height == stamp.cursor.head.height && target != stamp.cursor.head)
-        {
-            return Ok(None);
-        }
-        let snapshot_ref = ActionObjectRef {
-            object_kind: ActionObjectKind::ExecutionSnapshot,
-            object_id: snapshot_id,
-        };
-        match self
-            .content
-            .insert_shared_unpinned(snapshot_ref, canonical_bytes)
-        {
-            Ok(()) | Err(ContentInsertError::Capacity) => {}
-            Err(error) => return Err(error.to_string()),
-        }
-        let id = self.next_snapshot_install_authorization;
-        self.next_snapshot_install_authorization = id
-            .checked_add(1)
-            .ok_or_else(|| "checkpoint install authorization overflow".to_owned())?;
-        let authorization = SnapshotInstallAuthorization {
-            id,
-            stamp,
-            snapshot_id,
-            target,
-            last_contiguous_slot,
-        };
-        self.snapshot_install_authorization = Some(authorization);
-        Ok(Some(authorization))
-    }
-
-    pub(super) fn complete_snapshot_install(
-        &mut self,
-        authorization: SnapshotInstallAuthorization,
-        cursor: FinalizedCursor,
-        state: StateSnapshot,
-    ) -> Result<bool, String> {
-        if self.snapshot_install_authorization != Some(authorization) {
-            return Ok(false);
-        }
-        self.snapshot_install_authorization = None;
-        let expected_revision = if authorization.target == authorization.stamp.cursor.head
-            && authorization.last_contiguous_slot == authorization.stamp.cursor.last_contiguous_slot
-        {
-            authorization.stamp.cursor.ledger_revision
-        } else {
-            authorization
-                .stamp
-                .cursor
-                .ledger_revision
-                .checked_add(1)
-                .ok_or_else(|| "checkpoint ledger revision overflow".to_owned())?
-        };
-        if authorization.stamp.lifecycle_generation != self.lifecycle_generation
-            || authorization.stamp.cursor != self.cursor
-            || cursor.head != authorization.target
-            || cursor.last_contiguous_slot != authorization.last_contiguous_slot
-            || cursor.ledger_revision != expected_revision
-            || state.root() != authorization.target.state_root
-        {
-            return Ok(false);
-        }
-        self.speculative.clear();
-        self.retained_blocks.clear();
-        self.finalized_parent = ParentState {
-            block_id: authorization.target.block_id,
-            height: authorization.target.height,
-            state,
-        };
-        self.retire_expired_candidates();
-        self.retire_consumed_candidates()?;
-        self.cursor = cursor;
-        Ok(true)
-    }
-
-    pub(super) fn cancel_snapshot_install(&mut self, authorization: SnapshotInstallAuthorization) {
-        if self.snapshot_install_authorization == Some(authorization) {
-            self.snapshot_install_authorization = None;
-        }
-    }
-
     pub(super) fn cached_object(
         &self,
         object_kind: ActionObjectKind,
@@ -1256,9 +854,7 @@ impl CoordinatorState {
         lifecycle_generation: u64,
         prepared: PreparedFinalization,
     ) -> Result<FinalizationPlan, String> {
-        if self.snapshot_install_authorization.is_some()
-            || self.finalization_authorization.is_some()
-        {
+        if self.finalization_authorization.is_some() {
             return Err("another durable commit is already in progress".to_owned());
         }
         let PreparedFinalization {
@@ -1334,11 +930,6 @@ impl CoordinatorState {
             expected,
             delivered_slots,
             finalized_parent: self.finalized_parent.clone(),
-            max_cached_states: if self.snapshot_archive.is_some() {
-                self.max_speculative_blocks
-            } else {
-                0
-            },
             blocks,
             protocol_objects,
         })
@@ -1369,16 +960,6 @@ impl CoordinatorState {
             return Err("committed finalization differs from its authorization".to_owned());
         }
         self.pool.remove_ids(&update.finalized_ids);
-        let previous_parent = self.finalized_parent.clone();
-        self.remember_finalized_state(
-            previous_parent.block_id,
-            previous_parent.height,
-            previous_parent.state.root(),
-            &previous_parent.state,
-        );
-        for (block_id, height, state_root, state) in update.finalized_states {
-            self.remember_finalized_state(block_id, height, state_root, &state);
-        }
         if let Some(next_finalized_parent) = update.next_finalized_parent {
             self.finalized_parent = next_finalized_parent;
         }
@@ -1429,10 +1010,7 @@ impl CoordinatorState {
     }
 
     pub(super) fn advance_generation(&mut self) -> Result<GenerationAdvance, String> {
-        if self.snapshot_install_authorization.is_some()
-            || self.finalization_authorization.is_some()
-            || self.protocol_write.is_some()
-        {
+        if self.finalization_authorization.is_some() {
             return Ok(GenerationAdvance::DurableCommitPending);
         }
         let generation = self
@@ -1445,31 +1023,5 @@ impl CoordinatorState {
         self.content.retire_all_leases();
         self.lifecycle_generation = generation;
         Ok(GenerationAdvance::Advanced(generation))
-    }
-
-    pub(super) fn remember_finalized_state(
-        &mut self,
-        block_id: BlockId,
-        height: u64,
-        state_root: Hash32,
-        state: &StateSnapshot,
-    ) {
-        if self.snapshot_archive.is_none() {
-            return;
-        }
-        let key = (block_id, height, state_root);
-        if self
-            .recent_finalized_states
-            .insert(key, state.clone())
-            .is_none()
-        {
-            self.recent_finalized_order.push_back(key);
-        }
-        while self.recent_finalized_states.len() > self.max_speculative_blocks {
-            let Some(retired) = self.recent_finalized_order.pop_front() else {
-                break;
-            };
-            self.recent_finalized_states.remove(&retired);
-        }
     }
 }

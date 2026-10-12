@@ -84,48 +84,6 @@ fn execute_high(
             let _send_result = reply.send(result);
             OwnerControl::Continue
         }
-        HighPriorityCommand::InstallCheckpoint { install, reply } => {
-            let result = retry_store(store, stop_storage_retries, |store| {
-                store.install_checkpoint_state(&install)
-            });
-            let _send_result = reply.send(result);
-            OwnerControl::Continue
-        }
-        HighPriorityCommand::StoreCheckpointSnapshot {
-            snapshot,
-            max_retained_snapshots,
-            reply,
-        } => {
-            let result = retry_store(store, stop_storage_retries, |store| {
-                store.store_checkpoint_snapshot(&snapshot, max_retained_snapshots)
-            })
-            .map(|()| *snapshot);
-            let _send_result = reply.send(result);
-            OwnerControl::Continue
-        }
-        HighPriorityCommand::LoadSnapshotIds { reply } => {
-            let _ = reply.send(store.load_checkpoint_snapshot_ids());
-            OwnerControl::Continue
-        }
-        HighPriorityCommand::LoadProtocolState { reply } => {
-            let result = retry_store(store, stop_storage_retries, |store| {
-                store.load_protocol_state()
-            });
-            let _send_result = reply.send(result);
-            OwnerControl::Continue
-        }
-        HighPriorityCommand::ApplyProtocolState {
-            lifecycle_generation,
-            mutations,
-            blocks,
-            reply,
-        } => {
-            let result = retry_store(store, stop_storage_retries, |store| {
-                store.apply_protocol_state(lifecycle_generation, &mutations, &blocks)
-            });
-            let _send_result = reply.send(result);
-            OwnerControl::Continue
-        }
         HighPriorityCommand::Shutdown { reply } => {
             let _send_result = reply.send(());
             OwnerControl::Shutdown
@@ -233,34 +191,6 @@ fn execute_read(weighted: WeightedCommand<ReadCommand>, store: &Store) {
                         max_blocks,
                         max_response_bytes,
                     )
-                }),
-                permit,
-            );
-            return;
-        }
-        ReadCommand::CheckpointSnapshot {
-            snapshot_id,
-            max_response_bytes: _,
-            reply,
-        } => {
-            send_budgeted_read_response(
-                reply,
-                store.read_snapshot(|store| store.load_checkpoint_snapshot(snapshot_id)),
-                permit,
-            );
-            return;
-        }
-        ReadCommand::CheckpointSnapshotByAnchor {
-            anchor_block_id,
-            height,
-            state_root,
-            max_response_bytes: _,
-            reply,
-        } => {
-            send_budgeted_read_response(
-                reply,
-                store.read_snapshot(|store| {
-                    store.load_checkpoint_snapshot_by_anchor(anchor_block_id, height, state_root)
                 }),
                 permit,
             );

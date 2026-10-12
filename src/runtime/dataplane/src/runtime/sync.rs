@@ -712,119 +712,6 @@ pub(super) async fn apply_sync_worker_result(
     }
 }
 
-/// Downloads one linked account page at a time. Every transport response is
-/// acknowledged and releases its byte permit before the next request starts.
-async fn fetch_snapshot_pages(
-    task: &SyncTask,
-    context: &SyncWorkerContext,
-    genesis_hash: Hash32,
-    attempt: u32,
-    mut response: runtime_transport::ReassembledSync,
-) -> Result<(
-    Vec<consensus_api::AvailableObject>,
-    crate::snapshots::SnapshotLease,
-)> {
-    ensure!(
-        response.objects.len() == 1,
-        "snapshot SYNC must return one manifest"
-    );
-    let object = &response.objects[0];
-    let maximum = context.coordinator.peer_max_object_bytes;
-    let manifest = crate::snapshots::decode_manifest(
-        &object.object_ref,
-        &object.canonical_bytes,
-        context.genesis.genesis.chain_id,
-        genesis_hash,
-        maximum,
-    )?;
-    let types::SyncObjectSelector::ExecutionSnapshot {
-        anchor_block_id,
-        height,
-        state_root,
-    } = task.selector
-    else {
-        return Err(anyhow!("snapshot download requires an execution anchor"));
-    };
-    ensure!(
-        manifest.anchor_block_id == anchor_block_id
-            && manifest.height == height
-            && manifest.state_root == state_root,
-        "snapshot manifest differs from its authorized anchor"
-    );
-    let archive = Arc::clone(context.coordinator.snapshot_archive()?);
-    archive.validate_capacity(&manifest)?;
-    let staging = archive.pin(manifest.first_page.unwrap_or(object.object_ref.object_id));
-    context.p2p.try_complete_sync(
-        task.recipient,
-        response.scope.clone(),
-        response.manifest_id,
-        vec![object.object_ref.object_id],
-    )?;
-    let objects = std::mem::take(&mut response.objects);
-    drop(response);
-    let mut cursor = crate::snapshots::PageCursor::new(&manifest);
-    let mut pending_pages = Vec::new();
-    let mut pending_bytes = 0;
-    let maximum_page_bytes = usize::from(manifest.page_accounts) * 56 + 37;
-    while let Some(id) = cursor.next_page {
-        let mut page_task = task.clone();
-        page_task.selector = types::SyncObjectSelector::ContentObject {
-            content_object_kind: 9,
-            object_id: id,
-        };
-        let request = peer_sync_request(&page_task, context, genesis_hash, attempt)?;
-        let mut response = tokio::select! {
-            response = context.p2p.request_sync(task.recipient, request) => response?,
-            () = wait_for_sync_retirement(&context.host, task.context.ticket) => {
-                return Err(anyhow!("snapshot download retired"));
-            }
-        };
-        let scope = response.scope.clone();
-        let manifest_id = response.manifest_id;
-        let result = async {
-            ensure!(
-                response.objects.len() == 1,
-                "snapshot page SYNC must return one page"
-            );
-            let page = &response.objects[0];
-            ensure!(
-                page.object_ref.object_kind == types::ActionObjectKind::ExecutionSnapshotPage
-                    && page.object_ref.object_id == id,
-                "snapshot page response mismatch"
-            );
-            let decoded: types::ExecutionSnapshotPage =
-                types::strict_decode(&page.canonical_bytes, maximum)?;
-            cursor.accept(id, &decoded)?;
-            let bytes = std::mem::take(&mut response.objects[0].canonical_bytes);
-            pending_bytes += bytes.len();
-            pending_pages.push((id, bytes));
-            if cursor.next_page.is_none()
-                || pending_pages.len() == crate::snapshots::SNAPSHOT_WRITE_BATCH_PAGES
-                || pending_bytes + maximum_page_bytes > crate::snapshots::SNAPSHOT_WRITE_BATCH_BYTES
-            {
-                let archive = Arc::clone(&archive);
-                let pages = std::mem::take(&mut pending_pages);
-                tokio::task::spawn_blocking(move || archive.put_pages(pages, maximum)).await??;
-                pending_bytes = 0;
-            }
-            context
-                .p2p
-                .try_complete_sync(task.recipient, scope.clone(), manifest_id, vec![id])?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if result.is_err() {
-            let _ = context.p2p.try_cancel_sync(task.recipient, scope, 2);
-        }
-        drop(response);
-        result?;
-    }
-    cursor.finish()?;
-    let archived = tokio::task::spawn_blocking(move || archive.publish(&manifest)).await??;
-    drop(staging);
-    Ok((objects, archived.lease))
-}
-
 pub(super) async fn handle_sync_attempt(
     mut pending: PendingSyncAttempt,
     context: SyncWorkerContext,
@@ -964,26 +851,7 @@ pub(super) async fn handle_sync_attempt(
                 .collect::<Vec<_>>();
             let response_scope = response.scope.clone();
             let response_manifest_id = response.manifest_id;
-            let paged = matches!(
-                task.selector,
-                types::SyncObjectSelector::ExecutionSnapshot { .. }
-            );
-            let (objects, _archive_lease) = if paged {
-                match fetch_snapshot_pages(task, &context, genesis_hash, pending.attempt, response)
-                    .await
-                {
-                    Ok((objects, lease)) => (objects, Some(lease)),
-                    Err(error) => {
-                        let _ = context
-                            .p2p
-                            .try_cancel_sync(task.recipient, response_scope, 2);
-                        tracing::debug!(target: "dataplane::runtime", %error, "snapshot page transfer unavailable");
-                        return retry_sync_attempt(pending).await;
-                    }
-                }
-            } else {
-                (response.objects, None)
-            };
+            let objects = response.objects;
             match context
                 .coordinator
                 .import_peer_sync(
@@ -1008,14 +876,12 @@ pub(super) async fn handle_sync_attempt(
                             objects: imported.objects.into(),
                         })
                         .await?;
-                    if !paged
-                        && let Err(error) = context.p2p.try_complete_sync(
-                            task.recipient,
-                            response_scope,
-                            response_manifest_id,
-                            verified_object_ids,
-                        )
-                    {
+                    if let Err(error) = context.p2p.try_complete_sync(
+                        task.recipient,
+                        response_scope,
+                        response_manifest_id,
+                        verified_object_ids,
+                    ) {
                         tracing::debug!(target: "dataplane::runtime",
                             peer = task.recipient.0,
                             %error,

@@ -12,21 +12,19 @@ use super::{
     AdmissionStatus, Arc, AtomicU8, AtomicUsize, AvailableObject, BTreeMap, BTreeSet, BlockId,
     BlockValue, BorshDeserialize, BorshSerialize, BoundedContentCache,
     COMPACT_CHAIN_RESPONSE_BASE_BYTES, COORDINATOR_QUEUE_CAPACITY, COORDINATOR_SNAPSHOT_TIMEOUT,
-    ChainId, ChangedAccount, CheckpointSnapshotRecord, CheckpointStateInstall,
-    ClientNativeProofPolicy, CompactChainBlock, ContentInsertError, DecisionEvidence,
-    DecisionValue, DeliveryBatchCore, DeliveryCore, DeliveryIntent, Duration, ExecutedBlock,
-    ExecutionConfig, ExecutionError, ExecutionPool, FatalOnDrop, FinalityEvidenceBundle,
-    FinalityRecord, FinalityReferenceCore, FinalityReferenceKind, FinalizedBatch, FinalizedCursor,
-    FinalizedDeliveryCursor, FinalizedExecutionAnchor, FullBlock, GenesisBlockCore, GenesisContext,
-    GossipRescanPage, HOST_BACKPRESSURE_RETRY_DELAY, Hash32, Head, HistoricalLedgerRange,
-    HostHandle, INFLIGHT_BYTE_MULTIPLIER, InitialState, LedgerHandle, LedgerWorker, Lifecycle,
-    MAX_TRANSACTION_BATCH_ITEMS, NativeProofRef, NodeId, NodeRunMode, NonZeroU64, Nonce, Ordering,
-    P2pHandle, ParentState, ProtocolStateMutation, ReceiptMatchCore, ReplicaFinalizedReceipt,
-    ResourceLimits, RestartBlocks, RestartReferences, Result, RuntimeFailure, RuntimeSnapshot,
-    SPECULATIVE_CACHE_FULL, STARTUP_GENERATION, SharedContentAttachment, StableStateEntry,
-    StateSnapshot, Store, StoreDomain, StoreMode, SyncObjectSelector, TransactionVerifier,
-    TransactionWakeup, TxId, Validate, ValidationError, VecDeque, VerificationCache,
-    VerificationCacheLimits, VerifiedTransaction, WorkSubject, anyhow, bail, block_value,
+    ChangedAccount, ClientNativeProofPolicy, CompactChainBlock, ContentInsertError,
+    DecisionEvidence, DecisionValue, DeliveryBatchCore, DeliveryCore, DeliveryIntent, Duration,
+    ExecutedBlock, ExecutionConfig, ExecutionError, ExecutionPool, FatalOnDrop,
+    FinalityEvidenceBundle, FinalityRecord, FinalityReferenceCore, FinalityReferenceKind,
+    FinalizedBatch, FinalizedCursor, FinalizedDeliveryCursor, FinalizedExecutionAnchor, FullBlock,
+    GenesisBlockCore, GenesisContext, GossipRescanPage, HOST_BACKPRESSURE_RETRY_DELAY, Hash32,
+    Head, HostHandle, INFLIGHT_BYTE_MULTIPLIER, InitialState, LedgerHandle, LedgerWorker,
+    Lifecycle, MAX_TRANSACTION_BATCH_ITEMS, NativeProofRef, NodeId, NodeRunMode, NonZeroU64, Nonce,
+    Ordering, P2pHandle, ParentState, ReceiptMatchCore, ReplicaFinalizedReceipt, ResourceLimits,
+    Result, RuntimeFailure, RuntimeSnapshot, SPECULATIVE_CACHE_FULL, STARTUP_GENERATION,
+    SharedContentAttachment, StateSnapshot, Store, StoreDomain, StoreMode, SyncObjectSelector,
+    TransactionVerifier, TransactionWakeup, TxId, Validate, ValidationError, VecDeque,
+    VerificationCache, VerificationCacheLimits, VerifiedTransaction, anyhow, bail, block_value,
     content_byte_bound, ensure, execution_config, finalized_anchor, regular_block_ref, size_of,
     thread,
 };
@@ -466,7 +464,6 @@ impl ParentStamp {
 
 pub(super) enum ParentReplayCapture {
     Ready(Option<Arc<ExecutedBlock>>),
-    Retry,
     Unavailable,
     Replay(ParentReplayPlan),
 }
@@ -569,70 +566,6 @@ pub(super) struct BlockSyncResolvePlan {
     pub(super) durable_max_blocks: usize,
 }
 
-#[derive(Clone)]
-pub(super) struct SnapshotCodec {
-    pub(super) chain_id: ChainId,
-    pub(super) genesis_hash: Hash32,
-    pub(super) archive: Arc<crate::snapshots::SnapshotArchive>,
-    pub(super) storage: Option<Arc<execution::StateStorage>>,
-    pub(super) max_object_bytes: usize,
-}
-
-pub(super) struct ExecutionSnapshotResolvePlan {
-    pub(super) codec: SnapshotCodec,
-    pub(super) anchor_block_id: BlockId,
-    pub(super) height: u64,
-    pub(super) state_root: Hash32,
-    pub(super) captured_state: Option<StateSnapshot>,
-    pub(super) max_retained_snapshots: usize,
-}
-
-pub(super) struct SnapshotExportPlan {
-    pub(super) lifecycle_generation: u64,
-    pub(super) range: HistoricalLedgerRange,
-    pub(super) expected_snapshot_id: Option<Hash32>,
-    pub(super) codec: SnapshotCodec,
-    pub(super) captured_state: Option<StateSnapshot>,
-    pub(super) max_retained_snapshots: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct SnapshotInstallStamp {
-    pub(super) lifecycle_generation: u64,
-    pub(super) cursor: FinalizedCursor,
-}
-
-pub(super) struct SnapshotInstallPlan {
-    pub(super) stamp: SnapshotInstallStamp,
-    pub(super) snapshot_ref: ActionObjectRef,
-    pub(super) last_contiguous_slot: u64,
-    pub(super) anchor_block_id: BlockId,
-    pub(super) codec: SnapshotCodec,
-    pub(super) cached_bytes: Option<Arc<[u8]>>,
-    pub(super) max_retained_snapshots: usize,
-}
-
-pub(super) struct MaterializedSnapshotInstall {
-    pub(super) stamp: SnapshotInstallStamp,
-    pub(super) snapshot_id: Hash32,
-    pub(super) target: Head,
-    pub(super) last_contiguous_slot: u64,
-    pub(super) canonical_bytes: Arc<[u8]>,
-    pub(super) state: StateSnapshot,
-    pub(super) install: CheckpointStateInstall,
-    pub(super) archive_lease: crate::snapshots::SnapshotLease,
-    pub(super) read_guard: Option<crate::LedgerReadResponse<()>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct SnapshotInstallAuthorization {
-    pub(super) id: u64,
-    pub(super) stamp: SnapshotInstallStamp,
-    pub(super) snapshot_id: Hash32,
-    pub(super) target: Head,
-    pub(super) last_contiguous_slot: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FinalizationAuthorization {
     pub(super) id: u64,
@@ -657,7 +590,6 @@ pub(super) struct FinalizationPlan {
     pub(super) expected: FinalizedCursor,
     pub(super) delivered_slots: NonZeroU64,
     pub(super) finalized_parent: ParentState,
-    pub(super) max_cached_states: usize,
     pub(super) blocks: Vec<FinalizationBlock>,
     pub(super) protocol_objects: Vec<types::ContentAttachment>,
 }
@@ -674,110 +606,17 @@ pub(super) struct FinalizationUpdate {
     pub(super) delivery_batch_id: types::DeliveryBatchId,
     pub(super) finalized_ids: Vec<TxId>,
     pub(super) consumed_senders: Vec<(Address32, Nonce)>,
-    pub(super) finalized_states: Vec<(BlockId, u64, Hash32, StateSnapshot)>,
     pub(super) next_finalized_parent: Option<ParentState>,
 }
 
 pub(super) enum SyncResolvePlan {
     Immediate(Vec<AvailableObject>),
     Blocks(BlockSyncResolvePlan),
-    ExecutionSnapshot(ExecutionSnapshotResolvePlan),
 }
 
 pub(super) enum ContentAcquisition {
     Acquired(Vec<ActionObjectRef>),
     Backpressured,
-    MissingSnapshots {
-        codec: SnapshotCodec,
-        refs: Vec<ActionObjectRef>,
-    },
-}
-
-impl SnapshotCodec {
-    pub(super) fn materialize_snapshot_record(
-        &self,
-        anchor_block_id: BlockId,
-        height: u64,
-        state: &StateSnapshot,
-    ) -> Result<crate::snapshots::ArchivedSnapshot, String> {
-        self.archive
-            .materialize(
-                self.chain_id,
-                self.genesis_hash,
-                anchor_block_id,
-                height,
-                state,
-                self.max_object_bytes,
-            )
-            .map_err(|error| error.to_string())
-    }
-
-    fn validate_snapshot_record(
-        &self,
-        record: CheckpointSnapshotRecord,
-    ) -> Result<AvailableObject, String> {
-        let (anchor, height, root) = (record.anchor_block_id, record.height, record.state_root);
-        let object = checkpoint_snapshot_object(record);
-        self.validate_snapshot_object(&object, anchor, height, root)?;
-        Ok(object)
-    }
-
-    fn validate_snapshot_object(
-        &self,
-        object: &AvailableObject,
-        anchor_block_id: BlockId,
-        height: u64,
-        state_root: Hash32,
-    ) -> Result<types::ExecutionSnapshotManifest, String> {
-        let manifest = crate::snapshots::decode_manifest(
-            &object.object_ref,
-            &object.canonical_bytes,
-            self.chain_id,
-            self.genesis_hash,
-            self.max_object_bytes,
-        )
-        .map_err(|error| error.to_string())?;
-        self.archive
-            .validate_capacity(&manifest)
-            .map_err(|error| error.to_string())?;
-        if manifest.anchor_block_id != anchor_block_id
-            || manifest.height != height
-            || manifest.state_root != state_root
-        {
-            return Err("execution snapshot does not match its requested anchor".to_owned());
-        }
-        Ok(manifest)
-    }
-
-    fn decode_snapshot_bytes(
-        &self,
-        object_ref: &ActionObjectRef,
-        canonical_bytes: &[u8],
-    ) -> Result<(types::ExecutionSnapshotManifest, StateSnapshot), String> {
-        let manifest = crate::snapshots::decode_manifest(
-            object_ref,
-            canonical_bytes,
-            self.chain_id,
-            self.genesis_hash,
-            self.max_object_bytes,
-        )
-        .map_err(|error| error.to_string())?;
-        let state = self
-            .archive
-            .reconstruct(&manifest, self.max_object_bytes, self.storage.clone())
-            .map_err(|error| error.to_string())?;
-        Ok((manifest, state))
-    }
-}
-
-fn checkpoint_snapshot_object(record: CheckpointSnapshotRecord) -> AvailableObject {
-    AvailableObject {
-        object_ref: ActionObjectRef {
-            object_kind: ActionObjectKind::ExecutionSnapshot,
-            object_id: record.snapshot_id,
-        },
-        canonical_bytes: record.canonical_bytes,
-    }
 }
 
 pub(super) struct AdmissionJob {
@@ -819,46 +658,10 @@ pub(super) struct DeliveryResult {
     pub(super) delivery_cursor: Option<FinalizedDeliveryCursor>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SnapshotExportResult {
-    Ready(ActionObjectRef),
-    SourceUnavailable,
-    Overloaded,
-}
-
-pub(super) enum MaterializedSnapshotExport {
-    Ready {
-        lifecycle_generation: u64,
-        object: AvailableObject,
-        read_guard: Option<crate::LedgerReadResponse<()>>,
-        archive_lease: crate::snapshots::SnapshotLease,
-    },
-    SourceUnavailable,
-    Overloaded,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GenerationAdvance {
     Advanced(u64),
     DurableCommitPending,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ProtocolWriteAuthorization {
-    id: u64,
-    lifecycle_generation: u64,
-}
-
-pub(super) struct ProtocolWritePlan {
-    authorization: ProtocolWriteAuthorization,
-    mutations: Vec<ProtocolStateMutation>,
-    references: RestartReferences,
-    blocks: store::ProtocolBlockUpdate,
-}
-
-pub(super) struct PendingProtocolWrite {
-    authorization: ProtocolWriteAuthorization,
-    roots: BTreeSet<BlockId>,
 }
 
 pub(super) type Reply<T> = tokio::sync::oneshot::Sender<Result<T, String>>;
@@ -891,7 +694,7 @@ pub(super) enum CoordinatorCommand {
     InstallProposal {
         plan: Arc<ProposalPlan>,
         executed: Arc<ExecutedBlock>,
-        reply: Reply<(ProposalResult, Option<ProtocolWritePlan>)>,
+        reply: Reply<ProposalResult>,
     },
     ReclaimSpeculative {
         lifecycle_generation: u64,
@@ -943,7 +746,7 @@ pub(super) enum CoordinatorCommand {
     InstallPeerBlocks {
         plan: Arc<PeerBlockPlan>,
         staged_parent_first: Vec<Arc<ExecutedBlock>>,
-        reply: Reply<(Option<Arc<ExecutedBlock>>, Option<ProtocolWritePlan>)>,
+        reply: Reply<Option<Arc<ExecutedBlock>>>,
     },
     IngestContent {
         lifecycle_generation: u64,
@@ -964,42 +767,6 @@ pub(super) enum CoordinatorCommand {
     ReleaseContent {
         lifecycle_generation: u64,
         leased_refs: Vec<ActionObjectRef>,
-    },
-    CaptureSnapshotExport {
-        lifecycle_generation: u64,
-        range: HistoricalLedgerRange,
-        expected_snapshot_id: Option<Hash32>,
-        reply: Reply<SnapshotExportPlan>,
-    },
-    PublishSnapshotExport {
-        lifecycle_generation: u64,
-        object: AvailableObject,
-        reply: Reply<SnapshotExportResult>,
-    },
-    CaptureSnapshotInstall {
-        lifecycle_generation: u64,
-        snapshot_ref: ActionObjectRef,
-        last_contiguous_slot: u64,
-        subject: WorkSubject,
-        reply: Reply<Option<SnapshotInstallPlan>>,
-    },
-    AuthorizeSnapshotInstall {
-        stamp: SnapshotInstallStamp,
-        snapshot_id: Hash32,
-        target: Head,
-        last_contiguous_slot: u64,
-        canonical_bytes: Arc<[u8]>,
-        reply: Reply<Option<SnapshotInstallAuthorization>>,
-    },
-    CompleteSnapshotInstall {
-        authorization: SnapshotInstallAuthorization,
-        cursor: FinalizedCursor,
-        state: StateSnapshot,
-        reply: Reply<bool>,
-    },
-    CancelSnapshotInstall {
-        authorization: SnapshotInstallAuthorization,
-        reply: Reply<()>,
     },
     CaptureFinalization {
         lifecycle_generation: u64,
@@ -1022,17 +789,6 @@ pub(super) enum CoordinatorCommand {
         tx_id: TxId,
         reply: Reply<bool>,
     },
-    CaptureProtocolWrite {
-        lifecycle_generation: u64,
-        mutations: Vec<ProtocolStateMutation>,
-        references: RestartReferences,
-        reply: Reply<ProtocolWritePlan>,
-    },
-    CompleteProtocolWrite {
-        plan: ProtocolWritePlan,
-        stored: Result<(), String>,
-        reply: Reply<()>,
-    },
     AdvanceGeneration {
         reply: Reply<GenerationAdvance>,
     },
@@ -1051,8 +807,6 @@ pub(super) struct CoordinatorHandle {
     pub(super) lifecycle: Arc<AtomicU8>,
     pub(super) transaction_wakeup: Arc<Mutex<TransactionWakeup>>,
     pub(super) ledger: LedgerHandle,
-    pub(super) snapshot_archive: Option<Arc<crate::snapshots::SnapshotArchive>>,
-    pub(super) protocol_writes: Arc<tokio::sync::Mutex<()>>,
     pub(super) admission_limits: AdmissionLimits,
     pub(super) admission_budget: Arc<ByteBudget>,
     pub(super) peer_budget: Arc<ByteBudget>,
@@ -1074,13 +828,10 @@ pub(super) struct CoordinatorHandle {
 
 pub(super) struct CoordinatorState {
     node_id: NodeId,
-    chain_id: ChainId,
     genesis_hash: Hash32,
     allow_empty_proposals: bool,
     report_finalized_cursor: bool,
     execution: ExecutionConfig,
-    snapshot_archive: Option<Arc<crate::snapshots::SnapshotArchive>>,
-    state_storage: Option<Arc<execution::StateStorage>>,
     consensus_verifier: TransactionVerifier,
     pool: AdmissionPool,
     cursor: FinalizedCursor,
@@ -1089,18 +840,9 @@ pub(super) struct CoordinatorState {
     accepted_admission_epoch: u64,
     speculative: BTreeMap<BlockId, Arc<ExecutedBlock>>,
     retained_blocks: BTreeMap<BlockId, RetainedBlock>,
-    restart_blocks: RestartBlocks,
-    retain_protocol_state: bool,
-    next_protocol_write_authorization: u64,
-    protocol_write: Option<PendingProtocolWrite>,
-    recent_finalized_states: BTreeMap<(BlockId, u64, Hash32), StateSnapshot>,
-    recent_finalized_order: VecDeque<(BlockId, u64, Hash32)>,
     content: BoundedContentCache,
     max_speculative_blocks: usize,
-    max_retained_snapshots: usize,
     lifecycle_generation: u64,
-    next_snapshot_install_authorization: u64,
-    snapshot_install_authorization: Option<SnapshotInstallAuthorization>,
     next_finalization_authorization: u64,
     finalization_authorization: Option<FinalizationAuthorization>,
     #[cfg(feature = "benchmark")]
@@ -1195,9 +937,6 @@ pub(super) fn spawn_coordinator_with_fatal(
     protocol_bundle: Arc<dyn consensus_api::ProtocolVerifierBundle>,
 ) -> Result<CoordinatorHandle> {
     let limits = &genesis.genesis.consensus_critical_limits;
-    let retain_protocol_state = protocol_bundle
-        .descriptor()
-        .retains_protocol_state(!mode.memory_only());
     let execution = execution_config(genesis, genesis_hash);
     let max_pool_items = usize::try_from(resources.max_pending_transactions)?;
     let max_tx_bytes = usize::try_from(limits.max_tx_bytes)?;
@@ -1263,6 +1002,7 @@ pub(super) fn spawn_coordinator_with_fatal(
         NodeRunMode::Performance => StoreMode::Performance,
     };
     let mut store = Store::open(store_mode)?;
+    store.reject_private_protocol_state()?;
     let genesis_block_id = crypto::genesis_block_id(&GenesisBlockCore {
         genesis_hash,
         initial_state_root: genesis.genesis.initial_state_root,
@@ -1296,17 +1036,6 @@ pub(super) fn spawn_coordinator_with_fatal(
     let cursor = store
         .load_finalized_cursor()?
         .context("store finalized cursor missing after initialization")?;
-    let snapshot_archive = if protocol_bundle.descriptor().execution_snapshots {
-        let archive = crate::snapshots::SnapshotArchive::open(
-            &data_dir.join("snapshots.sqlite3"),
-            mode.memory_only(),
-            resources.state_storage.max_snapshot_archive_bytes,
-        )?;
-        archive.refresh_catalog(|| Ok(store.load_checkpoint_snapshot_ids()?))?;
-        Some(archive)
-    } else {
-        None
-    };
     let state_storage = if mode.memory_only() {
         None
     } else {
@@ -1341,25 +1070,6 @@ pub(super) fn spawn_coordinator_with_fatal(
         state.root() == cursor.head.state_root,
         "stored accounts do not match the finalized state root"
     );
-    let startup_protocol_state = store.load_protocol_state()?;
-    let mut restart_references = RestartReferences::new();
-    if let Some(projection) = &startup_protocol_state {
-        let restart_codec = protocol_bundle
-            .restart_state_codec()
-            .context("protocol restart-state codec is unavailable")?;
-        for (key, value) in &projection.entries {
-            let entry = StableStateEntry {
-                key: key.clone(),
-                value: value.clone(),
-            };
-            restart_references.insert(
-                key.clone(),
-                Some(restart_codec.stable_state_block_refs(&entry)?),
-            );
-        }
-    }
-    let restart_bodies = store.load_protocol_blocks()?;
-    let persisted = restart_bodies.iter().map(|block| block.block_id).collect();
     let finalized_parent = ParentState {
         block_id: cursor.head.block_id,
         height: cursor.head.height,
@@ -1378,56 +1088,8 @@ pub(super) fn spawn_coordinator_with_fatal(
         height: 0,
         state: genesis_state,
     };
-    let mut retained_blocks = BTreeMap::<BlockId, RetainedBlock>::new();
-    for retained in restart_bodies {
-        if retained.height <= cursor.head.height {
-            continue;
-        }
-        let block: FullBlock = types::strict_decode(
-            &retained.canonical_bytes,
-            usize::try_from(limits.max_sync_object_bytes)?,
-        )?;
-        let parent_height = if block.header.parent_block_id == finalized_parent.block_id {
-            finalized_parent.height
-        } else if let Some(parent) = retained_blocks.get(&block.header.parent_block_id) {
-            parent.value.height
-        } else {
-            // Finality may have advanced since this projection was written.
-            continue;
-        };
-        ensure!(
-            block.header.height == retained.height
-                && parent_height.checked_add(1) == Some(retained.height),
-            "retained restart block height differs from its parent"
-        );
-        let value = BlockValue {
-            block_id: retained.block_id,
-            parent_block_id: block.header.parent_block_id,
-            height: retained.height,
-        };
-        let state_root = block.header.state_root;
-        consensus_verifier.prepare_block_content(retained.block_id, block)?;
-        // The persisted safety projection references public bodies, not one
-        // resident StateSnapshot per ancestor. Replay a requested parent only
-        // when a worker needs it, against the captured finalized cursor.
-        retained_blocks.insert(
-            retained.block_id,
-            RetainedBlock {
-                value,
-                state_root,
-                canonical_bytes: retained.canonical_bytes,
-            },
-        );
-    }
-    let lifecycle_generation =
-        startup_protocol_state
-            .as_ref()
-            .map_or(Ok(STARTUP_GENERATION), |projection| {
-                projection
-                    .lifecycle_generation
-                    .checked_add(1)
-                    .context("lifecycle generation overflow")
-            })?;
+    let retained_blocks = BTreeMap::new();
+    let lifecycle_generation = STARTUP_GENERATION;
     let ledger_capacity = usize::try_from(resources.max_delivery_items_per_batch)?.max(8);
     let ledger_bytes = ledger_capacity.saturating_mul(crate::ledger::DEFAULT_LEDGER_BYTES_PER_SLOT);
     // An empty read lane must admit a complete legal SYNC response. Its byte
@@ -1449,8 +1111,8 @@ pub(super) fn spawn_coordinator_with_fatal(
         .checked_mul(4)
         .context("content item bound overflow")?;
     // This is a resident-cache budget with insertion-order eviction, not a
-    // cumulative chain-length limit. Finalized blocks and checkpoint snapshots
-    // are resolved from their dedicated stores on demand.
+    // cumulative chain-length limit. Finalized blocks are resolved from the
+    // ledger on demand.
     let max_content_bytes = usize::try_from(limits.max_sync_session_bytes)?;
     let max_content_cohort_bytes =
         content_byte_bound(max_content_bytes, max_recovery_manifest_entries)
@@ -1461,10 +1123,9 @@ pub(super) fn spawn_coordinator_with_fatal(
     let max_content_object_bytes = usize::try_from(limits.max_sync_object_bytes)?;
     let max_chain_page_bytes =
         store::recent_chain_block_charge(usize::try_from(limits.max_transactions_per_block)?)?;
-    let max_retained_snapshots = max_recovery_manifest_entries;
     let max_peer_charge = max_content_bytes
         .checked_add(
-            max_retained_snapshots
+            max_recovery_manifest_entries
                 .checked_mul(size_of::<AvailableObject>())
                 .context("peer response metadata byte bound overflow")?,
         )
@@ -1481,13 +1142,10 @@ pub(super) fn spawn_coordinator_with_fatal(
     let owner_runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let state = CoordinatorState {
         node_id,
-        chain_id: genesis.genesis.chain_id,
         genesis_hash,
         allow_empty_proposals: protocol_bundle.descriptor().allow_empty_proposals,
         report_finalized_cursor: protocol_bundle.descriptor().report_finalized_cursor,
         execution,
-        snapshot_archive: snapshot_archive.clone(),
-        state_storage,
         consensus_verifier: consensus_verifier.clone(),
         pool,
         cursor,
@@ -1496,22 +1154,13 @@ pub(super) fn spawn_coordinator_with_fatal(
         accepted_admission_epoch: 0,
         speculative: BTreeMap::new(),
         retained_blocks,
-        restart_blocks: RestartBlocks::new(restart_references, persisted),
-        retain_protocol_state,
-        next_protocol_write_authorization: 1,
-        protocol_write: None,
-        recent_finalized_states: BTreeMap::new(),
-        recent_finalized_order: VecDeque::new(),
         content: BoundedContentCache::new(
             max_content_items,
             max_content_resident_bytes,
             max_content_object_bytes,
         ),
         max_speculative_blocks,
-        max_retained_snapshots,
         lifecycle_generation,
-        next_snapshot_install_authorization: 1,
-        snapshot_install_authorization: None,
         next_finalization_authorization: 1,
         finalization_authorization: None,
         #[cfg(feature = "benchmark")]
@@ -1563,11 +1212,9 @@ pub(super) fn spawn_coordinator_with_fatal(
         lifecycle,
         transaction_wakeup: Arc::new(Mutex::new(TransactionWakeup::new())),
         ledger,
-        protocol_writes: Arc::new(tokio::sync::Mutex::new(())),
         admission_limits,
         admission_budget,
         peer_budget,
-        snapshot_archive,
         sidecar_workers: Arc::new(tokio::sync::Semaphore::new(4)),
         read_cache_budget: Arc::new(ByteBudget::new(max_content_resident_bytes)?),
         prepared_block: Arc::new(Mutex::new(PreparedBlockCache::default())),

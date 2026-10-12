@@ -10,6 +10,7 @@ publish = false
 borsh.workspace = true
 crypto = { path = "../../core/crypto" }
 im.workspace = true
+rayon.workspace = true
 state-tree = { path = "../state-tree" }
 thiserror.workspace = true
 types = { path = "../../core/types" }

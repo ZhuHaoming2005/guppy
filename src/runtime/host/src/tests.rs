@@ -7,7 +7,7 @@ use std::sync::{
 use consensus_api::{
     ConsensusEngine, EngineActionIntent, EngineError, EngineEvent, EngineEventBody,
     EngineRuntimeContext, EngineTransition, SNAPSHOT_INSTALL_VALID, StableDelta, StableKvOp,
-    StableStateEntry, WorkAuthorization,
+    WorkAuthorization,
 };
 use types::{
     ActionObjectKind, AuthKind, BlockId, BootId, CanonicalActionBody, ChainId, ConsensusPosition,
@@ -18,10 +18,9 @@ use types::{
 };
 
 use crate::{
-    ActionCompletion, CompletionDisposition, DataSource, DisabledProtocolStateJournal,
-    EventDisposition, HostConfig, HostError, HostRuntimeBindings, JournalError, JournalPersistence,
-    LaneCapacities, MemoryProtocolStateJournal, ProposalCompletion, ProtocolStateJournal, RunMode,
-    SnapshotInstallCompletion, TransportOutcome, spawn_host, spawn_host_with_bindings,
+    ActionCompletion, CompletionDisposition, DataSource, EventDisposition, HostConfig, HostError,
+    HostRuntimeBindings, LaneCapacities, ProposalCompletion, RunMode, SnapshotInstallCompletion,
+    TransportOutcome, spawn_host, spawn_host_with_bindings,
 };
 
 mod safety;
@@ -426,70 +425,6 @@ impl ConsensusEngine for ChainedLaneBurstEngine {
     }
 }
 
-struct CountingDisabledJournal {
-    applies: Arc<AtomicUsize>,
-}
-
-struct DeclaredJournal {
-    persistence: JournalPersistence,
-}
-
-struct BlockingDurableJournal {
-    entered: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
-}
-
-struct CountingDurableJournal {
-    applies: Arc<AtomicUsize>,
-    fail: bool,
-}
-
-impl ProtocolStateJournal for BlockingDurableJournal {
-    fn persistence(&self) -> JournalPersistence {
-        JournalPersistence::Durable
-    }
-
-    fn load(&self) -> Result<Vec<StableStateEntry>, JournalError> {
-        Ok(Vec::new())
-    }
-
-    fn apply<'a>(
-        &'a self,
-        _lifecycle_generation: u64,
-        _delta: &'a StableDelta,
-    ) -> crate::journal::JournalApply<'a> {
-        Box::pin(async move {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(())
-        })
-    }
-}
-
-impl ProtocolStateJournal for CountingDurableJournal {
-    fn persistence(&self) -> JournalPersistence {
-        JournalPersistence::Durable
-    }
-
-    fn load(&self) -> Result<Vec<StableStateEntry>, JournalError> {
-        Ok(Vec::new())
-    }
-
-    fn apply<'a>(
-        &'a self,
-        _lifecycle_generation: u64,
-        _delta: &'a StableDelta,
-    ) -> crate::journal::JournalApply<'a> {
-        Box::pin(async move {
-            self.applies.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
-                return Err(JournalError::new("storage rejected delta"));
-            }
-            Ok(())
-        })
-    }
-}
-
 #[derive(Default)]
 struct StatefulSendEngine;
 
@@ -532,57 +467,6 @@ impl ConsensusEngine for StatefulSendEngine {
 
     fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
         Vec::new()
-    }
-}
-
-#[derive(Default)]
-struct EmptyStatefulSendEngine;
-
-impl ConsensusEngine for EmptyStatefulSendEngine {
-    fn on_event_with_admission(
-        &mut self,
-        event: EngineEvent,
-        admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
-    ) -> Result<Option<EngineTransition>, EngineError> {
-        let transition = self.on_event(event)?;
-        if admit(&transition, &self.active_work_authorizations()) {
-            Ok(Some(transition))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn on_event(&mut self, event: EngineEvent) -> Result<EngineTransition, EngineError> {
-        let actions = matches!(event.body, EngineEventBody::TransactionAvailable { .. })
-            .then(|| all_action_intents().into_iter().take(1).collect::<Vec<_>>())
-            .unwrap_or_default();
-        Ok(EngineTransition {
-            stable_delta: StableDelta::empty(),
-            content_attachments: Vec::new(),
-            action_intents: actions,
-        })
-    }
-
-    fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
-        Vec::new()
-    }
-}
-
-impl ProtocolStateJournal for DeclaredJournal {
-    fn persistence(&self) -> JournalPersistence {
-        self.persistence
-    }
-
-    fn load(&self) -> Result<Vec<StableStateEntry>, JournalError> {
-        Ok(Vec::new())
-    }
-
-    fn apply<'a>(
-        &'a self,
-        _lifecycle_generation: u64,
-        _delta: &'a StableDelta,
-    ) -> crate::journal::JournalApply<'a> {
-        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -725,37 +609,12 @@ impl ConsensusEngine for FairMailboxEngine {
     }
 }
 
-impl ProtocolStateJournal for CountingDisabledJournal {
-    fn persistence(&self) -> JournalPersistence {
-        JournalPersistence::Disabled
-    }
-
-    fn load(&self) -> Result<Vec<StableStateEntry>, JournalError> {
-        Ok(Vec::new())
-    }
-
-    fn apply<'a>(
-        &'a self,
-        _lifecycle_generation: u64,
-        delta: &'a StableDelta,
-    ) -> crate::journal::JournalApply<'a> {
-        Box::pin(async move {
-            if !delta.operations.is_empty() {
-                return Err(JournalError::new("unexpected stateful delta"));
-            }
-            self.applies.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
-    }
-}
-
-fn host_config(mode: RunMode, retain_protocol_state: bool) -> HostConfig {
+fn host_config(mode: RunMode) -> HostConfig {
     HostConfig {
         mode,
         node_id: NodeId(1),
         boot_id: BootId([9; 32]),
         lifecycle_generation: 7,
-        retain_protocol_state,
         engine_mailbox_capacity: 8,
         max_pending_actions: 64,
         lanes: LaneCapacities::uniform(8),
@@ -767,7 +626,7 @@ fn host_config(mode: RunMode, retain_protocol_state: bool) -> HostConfig {
 
 #[test]
 fn host_rejects_runtime_context_that_disagrees_with_its_identity_or_mode() {
-    let config = host_config(RunMode::Debug, false);
+    let config = host_config(RunMode::Debug);
     let mut context = EngineRuntimeContext::new(config.boot_id, None);
     context.inspect_full_state = true;
     context.proposal_pace_ms = RunMode::Debug.proposal_pace_ms();
@@ -792,7 +651,6 @@ fn host_rejects_runtime_context_that_disagrees_with_its_identity_or_mode() {
         let error = spawn_host_with_bindings(
             config,
             Box::<RecordingEngine>::default(),
-            Arc::new(DisabledProtocolStateJournal),
             &HostRuntimeBindings {
                 runtime_context: invalid,
             },
@@ -816,9 +674,8 @@ fn transaction_event(generation: u64) -> EngineEvent {
 #[tokio::test]
 async fn cache_reference_guard_covers_queued_actions_and_releases_on_drop() {
     let running = spawn_host(
-        host_config(RunMode::Debug, false),
+        host_config(RunMode::Debug),
         Box::<RecordingEngine>::default(),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     running
@@ -1024,9 +881,8 @@ fn noop_delivery_intent() -> DeliveryIntent {
 async fn routes_all_lanes_and_closes_the_completion_loop() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let running = spawn_host(
-        host_config(RunMode::Default, false),
+        host_config(RunMode::Default),
         Box::new(RecordingEngine::with_events(Arc::clone(&events))),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn host");
     let crate::RunningHost {
@@ -1153,11 +1009,10 @@ async fn routes_all_lanes_and_closes_the_completion_loop() {
 #[tokio::test(start_paused = true)]
 async fn capacity_notification_before_wait_does_not_require_a_retry_tick() {
     let running = spawn_host(
-        host_config(RunMode::Default, false),
+        host_config(RunMode::Default),
         Box::new(RecordingEngine::with_events(Arc::new(Mutex::new(
             Vec::new(),
         )))),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     let before = tokio::time::Instant::now();
@@ -1195,9 +1050,8 @@ async fn capacity_notification_before_wait_does_not_require_a_retry_tick() {
 #[tokio::test]
 async fn delivery_claim_allows_unrelated_completions_during_commit() {
     let running = spawn_host(
-        host_config(RunMode::Default, false),
+        host_config(RunMode::Default),
         Box::<RecordingEngine>::default(),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn durable-claim host");
     let crate::RunningHost {
@@ -1288,9 +1142,8 @@ async fn snapshot_claim_requires_exact_live_authorization() {
             mut lanes,
             task,
         } = spawn_host(
-            host_config(RunMode::Default, false),
+            host_config(RunMode::Default),
             Box::new(SnapshotClaimEngine(authorization)),
-            Arc::new(DisabledProtocolStateJournal),
         )
         .expect("spawn snapshot host");
         handle
@@ -1319,143 +1172,10 @@ async fn snapshot_claim_requires_exact_live_authorization() {
 }
 
 #[tokio::test]
-async fn snapshot_claim_preflight_preserves_state_journal_and_pending() {
-    struct SnapshotPreflightEngine {
-        committed: Arc<AtomicUsize>,
-        invalid_probes: Arc<AtomicUsize>,
-    }
-
-    impl ConsensusEngine for SnapshotPreflightEngine {
-        fn on_event_with_admission(
-            &mut self,
-            event: EngineEvent,
-            admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
-        ) -> Result<Option<EngineTransition>, EngineError> {
-            let action_intents = match event.body {
-                EngineEventBody::TransactionAvailable { .. } => vec![
-                    snapshot_install_action_intent(),
-                    all_action_intents().into_iter().next().unwrap(),
-                ],
-                EngineEventBody::SnapshotInstalled { outcome, .. } => {
-                    assert_eq!(self.committed.load(Ordering::SeqCst), 1);
-                    if outcome != SNAPSHOT_INSTALL_VALID {
-                        self.invalid_probes.fetch_add(1, Ordering::SeqCst);
-                        return Err(EngineError::SafetyInvariant("invalid snapshot".into()));
-                    }
-                    vec![all_action_intents().into_iter().next().unwrap(); 2]
-                }
-                _ => unreachable!("unexpected preflight fixture event"),
-            };
-            let next = self.committed.load(Ordering::SeqCst) + 1;
-            let transition = EngineTransition {
-                stable_delta: StableDelta {
-                    operations: vec![StableKvOp::Put {
-                        key: b"snapshot".to_vec(),
-                        value: next.to_le_bytes().to_vec(),
-                    }],
-                },
-                content_attachments: Vec::new(),
-                action_intents,
-            };
-            let active = (next == 1)
-                .then(snapshot_active_authorization)
-                .into_iter()
-                .collect::<Vec<_>>();
-            if !admit(&transition, &active) {
-                return Ok(None);
-            }
-            self.committed.store(next, Ordering::SeqCst);
-            Ok(Some(transition))
-        }
-
-        fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
-            (self.committed.load(Ordering::SeqCst) == 1)
-                .then(snapshot_active_authorization)
-                .into_iter()
-                .collect()
-        }
-    }
-
-    let committed = Arc::new(AtomicUsize::new(0));
-    let invalid_probes = Arc::new(AtomicUsize::new(0));
-    let applies = Arc::new(AtomicUsize::new(0));
-    let mut config = host_config(RunMode::Default, true);
-    config.lanes.send = 2;
-    config.ingress_action_reserve.send = 1;
-    let crate::RunningHost {
-        handle,
-        mut lanes,
-        task,
-    } = spawn_host(
-        config,
-        Box::new(SnapshotPreflightEngine {
-            committed: Arc::clone(&committed),
-            invalid_probes: Arc::clone(&invalid_probes),
-        }),
-        Arc::new(CountingDurableJournal {
-            applies: Arc::clone(&applies),
-            fail: false,
-        }),
-    )
-    .unwrap();
-    handle.submit_external(transaction_event(7)).await.unwrap();
-    let snapshot = lanes.local_work.recv().await.unwrap();
-    // One queued SEND leaves less room than the two-SEND completion needs.
-    assert!(matches!(
-        handle.claim_durable_action(snapshot.context.ticket).await,
-        Err(HostError::Backpressured {
-            lane: "durable-commit",
-            ..
-        })
-    ));
-    assert_eq!(committed.load(Ordering::SeqCst), 1);
-    assert_eq!(applies.load(Ordering::SeqCst), 1);
-    assert_eq!(handle.status().await.unwrap().pending_actions, 2);
-
-    let _earlier_send = lanes.send.try_recv().unwrap();
-    assert_eq!(
-        handle
-            .claim_durable_action(snapshot.context.ticket)
-            .await
-            .unwrap(),
-        CompletionDisposition::Applied
-    );
-    assert_eq!(invalid_probes.load(Ordering::SeqCst), 1);
-    assert_eq!(committed.load(Ordering::SeqCst), 1);
-    assert_eq!(applies.load(Ordering::SeqCst), 1);
-    assert_eq!(handle.status().await.unwrap().pending_actions, 2);
-    assert!(matches!(
-        lanes.send.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
-    assert_eq!(
-        handle
-            .complete(ActionCompletion::SnapshotInstall {
-                ticket: snapshot.context.ticket,
-                completion: SnapshotInstallCompletion::Valid,
-            })
-            .await
-            .unwrap(),
-        CompletionDisposition::Applied
-    );
-    assert_eq!(committed.load(Ordering::SeqCst), 2);
-    assert_eq!(applies.load(Ordering::SeqCst), 2);
-    assert_eq!(handle.status().await.unwrap().pending_actions, 3);
-    let send = lanes.send.try_recv().unwrap();
-    assert_eq!(
-        send.context.turn_sequence,
-        snapshot.context.turn_sequence + 1
-    );
-    handle.shutdown().await.unwrap();
-    task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
 async fn stale_snapshot_does_not_retire_an_earlier_delivery() {
     let running = spawn_host(
-        host_config(RunMode::Default, false),
+        host_config(RunMode::Default),
         Box::<DeliveryThenStaleSnapshotEngine>::default(),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn delivery-before-stale-snapshot host");
     let crate::RunningHost {
@@ -1610,12 +1330,11 @@ async fn validation_ticket_liveness_requires_exact_authorization_and_retires_rev
             mut lanes,
             task,
         } = spawn_host(
-            host_config(RunMode::Default, false),
+            host_config(RunMode::Default),
             Box::new(ValidationEngine {
                 active: false,
                 replacement,
             }),
-            Arc::new(DisabledProtocolStateJournal),
         )
         .unwrap();
         handle.submit_external(transaction_event(7)).await.unwrap();
@@ -1706,9 +1425,8 @@ async fn validation_ticket_liveness_requires_exact_authorization_and_retires_rev
 #[tokio::test]
 async fn later_durable_worker_retries_behind_the_earlier_action() {
     let running = spawn_host(
-        host_config(RunMode::Default, false),
+        host_config(RunMode::Default),
         Box::<OrderedDurableEngine>::default(),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn ordered-durable host");
     let crate::RunningHost {
@@ -1822,19 +1540,14 @@ async fn snapshot_claim_completes_with_saturated_send_pipeline() {
         }
     }
 
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.lanes.send = 2;
     config.ingress_action_reserve.send = 1;
     let crate::RunningHost {
         handle,
         mut lanes,
         task,
-    } = spawn_host(
-        config,
-        Box::new(SnapshotSendEngine),
-        Arc::new(DisabledProtocolStateJournal),
-    )
-    .expect("spawn snapshot/SEND host");
+    } = spawn_host(config, Box::new(SnapshotSendEngine)).expect("spawn snapshot/SEND host");
 
     let (spool_blocked, mut wait_for_spool) = tokio::sync::oneshot::channel();
     let mut spool_blocked = Some(spool_blocked);
@@ -1954,9 +1667,8 @@ async fn snapshot_claim_completes_with_saturated_send_pipeline() {
 #[tokio::test]
 async fn valid_snapshot_retires_only_deliveries_published_before_its_completion() {
     let running = spawn_host(
-        host_config(RunMode::Default, false),
+        host_config(RunMode::Default),
         Box::<OrderedDurableEngine>::default(),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn snapshot-covered-delivery host");
     let crate::RunningHost {
@@ -2059,11 +1771,10 @@ async fn valid_snapshot_retires_only_deliveries_published_before_its_completion(
 async fn replacement_proposal_retires_the_previous_completion_binding() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let running = spawn_host(
-        host_config(RunMode::Default, false),
+        host_config(RunMode::Default),
         Box::new(ReplacingProposalEngine {
             events: Arc::clone(&events),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn replacement-proposal host");
     let crate::RunningHost {
@@ -2150,18 +1861,11 @@ async fn replacement_proposal_retires_the_previous_completion_binding() {
 
 #[tokio::test]
 async fn burst_larger_than_reserve_is_published_without_waiting_for_completions() {
-    let applies = Arc::new(AtomicUsize::new(0));
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.lanes.send = 6;
     config.ingress_action_reserve.send = 2;
-    let running = spawn_host(
-        config,
-        Box::new(BurstEngine { send_count: 3 }),
-        Arc::new(CountingDisabledJournal {
-            applies: Arc::clone(&applies),
-        }),
-    )
-    .expect("spawn burst host");
+    let running =
+        spawn_host(config, Box::new(BurstEngine { send_count: 3 })).expect("spawn burst host");
     let crate::RunningHost {
         handle,
         mut lanes,
@@ -2203,7 +1907,6 @@ async fn burst_larger_than_reserve_is_published_without_waiting_for_completions(
         );
     }
     assert_eq!(handle.status().await.expect("status").pending_actions, 0);
-    assert_eq!(applies.load(Ordering::SeqCst), 0);
     handle.shutdown().await.expect("shutdown host");
     task.await.expect("host task join").expect("host task");
 }
@@ -2278,7 +1981,7 @@ async fn send_lane_retains_engine_allocations_and_owned_action_identity() {
         borsh::to_vec(&send).unwrap(),
         borsh::to_vec(&owned_intent).unwrap()
     );
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.lanes.send = 4;
     config.ingress_action_reserve.send = 2;
     let identity = (config.node_id, config.boot_id, config.lifecycle_generation);
@@ -2286,12 +1989,7 @@ async fn send_lane_retains_engine_allocations_and_owned_action_identity() {
         handle,
         mut lanes,
         task,
-    } = spawn_host(
-        config,
-        Box::new(SharedSendEngine(send)),
-        Arc::new(DisabledProtocolStateJournal),
-    )
-    .expect("spawn shared SEND host");
+    } = spawn_host(config, Box::new(SharedSendEngine(send))).expect("spawn shared SEND host");
 
     handle.submit_external(transaction_event(7)).await.unwrap();
     for action_index in 0..2_u32 {
@@ -2321,15 +2019,11 @@ async fn send_lane_retains_engine_allocations_and_owned_action_identity() {
 
 #[tokio::test]
 async fn published_actions_share_a_turn_sequence_and_distinct_turns_advance() {
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.lanes.send = 4;
     config.ingress_action_reserve.send = 2;
-    let running = spawn_host(
-        config,
-        Box::new(BurstEngine { send_count: 2 }),
-        Arc::new(DisabledProtocolStateJournal),
-    )
-    .expect("spawn turn-sequence host");
+    let running = spawn_host(config, Box::new(BurstEngine { send_count: 2 }))
+        .expect("spawn turn-sequence host");
     let crate::RunningHost {
         handle,
         mut lanes,
@@ -2378,7 +2072,7 @@ async fn attachment_budget_is_shared_across_siblings_and_follows_spooled_task_li
     let charge = crate::host::retained_attachment_bytes(std::slice::from_ref(&attachment))
         .expect("attachment charge");
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.max_inflight_attachment_bytes = charge * 2;
     config.ingress_attachment_byte_reserve = charge;
     let running = spawn_host(
@@ -2388,7 +2082,6 @@ async fn attachment_budget_is_shared_across_siblings_and_follows_spooled_task_li
             send_count: 2,
             calls: Arc::clone(&calls),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn attachment-budget host");
     let crate::RunningHost {
@@ -2472,7 +2165,7 @@ async fn completion_progress_headroom_breaks_the_cache_and_host_budget_cycle() {
     let charge = crate::host::retained_attachment_bytes(std::slice::from_ref(&attachment))
         .expect("attachment charge");
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.max_inflight_attachment_bytes = charge * 2;
     config.ingress_attachment_byte_reserve = charge;
     let running = spawn_host(
@@ -2482,7 +2175,6 @@ async fn completion_progress_headroom_breaks_the_cache_and_host_budget_cycle() {
             send_count: 1,
             calls: Arc::clone(&calls),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn attachment-transfer host");
     let crate::RunningHost {
@@ -2562,7 +2254,7 @@ async fn attachment_pressure_rolls_back_and_larger_than_reserve_local_output_can
     let charge = crate::host::retained_attachment_bytes(std::slice::from_ref(&attachment))
         .expect("attachment charge");
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.max_inflight_attachment_bytes = (charge - 1) * 2;
     config.ingress_attachment_byte_reserve = charge - 1;
     let running = spawn_host(
@@ -2572,7 +2264,6 @@ async fn attachment_pressure_rolls_back_and_larger_than_reserve_local_output_can
             send_count: 1,
             calls: Arc::clone(&calls),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn attachment-bound host");
     let crate::RunningHost {
@@ -2621,7 +2312,7 @@ async fn attachment_pressure_rolls_back_and_larger_than_reserve_local_output_can
 #[tokio::test]
 async fn burst_headroom_allows_pipeline_until_queue_is_backpressured() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.lanes = LaneCapacities::uniform(4);
     config.ingress_action_reserve = LaneCapacities::uniform(1);
     let running = spawn_host(
@@ -2630,7 +2321,6 @@ async fn burst_headroom_allows_pipeline_until_queue_is_backpressured() {
             send_count: 1,
             calls: Arc::clone(&calls),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn bounded host");
     let crate::RunningHost {
@@ -2704,7 +2394,7 @@ async fn burst_headroom_allows_pipeline_until_queue_is_backpressured() {
 #[tokio::test]
 async fn pending_action_headroom_bounds_drained_but_uncompleted_work() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.ingress_action_reserve = LaneCapacities::uniform(1);
     config.max_pending_actions = 14;
     let running = spawn_host(
@@ -2713,7 +2403,6 @@ async fn pending_action_headroom_bounds_drained_but_uncompleted_work() {
             send_count: 1,
             calls: Arc::clone(&calls),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn pending-bounded host");
     let crate::RunningHost {
@@ -2778,15 +2467,11 @@ async fn pending_action_headroom_bounds_drained_but_uncompleted_work() {
 
 #[tokio::test]
 async fn completion_can_release_a_pending_map_filled_by_one_legal_turn() {
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.ingress_action_reserve = LaneCapacities::uniform(1);
     config.max_pending_actions = 10;
-    let running = spawn_host(
-        config,
-        Box::<RecordingEngine>::default(),
-        Arc::new(DisabledProtocolStateJournal),
-    )
-    .expect("spawn minimally pending-bounded host");
+    let running = spawn_host(config, Box::<RecordingEngine>::default())
+        .expect("spawn minimally pending-bounded host");
     let crate::RunningHost {
         handle,
         mut lanes,
@@ -2822,15 +2507,11 @@ async fn completion_can_release_a_pending_map_filled_by_one_legal_turn() {
 
 #[tokio::test]
 async fn pending_progress_headroom_rejects_ingress_and_accepts_completion_expansion() {
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.ingress_action_reserve = LaneCapacities::uniform(1);
     config.max_pending_actions = 10;
-    let running = spawn_host(
-        config,
-        Box::<OverflowingCompletionEngine>::default(),
-        Arc::new(DisabledProtocolStateJournal),
-    )
-    .expect("spawn minimally pending-bounded host");
+    let running = spawn_host(config, Box::<OverflowingCompletionEngine>::default())
+        .expect("spawn minimally pending-bounded host");
     let crate::RunningHost {
         handle,
         mut lanes,
@@ -3051,7 +2732,7 @@ async fn peer_retries_share_payload_through_actual_output_admission() {
 
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let retained = Arc::new(Mutex::new(Vec::new()));
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.lanes = LaneCapacities::uniform(2);
     config.ingress_action_reserve = LaneCapacities::uniform(1);
     let crate::RunningHost {
@@ -3064,7 +2745,6 @@ async fn peer_retries_share_payload_through_actual_output_admission() {
             attempts: Arc::clone(&attempts),
             retained: Arc::clone(&retained),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     handle.submit_external(transaction_event(7)).await.unwrap();
@@ -3159,7 +2839,7 @@ async fn sync_completion_retries_share_payload_through_actual_output_admission()
 
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let committed = Arc::new(AtomicUsize::new(0));
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.lanes = LaneCapacities::uniform(2);
     config.ingress_action_reserve = LaneCapacities::uniform(1);
     let crate::RunningHost {
@@ -3173,7 +2853,6 @@ async fn sync_completion_retries_share_payload_through_actual_output_admission()
             attempts: Arc::clone(&attempts),
             committed: Arc::clone(&committed),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .unwrap();
     handle.submit_external(transaction_event(7)).await.unwrap();
@@ -3259,7 +2938,7 @@ async fn local_demand_and_completion_bypass_full_external_mailbox_in_fifo_order(
     let events = Arc::new(Mutex::new(Vec::new()));
     let entered = Arc::new(tokio::sync::Notify::new());
     let (release, release_receiver) = std_mpsc::sync_channel(1);
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.engine_mailbox_capacity = 3;
     config.ingress_action_reserve = LaneCapacities::uniform(1);
     let running = spawn_host(
@@ -3270,7 +2949,6 @@ async fn local_demand_and_completion_bypass_full_external_mailbox_in_fifo_order(
             second_call_entered: Arc::clone(&entered),
             release_second_call: release_receiver,
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn priority host");
     let crate::RunningHost {
@@ -3395,7 +3073,7 @@ async fn continuous_priority_load_yields_to_queued_external_within_bound() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let (release, release_receiver) = std_mpsc::sync_channel(2);
     let mailbox_capacity = crate::MAX_CONSECUTIVE_PRIORITY_COMMANDS + 4;
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.engine_mailbox_capacity = mailbox_capacity;
     let running = spawn_host(
         config,
@@ -3404,7 +3082,6 @@ async fn continuous_priority_load_yields_to_queued_external_within_bound() {
             call_entered: Arc::clone(&entered),
             release_calls: release_receiver,
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn fair mailbox host");
     let crate::RunningHost {
@@ -3480,121 +3157,12 @@ async fn continuous_priority_load_yields_to_queued_external_within_bound() {
 }
 
 #[tokio::test]
-async fn durable_journal_apply_does_not_block_the_tokio_worker_and_precedes_publish() {
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let running = spawn_host(
-        host_config(RunMode::Default, true),
-        Box::<StatefulSendEngine>::default(),
-        Arc::new(BlockingDurableJournal {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-        }),
-    )
-    .expect("spawn durable host");
-    let crate::RunningHost {
-        handle,
-        mut lanes,
-        task,
-    } = running;
-
-    let submission = tokio::spawn({
-        let handle = handle.clone();
-        async move { handle.submit_external(transaction_event(7)).await }
-    });
-    entered.notified().await;
-    assert!(matches!(
-        lanes.send.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
-
-    let (scheduled, observed) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let _ = scheduled.send(());
-    });
-    tokio::time::timeout(std::time::Duration::from_millis(250), observed)
-        .await
-        .expect("Tokio task must run while durable journal is blocked")
-        .expect("scheduler probe sender");
-
-    release.notify_one();
-    assert_eq!(
-        submission.await.expect("submission join"),
-        Ok(EventDisposition::Applied)
-    );
-    assert!(lanes.send.recv().await.is_some());
-    handle.shutdown().await.expect("shutdown host");
-    task.await.expect("host task join").expect("host task");
-}
-
-#[tokio::test]
-async fn empty_stable_delta_skips_durable_journal_dispatch() {
-    let applies = Arc::new(AtomicUsize::new(0));
-    let running = spawn_host(
-        host_config(RunMode::Default, true),
-        Box::<EmptyStatefulSendEngine>::default(),
-        Arc::new(CountingDurableJournal {
-            applies: Arc::clone(&applies),
-            fail: false,
-        }),
-    )
-    .expect("spawn durable host");
-    let crate::RunningHost {
-        handle,
-        mut lanes,
-        task,
-    } = running;
-
-    assert_eq!(
-        handle
-            .submit_external(transaction_event(7))
-            .await
-            .expect("submit transaction"),
-        EventDisposition::Applied
-    );
-    assert!(lanes.send.recv().await.is_some());
-    assert_eq!(applies.load(Ordering::SeqCst), 0);
-
-    handle.shutdown().await.expect("shutdown host");
-    task.await.expect("host task join").expect("host task");
-}
-
-#[tokio::test]
-async fn journal_failure_stops_host_without_publishing_dependent_actions() {
-    let running = spawn_host(
-        host_config(RunMode::Default, true),
-        Box::<StatefulSendEngine>::default(),
-        Arc::new(CountingDurableJournal {
-            applies: Arc::new(AtomicUsize::new(0)),
-            fail: true,
-        }),
-    )
-    .unwrap();
-    let crate::RunningHost {
-        handle,
-        mut lanes,
-        task,
-    } = running;
-    assert!(handle.submit_external(transaction_event(7)).await.is_err());
-    assert!(matches!(task.await.unwrap(), Err(HostError::Journal(_))));
-    assert!(lanes.send.recv().await.is_none());
-    assert!(lanes.timer.recv().await.is_none());
-    assert!(lanes.local_work.recv().await.is_none());
-    assert!(lanes.sync.recv().await.is_none());
-    assert!(lanes.delivery.recv().await.is_none());
-}
-
-#[tokio::test]
 async fn completion_progresses_with_a_full_spool_cohort_and_ingress_lane_cohort() {
-    let mut config = host_config(RunMode::Default, false);
+    let mut config = host_config(RunMode::Default);
     config.lanes.send = 4;
     config.ingress_action_reserve.send = 2;
-    let running = spawn_host(
-        config,
-        Box::new(ChainedLaneBurstEngine { calls: 0 }),
-        Arc::new(DisabledProtocolStateJournal),
-    )
-    .expect("spawn bounded host");
+    let running = spawn_host(config, Box::new(ChainedLaneBurstEngine { calls: 0 }))
+        .expect("spawn bounded host");
     let crate::RunningHost {
         handle,
         mut lanes,
@@ -3659,12 +3227,7 @@ async fn over_capacity_candidate_rolls_back_without_stopping_later_input_or_comp
             let applied = self.applied + 1;
             let send = all_action_intents().into_iter().next().unwrap();
             let transition = EngineTransition {
-                stable_delta: StableDelta {
-                    operations: vec![StableKvOp::Put {
-                        key: b"applied".to_vec(),
-                        value: applied.to_le_bytes().to_vec(),
-                    }],
-                },
+                stable_delta: StableDelta::empty(),
                 content_attachments: Vec::new(),
                 action_intents: vec![send; send_count],
             };
@@ -3687,16 +3250,11 @@ async fn over_capacity_candidate_rolls_back_without_stopping_later_input_or_comp
         }
     }
 
-    let journal = Arc::new(MemoryProtocolStateJournal::new());
-    let mut config = host_config(RunMode::Debug, true);
+    let mut config = host_config(RunMode::Debug);
     config.lanes.send = 4;
     config.ingress_action_reserve.send = 1;
-    let running = spawn_host(
-        config,
-        Box::new(StatefulBurstEngine { applied: 0 }),
-        journal.clone(),
-    )
-    .expect("spawn burst host");
+    let running =
+        spawn_host(config, Box::new(StatefulBurstEngine { applied: 0 })).expect("spawn burst host");
     let crate::RunningHost {
         handle,
         mut lanes,
@@ -3726,10 +3284,6 @@ async fn over_capacity_candidate_rolls_back_without_stopping_later_input_or_comp
         let status = handle.status().await.expect("host remains live");
         assert_eq!(status.pending_actions, 0);
         assert_eq!(status.engine.current_view, Some(0));
-        assert_eq!(
-            journal.load().unwrap(),
-            [] as [consensus_api::StableStateEntry; 0]
-        );
         assert!(matches!(
             lanes.send.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
@@ -3749,7 +3303,6 @@ async fn over_capacity_candidate_rolls_back_without_stopping_later_input_or_comp
         send.context.turn_sequence, 1,
         "rejection allocated no turn identity"
     );
-    assert_eq!(journal.load().unwrap()[0].value, 1_u64.to_le_bytes());
     handle
         .complete(ActionCompletion::SendPeer {
             ticket: send.context.ticket,
@@ -3760,7 +3313,6 @@ async fn over_capacity_candidate_rolls_back_without_stopping_later_input_or_comp
     let status = handle.status().await.unwrap();
     assert_eq!(status.pending_actions, 2);
     assert_eq!(status.engine.current_view, Some(2));
-    assert_eq!(journal.load().unwrap()[0].value, 2_u64.to_le_bytes());
     for _ in 0..2 {
         assert_eq!(lanes.send.recv().await.unwrap().context.turn_sequence, 2);
     }
@@ -3769,14 +3321,10 @@ async fn over_capacity_candidate_rolls_back_without_stopping_later_input_or_comp
 }
 
 #[tokio::test]
-async fn closed_lane_fails_before_journal_or_other_lane_publication() {
-    let applies = Arc::new(AtomicUsize::new(0));
+async fn closed_lane_fails_before_other_lane_publication() {
     let running = spawn_host(
-        host_config(RunMode::Default, false),
+        host_config(RunMode::Default),
         Box::new(BurstEngine { send_count: 1 }),
-        Arc::new(CountingDisabledJournal {
-            applies: Arc::clone(&applies),
-        }),
     )
     .expect("spawn burst host");
     let crate::RunningHost {
@@ -3803,7 +3351,6 @@ async fn closed_lane_fails_before_journal_or_other_lane_publication() {
         .expect("closed lane must fail fast"),
         Err(HostError::LaneClosed("send"))
     ));
-    assert_eq!(applies.load(Ordering::SeqCst), 0);
     assert!(matches!(
         task.await.expect("host task join"),
         Err(HostError::LaneClosed("send"))
@@ -3813,9 +3360,8 @@ async fn closed_lane_fails_before_journal_or_other_lane_publication() {
 #[tokio::test]
 async fn rejects_mismatched_completion_and_drops_stale_generation() {
     let running = spawn_host(
-        host_config(RunMode::Default, false),
+        host_config(RunMode::Default),
         Box::<RecordingEngine>::default(),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn host");
     let crate::RunningHost {
@@ -3944,9 +3490,8 @@ async fn live_timer_cancellation_retires_only_its_exact_completion() {
         mut lanes,
         task,
     } = spawn_host(
-        host_config(RunMode::Default, false),
+        host_config(RunMode::Default),
         Box::new(TimerCommandEngine(Arc::clone(&operation))),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn timer host");
     let (timer_sender, timer_receiver) = tokio::sync::mpsc::channel(2);
@@ -4007,119 +3552,190 @@ async fn live_timer_cancellation_retires_only_its_exact_completion() {
     timer_worker.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn journal_modes_and_memory_delta_are_explicit() {
-    let journal = MemoryProtocolStateJournal::new();
-    assert_eq!(journal.persistence(), JournalPersistence::Volatile);
-    assert!(host_config(RunMode::Debug, true).validate(&journal).is_ok());
-    assert!(
-        host_config(RunMode::Performance, true)
-            .validate(&journal)
-            .is_ok()
-    );
-    assert!(
-        host_config(RunMode::Default, true)
-            .validate(&journal)
-            .is_err()
-    );
-
-    journal
-        .apply(
-            7,
-            &StableDelta {
-                operations: vec![StableKvOp::Put {
-                    key: b"state".to_vec(),
-                    value: vec![1, 2, 3],
-                }],
-            },
-        )
-        .await
-        .expect("apply memory delta");
-    assert_eq!(
-        journal.load().expect("load memory state")[0].value,
-        [1, 2, 3]
-    );
-    assert!(
-        journal
-            .apply(
-                6,
-                &StableDelta {
-                    operations: vec![StableKvOp::Put {
-                        key: b"state".to_vec(),
-                        value: vec![9],
-                    }],
-                },
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        journal.load().expect("load unchanged memory state")[0].value,
-        [1, 2, 3]
-    );
-
-    let mut zero_generation = host_config(RunMode::Debug, true);
-    zero_generation.lifecycle_generation = 0;
-    assert!(zero_generation.validate(&journal).is_err());
-
-    let disabled = DisabledProtocolStateJournal;
-    let mut burst_exceeds_capacity = host_config(RunMode::Default, false);
-    burst_exceeds_capacity.ingress_action_reserve.send = burst_exceeds_capacity.lanes.send + 1;
-    assert!(burst_exceeds_capacity.validate(&disabled).is_err());
-
-    let mut insufficient_lane_progress = host_config(RunMode::Default, false);
-    insufficient_lane_progress.lanes.send =
-        insufficient_lane_progress.ingress_action_reserve.send * 2 - 1;
-    assert!(insufficient_lane_progress.validate(&disabled).is_err());
-
-    let mut zero_burst = host_config(RunMode::Default, false);
-    zero_burst.ingress_action_reserve.delivery = 0;
-    assert!(zero_burst.validate(&disabled).is_err());
-
-    let mut insufficient_pending = host_config(RunMode::Default, false);
-    insufficient_pending.max_pending_actions = 19;
-    assert!(insufficient_pending.validate(&disabled).is_err());
-
-    let mut zero_attachment_budget = host_config(RunMode::Default, false);
-    zero_attachment_budget.max_inflight_attachment_bytes = 0;
-    assert!(zero_attachment_budget.validate(&disabled).is_err());
-
-    let mut attachment_turn_exceeds_budget = host_config(RunMode::Default, false);
-    attachment_turn_exceeds_budget.ingress_attachment_byte_reserve =
-        attachment_turn_exceeds_budget.max_inflight_attachment_bytes + 1;
-    assert!(attachment_turn_exceeds_budget.validate(&disabled).is_err());
-
-    let mut insufficient_attachment_progress = host_config(RunMode::Default, false);
-    insufficient_attachment_progress.max_inflight_attachment_bytes =
-        insufficient_attachment_progress.ingress_attachment_byte_reserve * 2 - 1;
-    assert!(
-        insufficient_attachment_progress
-            .validate(&disabled)
-            .is_err()
-    );
-
-    let durable_stateless = DeclaredJournal {
-        persistence: JournalPersistence::Durable,
-    };
-    assert!(
-        host_config(RunMode::Default, false)
-            .validate(&durable_stateless)
-            .is_err()
-    );
-    let volatile_stateless = DeclaredJournal {
-        persistence: JournalPersistence::Volatile,
-    };
-    assert!(
-        host_config(RunMode::Debug, false)
-            .validate(&volatile_stateless)
-            .is_err()
-    );
-}
-
 #[test]
 fn transport_outcome_is_bounded_by_the_consensus_abi() {
     assert!(TransportOutcome::new(1).is_ok());
     assert!(TransportOutcome::new(4).is_ok());
     assert_eq!(TransportOutcome::new(0), Err(0));
     assert_eq!(TransportOutcome::new(5), Err(5));
+}
+
+#[tokio::test]
+async fn private_state_transition_is_rejected_before_publication() {
+    let running = spawn_host(
+        host_config(RunMode::Debug),
+        Box::<StatefulSendEngine>::default(),
+    )
+    .unwrap();
+    let crate::RunningHost {
+        handle,
+        mut lanes,
+        task,
+    } = running;
+    assert!(matches!(
+        handle.submit_external(transaction_event(7)).await,
+        Err(HostError::InvalidTransition(_))
+    ));
+    assert!(lanes.send.try_recv().is_err());
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(HostError::InvalidTransition(_))
+    ));
+}
+
+#[test]
+fn host_config_rejects_invalid_identity_and_resource_bounds() {
+    let mut zero_generation = host_config(RunMode::Debug);
+    zero_generation.lifecycle_generation = 0;
+    assert!(zero_generation.validate().is_err());
+
+    let mut burst_exceeds_capacity = host_config(RunMode::Default);
+    burst_exceeds_capacity.ingress_action_reserve.send = burst_exceeds_capacity.lanes.send + 1;
+    assert!(burst_exceeds_capacity.validate().is_err());
+
+    let mut insufficient_lane_progress = host_config(RunMode::Default);
+    insufficient_lane_progress.lanes.send =
+        insufficient_lane_progress.ingress_action_reserve.send * 2 - 1;
+    assert!(insufficient_lane_progress.validate().is_err());
+
+    let mut zero_burst = host_config(RunMode::Default);
+    zero_burst.ingress_action_reserve.delivery = 0;
+    assert!(zero_burst.validate().is_err());
+
+    let mut insufficient_pending = host_config(RunMode::Default);
+    insufficient_pending.max_pending_actions = 19;
+    assert!(insufficient_pending.validate().is_err());
+
+    let mut zero_attachment_budget = host_config(RunMode::Default);
+    zero_attachment_budget.max_inflight_attachment_bytes = 0;
+    assert!(zero_attachment_budget.validate().is_err());
+
+    let mut attachment_turn_exceeds_budget = host_config(RunMode::Default);
+    attachment_turn_exceeds_budget.ingress_attachment_byte_reserve =
+        attachment_turn_exceeds_budget.max_inflight_attachment_bytes + 1;
+    assert!(attachment_turn_exceeds_budget.validate().is_err());
+
+    let mut insufficient_attachment_progress = host_config(RunMode::Default);
+    insufficient_attachment_progress.max_inflight_attachment_bytes =
+        insufficient_attachment_progress.ingress_attachment_byte_reserve * 2 - 1;
+    assert!(insufficient_attachment_progress.validate().is_err());
+}
+
+#[tokio::test]
+async fn snapshot_claim_preflight_preserves_engine_state_and_pending() {
+    struct SnapshotPreflightEngine {
+        committed: Arc<AtomicUsize>,
+        invalid_probes: Arc<AtomicUsize>,
+    }
+
+    impl ConsensusEngine for SnapshotPreflightEngine {
+        fn on_event_with_admission(
+            &mut self,
+            event: EngineEvent,
+            admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
+        ) -> Result<Option<EngineTransition>, EngineError> {
+            let action_intents = match event.body {
+                EngineEventBody::TransactionAvailable { .. } => vec![
+                    snapshot_install_action_intent(),
+                    all_action_intents().into_iter().next().unwrap(),
+                ],
+                EngineEventBody::SnapshotInstalled { outcome, .. } => {
+                    assert_eq!(self.committed.load(Ordering::SeqCst), 1);
+                    if outcome != SNAPSHOT_INSTALL_VALID {
+                        self.invalid_probes.fetch_add(1, Ordering::SeqCst);
+                        return Err(EngineError::SafetyInvariant("invalid snapshot".into()));
+                    }
+                    vec![all_action_intents().into_iter().next().unwrap(); 2]
+                }
+                _ => unreachable!("unexpected preflight fixture event"),
+            };
+            let next = self.committed.load(Ordering::SeqCst) + 1;
+            let transition = EngineTransition {
+                stable_delta: StableDelta::empty(),
+                content_attachments: Vec::new(),
+                action_intents,
+            };
+            let active = (next == 1)
+                .then(snapshot_active_authorization)
+                .into_iter()
+                .collect::<Vec<_>>();
+            if !admit(&transition, &active) {
+                return Ok(None);
+            }
+            self.committed.store(next, Ordering::SeqCst);
+            Ok(Some(transition))
+        }
+
+        fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
+            (self.committed.load(Ordering::SeqCst) == 1)
+                .then(snapshot_active_authorization)
+                .into_iter()
+                .collect()
+        }
+    }
+
+    let committed = Arc::new(AtomicUsize::new(0));
+    let invalid_probes = Arc::new(AtomicUsize::new(0));
+    let mut config = host_config(RunMode::Default);
+    config.lanes.send = 2;
+    config.ingress_action_reserve.send = 1;
+    let crate::RunningHost {
+        handle,
+        mut lanes,
+        task,
+    } = spawn_host(
+        config,
+        Box::new(SnapshotPreflightEngine {
+            committed: Arc::clone(&committed),
+            invalid_probes: Arc::clone(&invalid_probes),
+        }),
+    )
+    .unwrap();
+    handle.submit_external(transaction_event(7)).await.unwrap();
+    let snapshot = lanes.local_work.recv().await.unwrap();
+    // One queued SEND leaves less room than the two-SEND completion needs.
+    assert!(matches!(
+        handle.claim_durable_action(snapshot.context.ticket).await,
+        Err(HostError::Backpressured {
+            lane: "durable-commit",
+            ..
+        })
+    ));
+    assert_eq!(committed.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.status().await.unwrap().pending_actions, 2);
+
+    let _earlier_send = lanes.send.try_recv().unwrap();
+    assert_eq!(
+        handle
+            .claim_durable_action(snapshot.context.ticket)
+            .await
+            .unwrap(),
+        CompletionDisposition::Applied
+    );
+    assert_eq!(invalid_probes.load(Ordering::SeqCst), 1);
+    assert_eq!(committed.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.status().await.unwrap().pending_actions, 2);
+    assert!(matches!(
+        lanes.send.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        handle
+            .complete(ActionCompletion::SnapshotInstall {
+                ticket: snapshot.context.ticket,
+                completion: SnapshotInstallCompletion::Valid,
+            })
+            .await
+            .unwrap(),
+        CompletionDisposition::Applied
+    );
+    assert_eq!(committed.load(Ordering::SeqCst), 2);
+    assert_eq!(handle.status().await.unwrap().pending_actions, 3);
+    let send = lanes.send.try_recv().unwrap();
+    assert_eq!(
+        send.context.turn_sequence,
+        snapshot.context.turn_sequence + 1
+    );
+    handle.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
 }

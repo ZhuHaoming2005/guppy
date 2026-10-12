@@ -242,6 +242,15 @@ impl Encoder {
         self.encode_shared(&Arc::new(bytes), limit, None)
     }
 
+    pub(crate) fn literal_shared(
+        &mut self,
+        bytes: &Arc<Bytes>,
+        limit: usize,
+    ) -> Result<(Bytes, u32), TransportError> {
+        self.dictionary.remember_shared(Arc::clone(bytes), limit)?;
+        Ok((bytes.as_ref().clone(), 0))
+    }
+
     pub(crate) fn encode_shared(
         &mut self,
         bytes: &Arc<Bytes>,
@@ -391,6 +400,32 @@ pub(crate) fn write_literal(output: &mut Vec<u8>, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn literals_skip_indexing_and_preserve_later_history_references() {
+        let mut encoder = Encoder::default();
+        let mut decoder = Dictionary::default();
+        let cold = Arc::new(Bytes::from(content(71, 32 * 1024)));
+        let (packed, length) = encoder.literal_shared(&cold, 128 * 1024).unwrap();
+        assert_eq!(length, 0);
+        assert_eq!(packed, *cold);
+        assert!(encoder.index.is_empty());
+        assert_eq!(encoder.tags, [] as [u16; 0]);
+        decoder.remember(packed, 128 * 1024).unwrap();
+        let hot = Bytes::from(content(72, 32 * 1024));
+        for round in 0..2 {
+            let (packed, length) = encoder.encode(hot.clone(), 128 * 1024).unwrap();
+            if round == 1 {
+                assert_ne!(length, 0);
+            }
+            let restored = if length == 0 {
+                packed
+            } else {
+                decoder.decode(&packed, length as usize).unwrap()
+            };
+            assert_eq!(restored, hot);
+            decoder.remember(restored, 128 * 1024).unwrap();
+        }
+    }
 
     #[test]
     fn broadcast_recipe_remaps_peer_ids_without_retaining_evicted_history() {

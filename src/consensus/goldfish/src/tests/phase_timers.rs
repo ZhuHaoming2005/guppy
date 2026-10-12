@@ -1,7 +1,7 @@
 use super::*;
 use runtime_host::{
-    ActionCompletion, DisabledProtocolStateJournal, HostConfig, HostRuntimeBindings,
-    LaneCapacities, RunMode, TimerTask, spawn_host_with_bindings,
+    ActionCompletion, HostConfig, HostRuntimeBindings, LaneCapacities, RunMode, TimerTask,
+    spawn_host_with_bindings,
 };
 use std::sync::{
     Arc,
@@ -81,7 +81,6 @@ async fn retained_phase_timers_survive_sleep_and_late_completions_in_host() {
                 let mut running = spawn_host_with_bindings(
                     HostConfig {
                         mode: RunMode::Debug,
-                        retain_protocol_state: false,
                         node_id: NodeId(1),
                         boot_id: BootId([77; 32]),
                         lifecycle_generation: 1,
@@ -96,7 +95,6 @@ async fn retained_phase_timers_survive_sleep_and_late_completions_in_host() {
                         inner,
                         clock: clock.clone(),
                     }),
-                    Arc::new(DisabledProtocolStateJournal),
                     &HostRuntimeBindings {
                         runtime_context: context,
                     },

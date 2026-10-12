@@ -252,7 +252,6 @@ async fn dropping_an_unpublished_consensus_aborts_host_and_worker_tasks() {
     } = runtime_host::spawn_host(
         HostConfig {
             mode: RunMode::Debug,
-            retain_protocol_state: false,
             node_id: NodeId(1),
             boot_id: BootId([0x58; 32]),
             lifecycle_generation: STARTUP_GENERATION,
@@ -267,7 +266,6 @@ async fn dropping_an_unpublished_consensus_aborts_host_and_worker_tasks() {
             complete: Arc::new(AtomicBool::new(false)),
             events: Arc::new(Mutex::new(Vec::new())),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn cancellable consensus host");
     drop(lanes);
@@ -368,7 +366,6 @@ async fn concurrent_generation_stops_wait_for_the_same_owner_drain() {
     } = runtime_host::spawn_host(
         HostConfig {
             mode: RunMode::Debug,
-            retain_protocol_state: false,
             node_id: NodeId(1),
             boot_id: BootId([0x59; 32]),
             lifecycle_generation: STARTUP_GENERATION,
@@ -383,7 +380,6 @@ async fn concurrent_generation_stops_wait_for_the_same_owner_drain() {
             complete: Arc::new(AtomicBool::new(false)),
             events: Arc::new(Mutex::new(Vec::new())),
         }),
-        Arc::new(DisabledProtocolStateJournal),
     )
     .expect("spawn stoppable consensus host");
     drop(lanes);

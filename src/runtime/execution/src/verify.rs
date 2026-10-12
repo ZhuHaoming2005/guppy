@@ -4,10 +4,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque, hash_map::Entry, hash_map::RandomState},
-    hash::BuildHasher,
+    collections::{HashMap, VecDeque, hash_map::Entry},
     mem::size_of,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
 };
 
 use borsh::to_vec;
@@ -19,8 +18,6 @@ use types::{Address32, SignedTransfer, TxId, strict_decode};
 use crate::{AccessSet, ExecutionConfig, ExecutionError, ExecutionPool};
 
 const DEFAULT_CACHE_BYTES_PER_ENTRY: usize = 64 * 1024;
-const TARGET_VERIFICATION_CACHE_SHARDS: usize = 16;
-const MIN_ENTRIES_PER_CACHE_SHARD: usize = 4;
 const CACHE_ENTRY_METADATA_BYTES: usize = (size_of::<CacheKey>() * 2)
     + size_of::<VerifiedTransaction>()
     + size_of::<SignedTransfer>()
@@ -162,28 +159,15 @@ impl VerificationCacheState {
 /// without sharing a CPU queue or creating another machine-sized pool.
 #[derive(Clone, Debug)]
 pub struct VerificationCache {
-    shards: Arc<[Mutex<VerificationCacheState>]>,
-    // Keyed per cache so authenticated peers cannot steer chosen transactions
-    // into a public, deterministic shard.
-    shard_hasher: RandomState,
+    state: Arc<RwLock<VerificationCacheState>>,
 }
 
 impl VerificationCache {
     /// Creates a cache with independent entry and retained-byte limits.
     #[must_use]
     pub fn new(limits: VerificationCacheLimits) -> Self {
-        let shard_count = verification_cache_shard_count(limits);
-        let shards = (0..shard_count)
-            .map(|index| {
-                Mutex::new(VerificationCacheState::new(VerificationCacheLimits::new(
-                    distributed_limit(limits.max_entries, shard_count, index),
-                    distributed_limit(limits.max_bytes, shard_count, index),
-                )))
-            })
-            .collect::<Vec<_>>();
         Self {
-            shards: Arc::from(shards),
-            shard_hasher: RandomState::new(),
+            state: Arc::new(RwLock::new(VerificationCacheState::new(limits))),
         }
     }
 
@@ -199,17 +183,10 @@ impl VerificationCache {
     /// Returns current ownership charged to the shared cache.
     #[must_use]
     pub fn usage(&self) -> VerificationCacheUsage {
-        self.shards
-            .iter()
-            .fold(VerificationCacheUsage::default(), |mut total, shard| {
-                let usage = shard
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .usage();
-                total.entries = total.entries.saturating_add(usage.entries);
-                total.bytes = total.bytes.saturating_add(usage.bytes);
-                total
-            })
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .usage()
     }
 
     /// Promotes one already-verified capability into this cache without
@@ -217,7 +194,7 @@ impl VerificationCache {
     ///
     /// A matching resident capability is returned. A cryptographic-ID
     /// collision is rejected even when promotion races another pool.
-    /// Capabilities larger than their fixed shard budget remain valid but are
+    /// Capabilities larger than the total byte budget remain valid but are
     /// deliberately not retained.
     ///
     /// # Errors
@@ -227,12 +204,15 @@ impl VerificationCache {
         &self,
         verified: Arc<VerifiedTransaction>,
     ) -> Result<Arc<VerifiedTransaction>, ExecutionError> {
-        let key = CacheKey {
-            config: verified.config(),
-            tx_id: verified.tx_id(),
-        };
-        self.shard(key)
-            .lock()
+        if let Some(cached) = self.lookup_parts(
+            verified.config(),
+            verified.tx_id(),
+            verified.canonical_bytes(),
+        )? {
+            return Ok(cached);
+        }
+        self.state
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(verified)
     }
@@ -255,43 +235,25 @@ impl VerificationCache {
         canonical_bytes: &[u8],
     ) -> Result<Option<Arc<VerifiedTransaction>>, ExecutionError> {
         let key = CacheKey { config, tx_id };
-        self.shard(key)
-            .lock()
+        self.state
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .lookup(key, canonical_bytes)
     }
 
     fn insert_all(&self, verified: Vec<Arc<VerifiedTransaction>>) -> Result<(), ExecutionError> {
+        if verified.is_empty() {
+            return Ok(());
+        }
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for transaction in verified {
-            self.promote_verified(transaction)?;
+            state.insert(transaction)?;
         }
         Ok(())
     }
-
-    fn shard(&self, key: CacheKey) -> &Mutex<VerificationCacheState> {
-        &self.shards[cache_shard_index(&self.shard_hasher, key, self.shards.len())]
-    }
-}
-
-fn verification_cache_shard_count(limits: VerificationCacheLimits) -> usize {
-    if limits.max_entries == 0 || limits.max_bytes == 0 {
-        return 1;
-    }
-    limits
-        .max_entries
-        .div_ceil(MIN_ENTRIES_PER_CACHE_SHARD)
-        .clamp(1, TARGET_VERIFICATION_CACHE_SHARDS)
-}
-
-fn distributed_limit(total: usize, shards: usize, index: usize) -> usize {
-    (total / shards) + usize::from(index < total % shards)
-}
-
-fn cache_shard_index(hasher: &RandomState, key: CacheKey, shards: usize) -> usize {
-    usize::try_from(
-        hasher.hash_one(key) % u64::try_from(shards).expect("cache shard count fits u64"),
-    )
-    .expect("cache shard index fits usize")
 }
 
 #[derive(Debug)]
@@ -983,8 +945,7 @@ fn verify_one(
 }
 
 #[cfg(test)]
-mod cache_sharding_tests {
-    use std::{sync::mpsc, thread, time::Duration};
+mod cache_tests {
 
     use types::{
         Amount, ChainId, Ed25519PublicKey, Ed25519Signature, Hash32, Nonce, UnsignedTransfer,
@@ -993,59 +954,56 @@ mod cache_sharding_tests {
     use super::*;
 
     #[test]
-    fn shard_budgets_distribute_global_limits_exactly() {
-        let limits = VerificationCacheLimits::new(65, 10_003);
-        let cache = VerificationCache::new(limits);
-
-        assert_eq!(cache.shards.len(), TARGET_VERIFICATION_CACHE_SHARDS);
-        let (entries, bytes) = cache.shards.iter().fold((0, 0), |total, shard| {
-            let state = shard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                total.0 + state.limits.max_entries,
-                total.1 + state.limits.max_bytes,
-            )
+    fn racing_promotions_recheck_collisions_before_installation() {
+        let cache = VerificationCache::with_capacity(8);
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let workers = [vec![1], vec![2]].map(|bytes| {
+                let cache = &cache;
+                let start = &start;
+                scope.spawn(move || {
+                    let verified = forged_verified(bytes, vec![1]);
+                    start.wait();
+                    cache.promote_verified(verified)
+                })
+            });
+            workers.map(|worker| worker.join().unwrap())
         });
-        assert_eq!(entries, limits.max_entries);
-        assert_eq!(bytes, limits.max_bytes);
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(ExecutionError::TransactionIdCollision)))
+                .count(),
+            1
+        );
+        assert_eq!(cache.usage().entries, 1);
     }
 
     #[test]
-    fn one_busy_cache_shard_does_not_block_another() {
-        let cache = VerificationCache::new(VerificationCacheLimits::new(64, 1_000_000));
-        assert!(cache.shards.len() > 1);
-        let config = forged_verified(vec![1], vec![]).config();
-        let key = |value: u16| {
-            let mut bytes = [0; 32];
-            bytes[..2].copy_from_slice(&value.to_le_bytes());
-            CacheKey {
-                config,
-                tx_id: TxId::new(bytes),
-            }
-        };
-        let first_index = cache_shard_index(&cache.shard_hasher, key(0), cache.shards.len());
-        let second_index = (1..=u16::MAX)
-            .map(|value| cache_shard_index(&cache.shard_hasher, key(value), cache.shards.len()))
-            .find(|index| *index != first_index)
-            .expect("keyed hashing reaches another cache shard");
-        let first_guard = cache.shards[first_index]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let other = cache.clone();
-        let (ready, receiver) = mpsc::sync_channel(1);
-        let worker = thread::spawn(move || {
-            let _guard = other.shards[second_index]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ready.send(()).expect("isolation notification");
-        });
-
-        receiver
-            .recv_timeout(Duration::from_secs(1))
-            .expect("an unrelated shard remains independently available");
-        drop(first_guard);
-        worker.join().expect("cache shard worker");
+    fn increasing_entry_capacity_does_not_fragment_the_byte_budget() {
+        let verified = forged_verified(vec![1; 8192], vec![1; 8192]);
+        let weight = verified.retained_cache_bytes();
+        for entries in [4, 64] {
+            let cache = VerificationCache::new(VerificationCacheLimits::new(entries, weight * 4));
+            let resident = cache.promote_verified(Arc::clone(&verified)).unwrap();
+            let reused = cache
+                .lookup_parts(
+                    verified.config(),
+                    verified.tx_id(),
+                    verified.canonical_bytes(),
+                )
+                .unwrap()
+                .expect("a transaction within the global budget is retained");
+            assert!(Arc::ptr_eq(&resident, &reused));
+            assert_eq!(
+                cache.usage(),
+                VerificationCacheUsage {
+                    entries: 1,
+                    bytes: weight
+                }
+            );
+        }
     }
 
     #[test]
