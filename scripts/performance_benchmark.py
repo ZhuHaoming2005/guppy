@@ -59,7 +59,7 @@ def main(arguments: list[str] | None = None) -> int:
                 "protocol_parameters": "protocol-owned experiment.json presets; no timeout or checkpoint overrides",
                 "throughput": "median non-ingress validator committed transaction rate over per-node process-monotonic windows",
                 "latency": "same-node slot start to authoritative ledger commit return",
-                "agreement": "at least the protocol progress quorum of validators must remain within two committed blocks of the median non-ingress reference; outliers remain reported",
+                "agreement": "at least the protocol progress quorum of validators must remain within two committed blocks of the median non-ingress reference and share a contiguous committed prefix; conflicting hashes on any reporting node invalidate the case; outliers remain reported",
             },
             "environment": {
                 "platform": platform.platform(),

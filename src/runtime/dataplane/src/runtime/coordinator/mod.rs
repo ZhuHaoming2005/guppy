@@ -281,7 +281,11 @@ pub(super) fn materialize_block_sync_objects(
         Ok(())
     };
     for block in captured_head_first {
-        append(block.value.clone(), block.canonical_bytes.to_vec())?;
+        let bytes = block
+            .canonical_bytes
+            .as_ref()
+            .ok_or_else(|| "captured block sync body is not resident".to_owned())?;
+        append(block.value.clone(), bytes.to_vec())?;
     }
     for stored in stored_head_first {
         if stored.parent_block_id != stored.block.header.parent_block_id

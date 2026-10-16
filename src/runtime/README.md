@@ -86,6 +86,8 @@ capture shares snapshots; workers select against their own parent's nonce withou
 copying the resident pool. Future/consumed entries remain available to other parents.
 Admission limits bound snapshots, and cursor/capability/lifetime/block-byte checks
 govern installation. Exhausted candidates wait for admission/finalization progress.
+Admission rejects transactions expired at the finalized height or whose remaining
+lifetime for the next block exceeds the genesis horizon.
 
 Account batches traverse shared Patricia prefixes. Proposal/validation waves use
 immutable account slots, updated between waves; input order determines conflicts
@@ -164,6 +166,9 @@ The disposable index is separate from the durable ledger;
 failed writes preserve earlier roots. Cache misses release locks before hashing/
 decoding, and cached branches retain descriptor-only children. Committed nodes
 populate bounded caches; duplicate nodes do not increase collection charges.
+Committed block bodies leave the resident history after ledger acknowledgement.
+Their ancestry metadata remains available; cold historical parent replay reads
+one ledger block at a time and repeats content, linkage and state-root validation.
 A snapshot persists in one transaction, with inserts of at most 128 nodes and an
 8 MiB SQLite page-cache target.
 

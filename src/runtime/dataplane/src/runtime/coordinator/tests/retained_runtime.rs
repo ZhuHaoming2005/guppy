@@ -429,6 +429,73 @@ async fn malformed_peer_protocol_object_is_rejected_before_cache_admission() {
 }
 
 #[tokio::test]
+async fn admission_rejects_expired_and_excessive_lifetimes_without_retaining_them() {
+    let genesis = retained_genesis();
+    let (_directory, coordinator) = coordinator_for(&genesis);
+    let horizon = genesis
+        .genesis
+        .consensus_critical_limits
+        .max_tx_lifetime_blocks;
+    let key = crypto::Ed25519KeyPair::from_seed([90; 32]).unwrap();
+    let transactions = [0, horizon, horizon + 1, u64::MAX]
+        .into_iter()
+        .enumerate()
+        .map(|(nonce, until)| {
+            types::strict_encode(
+                &key.sign_transfer(types::UnsignedTransfer {
+                    chain_id: genesis.genesis.chain_id,
+                    sender_public_key: key.public_key(),
+                    recipient: Address32([90; 32]),
+                    amount: types::Amount(1),
+                    nonce: Nonce(u64::try_from(nonce).unwrap()),
+                    valid_until_height: until,
+                    memo: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let reply = coordinator
+        .admit_classified(transactions.clone(), |_| {})
+        .await
+        .unwrap();
+    assert!(matches!(
+        &reply.results[0],
+        AdmissionResult::Rejected {
+            code: "TRANSACTION_EXPIRED",
+            ..
+        }
+    ));
+    assert!(matches!(&reply.results[1], AdmissionResult::Admitted(_)));
+    for result in &reply.results[2..] {
+        assert!(matches!(
+            result,
+            AdmissionResult::Rejected {
+                code: "TRANSACTION_LIFETIME_TOO_LONG",
+                ..
+            }
+        ));
+    }
+    for (index, bytes) in transactions.iter().enumerate() {
+        let signed: types::SignedTransfer = types::strict_decode(bytes, bytes.len()).unwrap();
+        let id = crypto::transaction_id(&signed).unwrap();
+        assert_eq!(
+            coordinator.pending_transaction(id).await.unwrap(),
+            index == 1
+        );
+    }
+    let duplicate = coordinator
+        .admit_classified(vec![transactions[1].clone()], |_| {})
+        .await
+        .unwrap();
+    assert!(matches!(
+        &duplicate.results[0],
+        AdmissionResult::Duplicate(_)
+    ));
+}
+
+#[tokio::test]
 async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
     let mut genesis = retained_genesis();
     let key = crypto::Ed25519KeyPair::from_seed([91; 32]).unwrap();
@@ -544,6 +611,81 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
             .unwrap();
         let confirmed = coordinator.snapshot().await.unwrap().cursor;
         assert_eq!(confirmed.head.height, 3);
+        let (send_plan, captured_plan) = tokio::sync::oneshot::channel();
+        coordinator
+            .sender
+            .send(CoordinatorCommand::CaptureParentReplay {
+                lifecycle_generation: STARTUP_GENERATION,
+                block_id: chain[1].block_id(),
+                reply: send_plan,
+            })
+            .await
+            .unwrap();
+        let ParentReplayCapture::Replay(replay) = captured_plan.await.unwrap().unwrap() else {
+            panic!("committed parent should require replay")
+        };
+        assert_eq!(replay.blocks.len(), 2);
+        assert!(
+            replay
+                .blocks
+                .iter()
+                .all(|block| block.canonical_bytes.is_none()),
+            "committed bodies must leave the resident history"
+        );
+        let mut constrained = coordinator.clone();
+        constrained.peer_max_canonical_bytes = 0;
+        assert!(
+            constrained
+                .build_proposal(
+                    None,
+                    STARTUP_GENERATION,
+                    chain[1].block_id(),
+                    3,
+                    1,
+                    1_000_000
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(coordinator.snapshot().await.unwrap().cursor, confirmed);
+        let mut held_reads = Vec::new();
+        while let Ok(ticket) = coordinator.ledger.try_load_block_ancestry(
+            chain[2].block_id(),
+            None,
+            1,
+            coordinator.peer_max_canonical_bytes,
+        ) {
+            held_reads.push(ticket.wait_async().await.unwrap().unwrap());
+        }
+        assert!(!held_reads.is_empty());
+        assert!(matches!(
+            coordinator
+                .build_proposal(
+                    None,
+                    STARTUP_GENERATION,
+                    chain[1].block_id(),
+                    3,
+                    1,
+                    1_000_000,
+                )
+                .await
+                .unwrap(),
+            ProposalResult::Retry
+        ));
+        drop(held_reads);
+        let synced = coordinator
+            .cached_sync_blocks(
+                STARTUP_GENERATION,
+                SyncObjectSelector::BlockAncestry {
+                    head_block_id: chain[2].block_id(),
+                    stop_block_id_exclusive: Some(coordinator.genesis_block_id),
+                    max_blocks: 3,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(synced.len(), 3);
+        assert_eq!(synced[2].canonical_bytes, chain[0].canonical_block_bytes());
         let ledger = coordinator.recent_chain(3, 3).await.unwrap();
         let accounts = load_accounts(&coordinator, &genesis).await;
         assert_eq!(
@@ -576,8 +718,7 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
         running.handle.shutdown().await.unwrap();
         running.task.await.unwrap().unwrap();
 
-        // Finalization evicts resident ancestor execution states. Public retained
-        // bodies must replay from genesis, with the requested parent kept exactly.
+        // Finalization releases body bytes. Ledger replay keeps the historical parent exact.
         for (parent, height) in [
             (coordinator.genesis_block_id, 1),
             (chain[0].block_id(), 2),

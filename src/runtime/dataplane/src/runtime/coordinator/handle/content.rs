@@ -246,15 +246,24 @@ impl CoordinatorHandle {
                     break;
                 }
                 let (bytes, parent) = if let Some(block) = retained.next() {
-                    (block.canonical_bytes, Some(block.value.parent_block_id))
+                    (
+                        block
+                            .canonical_bytes
+                            .context("captured block sync body is not resident")?,
+                        Some(block.value.parent_block_id),
+                    )
                 } else {
-                    let Some(bytes) =
+                    let cached =
                         this.call(true, |reply| CoordinatorCommand::CachedBlockContent {
                             lifecycle_generation,
                             block_id,
                             reply,
-                        })?
-                    else {
+                        })?;
+                    let bytes = match cached {
+                        Some(bytes) => Some(bytes),
+                        None => this.load_committed_block(block_id)?,
+                    };
+                    let Some(bytes) = bytes else {
                         return Ok(Vec::new());
                     };
                     (bytes, None)

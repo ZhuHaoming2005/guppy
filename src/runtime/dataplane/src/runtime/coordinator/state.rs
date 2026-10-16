@@ -111,6 +111,18 @@ impl CoordinatorState {
                     .then_some(prepared.tx_id())
             })
             .collect::<BTreeSet<_>>();
+        let lifetime_too_long = prepared
+            .iter()
+            .filter_map(|prepared| {
+                prepared
+                    .transaction()
+                    .unsigned
+                    .valid_until_height
+                    .checked_sub(self.finalized_parent.height)
+                    .is_some_and(|remaining| remaining > prepared.config().max_tx_lifetime_blocks)
+                    .then_some(prepared.tx_id())
+            })
+            .collect::<BTreeSet<_>>();
 
         // Authoritative reads and deterministic verification have completed.
         // Retiring obsolete residents is safe even if capacity rejects the new
@@ -121,6 +133,7 @@ impl CoordinatorState {
             .iter()
             .chain(&consumed)
             .chain(&expired)
+            .chain(&lifetime_too_long)
             .copied()
             .collect::<Vec<_>>();
         self.pool.remove_ids(&retired);
@@ -133,6 +146,7 @@ impl CoordinatorState {
                         !finalized.contains(&item.tx_id())
                             && !consumed.contains(&item.tx_id())
                             && !expired.contains(&item.tx_id())
+                            && !lifetime_too_long.contains(&item.tx_id())
                     })
                     .cloned()
                     .collect(),
@@ -182,6 +196,14 @@ impl CoordinatorState {
                     tx_id,
                     code: "TRANSACTION_EXPIRED",
                     message: "the transaction lifetime ended at the finalized height",
+                });
+                continue;
+            }
+            if lifetime_too_long.contains(&tx_id) {
+                results.push(AdmissionResult::Rejected {
+                    tx_id,
+                    code: "TRANSACTION_LIFETIME_TOO_LONG",
+                    message: "the transaction lifetime exceeds the consensus horizon",
                 });
                 continue;
             }
@@ -483,7 +505,7 @@ impl CoordinatorState {
             canonical_bytes: self
                 .retained_blocks
                 .get(&value.block_id)
-                .map(|block| Arc::clone(&block.canonical_bytes))
+                .and_then(|block| block.canonical_bytes.clone())
                 .or_else(|| self.content.get_shared(&regular_block_ref(value.block_id))),
         }
     }
@@ -520,7 +542,7 @@ impl CoordinatorState {
     // Proposal and peer-batch installation check capacity before mutating this owner.
     pub(super) fn install_executed(&mut self, executed: Arc<ExecutedBlock>) -> Result<(), String> {
         if let Some(existing) = self.retained_blocks.get(&executed.block_id()) {
-            if existing.canonical_bytes.as_ref() != executed.canonical_block_bytes() {
+            if !existing.matches_execution(&executed) {
                 return Err("one block ID resolved to different execution".to_owned());
             }
         } else {
@@ -581,7 +603,7 @@ impl CoordinatorState {
         Ok(self
             .retained_blocks
             .get(&block_id)
-            .map(|block| Arc::clone(&block.canonical_bytes))
+            .and_then(|block| block.canonical_bytes.clone())
             .or_else(|| self.content.get_shared(&regular_block_ref(block_id))))
     }
 
@@ -656,6 +678,9 @@ impl CoordinatorState {
             let Some(block) = self.retained_blocks.get(&cursor) else {
                 break;
             };
+            if block.canonical_bytes.is_none() {
+                break;
+            }
             captured_head_first.push(block.clone());
             cursor = block.value.parent_block_id;
         }
@@ -818,7 +843,7 @@ impl CoordinatorState {
         }
         for executed in &staged_parent_first {
             if let Some(existing) = self.retained_blocks.get(&executed.block_id())
-                && existing.canonical_bytes.as_ref() != executed.canonical_block_bytes()
+                && !existing.matches_execution(executed)
             {
                 return Err("one block ID resolved to different execution".to_owned());
             }
@@ -966,9 +991,16 @@ impl CoordinatorState {
         self.retire_expired_candidates();
         self.retire_consumed_senders(update.consumed_senders);
         self.cursor = cursor;
+        let mut committed = cursor.head.block_id;
+        while let Some(block) = self.retained_blocks.get_mut(&committed) {
+            if block.canonical_bytes.take().is_none() {
+                break;
+            }
+            committed = block.value.parent_block_id;
+        }
         // Confirmation does not remove public fork-choice history. Engines can
         // still request proposals and validation relative to an old parent.
-        // Keep its body for replay; resident executions remain a bounded cache.
+        // Keep ancestry metadata for ledger replay; executions remain a bounded cache.
         self.speculative.retain(|_, block| {
             block.block().header.height > cursor.head.height || Arc::strong_count(block) > 1
         });

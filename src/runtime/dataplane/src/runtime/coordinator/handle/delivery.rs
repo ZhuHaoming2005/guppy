@@ -5,10 +5,9 @@ use super::CommittedBlockMeasurement;
 #[cfg(feature = "benchmark")]
 use super::Instant;
 use super::{
-    Address32, Arc, BTreeMap, CoordinatorCommand, CoordinatorHandle, DeliveryIntent,
-    DeliveryResult, ExecutedBlock, FinalizationPlan, FinalizationUpdate, FinalizedBatch,
-    LedgerFinalization, Nonce, ParentState, PreparedFinalization, Result, ensure,
-    prepare_finalization,
+    Address32, BTreeMap, CoordinatorCommand, CoordinatorHandle, DeliveryIntent, DeliveryResult,
+    ExecutedBlock, FinalizationPlan, FinalizationUpdate, FinalizedBatch, LedgerFinalization, Nonce,
+    ParentState, PreparedFinalization, Result, ensure, prepare_finalization,
 };
 
 impl CoordinatorHandle {
@@ -106,7 +105,9 @@ impl CoordinatorHandle {
             } else {
                 let prepared = self.consensus_verifier.prepare_canonical_block(
                     block.value.block_id,
-                    Arc::clone(&block.canonical_bytes),
+                    block.canonical_bytes.clone().ok_or_else(|| {
+                        anyhow::anyhow!("uncommitted finalization body is not resident")
+                    })?,
                 )?;
                 self.consensus_verifier
                     .execute_prepared_block(&parent, &prepared)?

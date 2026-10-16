@@ -815,6 +815,29 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         self.assertEqual(row["latency_p95_ms"], 400.0)
         self.assertEqual(len(blocks), 2)
 
+    def test_summary_rejects_equal_block_counts_with_conflicting_hashes(self) -> None:
+        starts = [self.snapshot(0) for _ in range(4)]
+        ends = [self.snapshot(2_000_000_000, 2) for _ in range(4)]
+        base = [self.sample("a", 1, 100_000_000, 500_000_000),
+                self.sample("b", 2, 1_100_000_000, 1_500_000_000)]
+        samples = [[dict(sample) for sample in base] for _ in range(4)]
+        for sample in samples[1]:
+            sample.update(locally_proposed=True, latency_ns="400000000")
+        samples[2][0]["block_id"] = "fork"
+        row, _ = benchmark.summarize(
+            "guppy", 1, 0, 100, 1, 400, 1,
+            benchmark.Window(starts, ends, 0, 200, 2., 2), samples,
+            Mock(generated_transactions=1000, retry_rounds=0, capacity_waits=0),
+        )
+        self.assertEqual(row["agreement_node_count"], 4)
+        self.assertFalse(row["chain_agreement"])
+        self.assertFalse(row["valid"])
+        self.assertIn("chain mismatch", row["invalid_reasons"])
+        # A lagging node cannot hide a conflicting commit behind the progress quorum.
+        ends[2] = self.snapshot(2_000_000_000, 1)
+        samples[2] = samples[2][:1]
+        self.assertFalse(benchmark.chain_agreement(samples, starts, ends, required_nodes=3)["valid"])
+
     def test_summary_separates_even_node_median_from_reference_rate(self) -> None:
         starts = [self.snapshot(0) for _ in range(5)]
         ends, samples = [], []
@@ -865,6 +888,41 @@ class PerformanceBenchmarkTests(unittest.TestCase):
         self.assertEqual(row["agreement_node_count"], 3)
         self.assertEqual(row["required_agreement_nodes"], 3)
         self.assertEqual(json.loads(row["outlier_nodes"]), [4])
+
+    def test_summary_checks_a_progress_quorum_without_requiring_lagging_windows(self) -> None:
+        for lagging_blocks in (5, 50):
+            with self.subTest(lagging_blocks=lagging_blocks):
+                starts = [self.snapshot(0, 100) for _ in range(3)] + [self.snapshot(0)]
+                ends = [self.snapshot(1_000_000_000, 150) for _ in range(3)] + [
+                    self.snapshot(1_000_000_000, lagging_blocks)
+                ]
+                committed = [
+                    self.sample(f"b{height}", height, (height - 100) * 10_000_000 - 1_000_000,
+                                (height - 100) * 10_000_000)
+                    for height in range(101, 151)
+                ]
+                samples = [[dict(sample) for sample in committed] for _ in range(3)] + [[
+                    self.sample(f"b{height}", height, 0, height * 10_000_000)
+                    for height in range(1, lagging_blocks + 1)
+                ]]
+                for sample in samples[1]:
+                    sample.update(locally_proposed=True, latency_ns="1000000")
+                window = benchmark.Window(starts, ends, 0, 5000, 1., 50)
+                load = Mock(generated_transactions=10000, retry_rounds=0, capacity_waits=0)
+                row, _ = benchmark.summarize(
+                    "guppy", 1, 0, 100, 1, 10000, 1, window, samples, load,
+                )
+                self.assertTrue(row["valid"], row["invalid_reasons"])
+                self.assertTrue(row["chain_agreement"])
+                # Strict all-node runs still require a shared measurement window.
+                self.assertFalse(benchmark.chain_agreement(samples, starts, ends)["valid"])
+                # A reporting outlier's conflicting hash still invalidates the case.
+                samples[3][0].update(height="101", block_id="fork")
+                row, _ = benchmark.summarize(
+                    "guppy", 1, 0, 100, 1, 10000, 1, window, samples, load,
+                )
+                self.assertFalse(row["valid"])
+                self.assertIn("chain mismatch", row["invalid_reasons"])
 
     def test_guppy_latency_includes_slot_entry_build_and_send_wait(self) -> None:
         starts = [self.snapshot(0) for _ in range(4)]

@@ -231,10 +231,15 @@ impl CoordinatorHandle {
             let mut parent = plan.parent;
             let mut last = None;
             for block in plan.blocks {
-                let prepared = cpu.consensus_verifier.prepare_canonical_block(
-                    block.value.block_id,
-                    Arc::clone(&block.canonical_bytes),
-                )?;
+                let bytes = if let Some(bytes) = &block.canonical_bytes {
+                    Arc::clone(bytes)
+                } else {
+                    cpu.load_committed_block(block.value.block_id)?
+                        .context("committed replay block is absent from the ledger")?
+                };
+                let prepared = cpu
+                    .consensus_verifier
+                    .prepare_canonical_block(block.value.block_id, bytes)?;
                 let executed = cpu
                     .consensus_verifier
                     .execute_prepared_block(&parent, &prepared)?;
@@ -252,7 +257,18 @@ impl CoordinatorHandle {
             }
             Ok::<_, anyhow::Error>(Arc::new(last.context("parent replay has no blocks")?))
         })
-        .await??;
+        .await?;
+        let executed = match executed {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::LedgerSubmitError>(),
+                    Some(crate::LedgerSubmitError::Overloaded)
+                ) =>
+            {
+                return Ok(ParentReplayResult::Retry);
+            }
+            result => result?,
+        };
         for attempt in 0..2 {
             let installed = self
                 .call_async(false, |reply| CoordinatorCommand::InstallParentReplay {

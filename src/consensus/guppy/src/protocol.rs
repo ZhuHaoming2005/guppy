@@ -348,6 +348,7 @@ impl Protocol {
                 if arrival_ms > self.now {
                     return Err(input("message arrives in the future"));
                 }
+                self.check_pending_capacity(&payload, arrival_ms)?;
                 let message = WaitingMessage {
                     payload,
                     arrival_ms,
@@ -666,6 +667,112 @@ impl Protocol {
         let arrival = message.arrival_ms;
         let queued = queue.entry(id).or_insert(message);
         queued.arrival_ms = queued.arrival_ms.min(arrival);
+        Ok(())
+    }
+
+    fn check_pending_capacity(
+        &self,
+        payload: &Payload,
+        arrival_ms: u64,
+    ) -> Result<(), EngineError> {
+        let sender = |payload: &Payload| match payload {
+            Payload::Propose(proposal) => proposal.block.proposer,
+            Payload::Block(block) => block.proposer,
+            Payload::Vote(vote) => vote.sender,
+            Payload::Ready(ready) => ready.sender,
+        };
+        let id = crypto::hash_borsh("GUPPY_MESSAGE", payload).map_err(input)?;
+        if self.sleeping_messages.contains_key(&id) || self.waiting_messages.contains_key(&id) {
+            return Ok(());
+        }
+        if let Payload::Block(block) = payload {
+            let id = Authentication::block_id(block).map_err(input)?;
+            // Accepted receptions must be able to recover their complete ancestry.
+            if self.buffer.contains_key(&id)
+                || self.waiting_blocks.contains_key(&id)
+                || self
+                    .waiting_blocks
+                    .values()
+                    .any(|waiting| waiting.block.parent == id)
+                || self
+                    .waiting_messages
+                    .values()
+                    .chain(self.sleeping_messages.values())
+                    .any(|message| {
+                        message
+                            .payload
+                            .block()
+                            .is_some_and(|block| block.parent == id)
+                            || match &message.payload {
+                                Payload::Vote(vote) => vote.target == id,
+                                Payload::Propose(proposal) => {
+                                    proposal.evidence.iter().any(|vote| vote.target == id)
+                                }
+                                _ => false,
+                            }
+                    })
+            {
+                return Ok(());
+            }
+        }
+        if self.awake
+            && self
+                .pending_turn
+                .is_none_or(|turn| arrival_ms <= turn.cutoff)
+        {
+            match payload {
+                Payload::Vote(vote) if self.value(vote.target).is_some() => return Ok(()),
+                Payload::Propose(proposal)
+                    if self.buffer.contains_key(
+                        &Authentication::block_id(&proposal.block).map_err(input)?,
+                    ) && proposal
+                        .evidence
+                        .iter()
+                        .all(|vote| self.value(vote.target).is_some()) =>
+                {
+                    return Ok(());
+                }
+                Payload::Ready(ready)
+                    if ready.target.as_ref().is_none_or(|block| {
+                        Authentication::block_id(block)
+                            .is_ok_and(|id| self.buffer.contains_key(&id))
+                    }) =>
+                {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let limit = self.authentication.members().len().saturating_mul(32);
+        // Fixed-size blocks/votes and genesis-bounded frames share a per-signer quota.
+        // Accepted sleep traffic is moved without reapplying admission limits.
+        let retained = |owner| {
+            self.waiting_messages
+                .values()
+                .chain(self.sleeping_messages.values())
+                .filter(|message| sender(&message.payload) == owner)
+                .map(|_| ())
+                .chain(
+                    self.waiting_blocks
+                        .values()
+                        .filter(|waiting| waiting.block.proposer == owner)
+                        .map(|_| ()),
+                )
+                .take(limit)
+                .count()
+        };
+        if retained(sender(payload)) >= limit {
+            return Err(EngineError::IngressBackpressured);
+        }
+        if let Some(block) = payload.block() {
+            let id = Authentication::block_id(block).map_err(input)?;
+            if !self.buffer.contains_key(&id)
+                && !self.waiting_blocks.contains_key(&id)
+                && retained(block.proposer) >= limit
+            {
+                return Err(EngineError::IngressBackpressured);
+            }
+        }
         Ok(())
     }
 

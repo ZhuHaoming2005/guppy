@@ -1174,8 +1174,11 @@ impl Engine {
                 {
                     return Ok(());
                 }
-                let block: Block = decode(&object.canonical_bytes, limit).map_err(input)?;
                 self.remove_fetch(id);
+                if !self.protocol.missing_blocks().contains(object_id) {
+                    return Ok(());
+                }
+                let block: Block = decode(&object.canonical_bytes, limit).map_err(input)?;
                 self.apply_protocol(
                     now,
                     Event::Receive {
@@ -1361,6 +1364,108 @@ impl ConsensusEngine for Engine {
         self.runtime = runtime;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn synced_ancestry_progresses_at_full_quota_and_unneeded_fetches_retire() {
+    use crate::Authentication;
+    use types::ActionObjectRef;
+
+    let (context, keys) = crate::tests::fixture();
+    let mut factory = Factory::new(NodeId(1), context).unwrap();
+    factory.bind_threshold_share(keys[0].clone()).unwrap();
+    let mut engine = factory
+        .create_engine(
+            crate::tests::runtime(),
+            crate::tests::bootstrap(&factory.bundle),
+        )
+        .unwrap();
+    engine
+        .apply_protocol(
+            1000,
+            Event::Wake {
+                slot: 1,
+                ingress_complete: false,
+            },
+        )
+        .unwrap();
+    let auth = engine.codec.authentication.clone();
+    let mut parent = Hash32(engine.codec.genesis_block.0);
+    let mut parent_value = engine.codec.genesis_block;
+    let mut chain = Vec::new();
+    for height in 1..=3 {
+        let block = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                height,
+                parent,
+                BlockValue {
+                    block_id: BlockId([220 + u8::try_from(height).unwrap(); 32]),
+                    parent_block_id: parent_value,
+                    height,
+                },
+            )
+            .unwrap();
+        parent = Authentication::block_id(&block).unwrap();
+        parent_value = block.value.block_id;
+        chain.push((parent, block));
+    }
+    for index in 0..128_u32 {
+        let mut target = [225; 32];
+        target[..4].copy_from_slice(&index.to_le_bytes());
+        let target = if index == 0 { parent } else { Hash32(target) };
+        let vote = auth.sign_vote(&keys[1], NodeId(2), 3, target).unwrap();
+        engine
+            .apply_protocol(
+                1000,
+                Event::Receive {
+                    payload: Payload::Vote(vote),
+                    arrival_ms: 1000,
+                },
+            )
+            .unwrap();
+    }
+    // A no-longer-needed response must retire even when its signer has no quota.
+    let unneeded = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            1,
+            Hash32(engine.codec.genesis_block.0),
+            BlockValue {
+                block_id: BlockId([226; 32]),
+                parent_block_id: engine.codec.genesis_block,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let unneeded_id = Authentication::block_id(&unneeded).unwrap();
+    chain.push((unneeded_id, unneeded));
+    for (id, block) in chain.into_iter().rev() {
+        let selector = SyncObjectSelector::ProtocolObject {
+            protocol_object_kind: crate::BLOCK,
+            object_id: id,
+        };
+        let mut transition = EngineTransition::empty();
+        engine
+            .request_fetch(id, selector.clone(), &mut transition)
+            .unwrap();
+        assert!(engine.fetches.contains_key(&id));
+        let object = consensus_api::AvailableObject {
+            object_ref: ActionObjectRef {
+                object_kind: ActionObjectKind::ProtocolObject,
+                object_id: id,
+            },
+            canonical_bytes: encode(&block).unwrap(),
+        };
+        engine.data_available(1000, &selector, &[object]).unwrap();
+        assert!(!engine.fetches.contains_key(&id));
+    }
+    assert!(!engine.protocol.missing_blocks().contains(&unneeded_id));
+    assert_eq!(engine.queued_validations.len(), 1);
+    assert_eq!(engine.queued_validations[0].1.value.height, 1);
 }
 
 #[cfg(test)]

@@ -10,6 +10,21 @@ use anyhow::Context;
 use types::Validate;
 
 impl CoordinatorHandle {
+    pub(super) fn load_committed_block(
+        &self,
+        block_id: types::BlockId,
+    ) -> Result<Option<Arc<[u8]>>> {
+        let mut objects = self.materialize_block_sync(BlockSyncResolvePlan {
+            selector: SyncObjectSelector::Block { block_id },
+            captured_head_first: Vec::new(),
+            durable_head: Some(block_id),
+            durable_max_blocks: 1,
+        })?;
+        Ok(objects
+            .pop()
+            .map(|object| Arc::from(object.canonical_bytes)))
+    }
+
     pub(in crate::runtime) async fn with_engine_protocol_object(
         &self,
         host: &HostHandle,
@@ -176,7 +191,13 @@ impl CoordinatorHandle {
             .iter()
             .try_fold(0_usize, |total, block| {
                 total
-                    .checked_add(block.canonical_bytes.len())
+                    .checked_add(
+                        block
+                            .canonical_bytes
+                            .as_ref()
+                            .ok_or_else(|| "captured block sync body is not resident".to_owned())?
+                            .len(),
+                    )
                     .ok_or_else(|| "captured block sync byte charge overflowed".to_owned())
             })
             .map_err(anyhow::Error::msg)?;

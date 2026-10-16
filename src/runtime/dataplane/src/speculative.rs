@@ -11,7 +11,8 @@ use types::{BlockId, BlockValue, Hash32};
 pub struct RetainedBlock {
     pub value: BlockValue,
     pub state_root: Hash32,
-    pub canonical_bytes: Arc<[u8]>,
+    /// Committed bodies are read from the ledger; ancestry metadata stays live.
+    pub canonical_bytes: Option<Arc<[u8]>>,
 }
 
 impl RetainedBlock {
@@ -25,8 +26,20 @@ impl RetainedBlock {
                 height: header.height,
             },
             state_root: header.state_root,
-            canonical_bytes: executed.shared_canonical_block_bytes(),
+            canonical_bytes: Some(executed.shared_canonical_block_bytes()),
         }
+    }
+
+    pub fn matches_execution(&self, executed: &ExecutedBlock) -> bool {
+        let header = &executed.block().header;
+        self.value.block_id == executed.block_id()
+            && self.value.parent_block_id == header.parent_block_id
+            && self.value.height == header.height
+            && self.state_root == header.state_root
+            && self
+                .canonical_bytes
+                .as_ref()
+                .is_none_or(|bytes| bytes.as_ref() == executed.canonical_block_bytes())
     }
 }
 

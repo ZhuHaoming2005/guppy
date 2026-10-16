@@ -1109,6 +1109,12 @@ def summarize(
             f"only {len(agreeing_nodes)} nodes agree within the two-block boundary "
             f"tolerance; protocol progress requires {required_agreement}"
         )
+    agreement = chain_agreement(
+        samples_by_node, window.starts, window.ends, required_nodes=required_agreement,
+        progress_nodes=agreeing_nodes,
+    )
+    if not agreement["valid"]:
+        invalid.append(agreement["reason"])
     if fill_ratio < MIN_FULL_BLOCK_RATIO:
         invalid.append(f"full-block ratio is {fill_ratio:.2%}")
     if latency_coverage < MIN_LATENCY_COVERAGE:
@@ -1132,6 +1138,7 @@ def summarize(
         "reference_node": reference["node_id"],
         "reference_throughput_tps": reference["tps"],
         "agreement_node_count": len(agreeing_nodes),
+        "chain_agreement": agreement["valid"],
         "required_agreement_nodes": required_agreement,
         "outlier_nodes": json.dumps(outlier_nodes),
         "measurement_seconds": reference["seconds"],
@@ -1691,26 +1698,41 @@ def run_case(
 def chain_agreement(
     samples_by_node: list[list[dict[str, Any]]],
     starts: list[dict[str, Any]], ends: list[dict[str, Any]],
+    *, required_nodes: int | None = None, progress_nodes: list[int] | None = None,
 ) -> dict[str, Any]:
     """Compare a contiguous common committed prefix, not just block counts."""
     chains = []
+    observed = {}
     for samples in samples_by_node:
         chain = {}
         for sample in samples:
             height, block = int(sample["height"]), sample["block_id"]
             if height in chain and chain[height] != block:
                 return {"valid": False, "reason": "conflicting commits on one node"}
+            if height in observed and observed[height] != block:
+                return {"valid": False, "reason": f"chain mismatch at height {height}"}
             chain[height] = block
+            observed[height] = block
         chains.append(chain)
-    if not chains or any(not chain for chain in chains):
-        return {"valid": False, "reason": "missing node chain samples"}
+    required = len(chains) if required_nodes is None else required_nodes
     measured_heights = []
+    complete_chains = []
     for node, (samples, start, end) in enumerate(zip(samples_by_node, starts, ends, strict=True), 1):
+        if progress_nodes is not None and node not in progress_nodes:
+            continue
         measured = window_samples(start, end, samples)
         if not measured or len(measured) != int(end["current_sequence"]) - int(start["current_sequence"]):
-            return {"valid": False, "reason": f"node {node} has incomplete measured commits"}
+            continue
         measured_heights.append([int(sample["height"]) for sample in measured])
-    if max(min(heights) for heights in measured_heights) > min(max(heights) for heights in measured_heights):
+        complete_chains.append(chains[node - 1])
+    if not complete_chains or len(complete_chains) < required:
+        return {"valid": False, "reason": "missing node chain samples or incomplete measured commits"}
+    for height in sorted({min(heights) for heights in measured_heights}):
+        chains = [chain for chain, heights in zip(complete_chains, measured_heights, strict=True)
+                  if min(heights) <= height <= max(heights)]
+        if len(chains) >= required:
+            break
+    else:
         return {"valid": False, "reason": "no common measured heights"}
     first = max(min(chain) for chain in chains)
     last = min(max(chain) for chain in chains)

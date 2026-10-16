@@ -27,6 +27,388 @@ fn fixture() -> (
 }
 
 #[test]
+fn orphan_quota_isolated_by_signer_preserves_sleep_and_releases_on_validation() {
+    for asleep in [false, true] {
+        let (mut p, auth, keys) = fixture();
+        if !asleep {
+            p.apply(
+                1000,
+                Event::Wake {
+                    slot: 1,
+                    ingress_complete: true,
+                },
+            )
+            .unwrap();
+        }
+        let now = if asleep { 900 } else { 1001 };
+        let block = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                1,
+                p.genesis,
+                BlockValue {
+                    block_id: BlockId([81; 32]),
+                    parent_block_id: p.genesis_value.block_id,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let target = Authentication::block_id(&block).unwrap();
+        let mut votes = Vec::new();
+        for index in 0..128_u32 {
+            let id = if index == 0 {
+                target
+            } else {
+                let mut bytes = [82; 32];
+                bytes[..4].copy_from_slice(&index.to_le_bytes());
+                Hash32(bytes)
+            };
+            let vote = auth.sign_vote(&keys[1], NodeId(2), 1, id).unwrap();
+            p.apply(
+                now,
+                Event::Receive {
+                    payload: Payload::Vote(vote.clone()),
+                    arrival_ms: now,
+                },
+            )
+            .unwrap();
+            votes.push(vote);
+        }
+        let rejected = auth
+            .sign_vote(&keys[1], NodeId(2), 1, Hash32([83; 32]))
+            .unwrap();
+        assert!(matches!(
+            p.apply(
+                now + 1,
+                Event::Receive {
+                    payload: Payload::Vote(rejected.clone()),
+                    arrival_ms: now,
+                }
+            ),
+            Err(EngineError::IngressBackpressured)
+        ));
+        assert_eq!(p.now, now, "rejected ingress rolls back the candidate");
+        let ready = auth
+            .sign_ready(&keys[2], NodeId(3), 1, Some(block.clone()))
+            .unwrap();
+        assert!(
+            matches!(
+                p.apply(
+                    now,
+                    Event::Receive {
+                        payload: Payload::Ready(ready),
+                        arrival_ms: now,
+                    }
+                ),
+                Err(EngineError::IngressBackpressured)
+            ),
+            "an enclosing signer cannot bypass the block proposer's quota"
+        );
+        p.apply(
+            now,
+            Event::Receive {
+                payload: Payload::Vote(votes[0].clone()),
+                arrival_ms: now,
+            },
+        )
+        .unwrap();
+        let other = auth
+            .sign_vote(&keys[2], NodeId(3), 1, Hash32([84; 32]))
+            .unwrap();
+        p.apply(
+            now,
+            Event::Receive {
+                payload: Payload::Vote(other),
+                arrival_ms: now,
+            },
+        )
+        .unwrap();
+        if asleep {
+            assert_eq!(p.sleeping_messages.len(), 129);
+            p.apply(
+                1000,
+                Event::Wake {
+                    slot: 1,
+                    ingress_complete: true,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(p.missing_blocks().len(), 129);
+        for (slot, at) in [(2, 1200), (3, 1400)] {
+            p.apply(
+                at,
+                Event::Slot {
+                    slot,
+                    ingress_complete: true,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            p.missing_blocks().len(),
+            129,
+            "accepted dependencies survive slot changes"
+        );
+        let effects = p
+            .apply(
+                1402,
+                Event::Receive {
+                    payload: Payload::Block(block),
+                    arrival_ms: 1402,
+                },
+            )
+            .unwrap();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ValidateBlock { id, .. } if *id == target))
+        );
+        p.apply(
+            1402,
+            Event::Validated {
+                block: target,
+                valid: true,
+            },
+        )
+        .unwrap();
+        p.apply(
+            1402,
+            Event::Receive {
+                payload: Payload::Vote(rejected),
+                arrival_ms: 1402,
+            },
+        )
+        .unwrap();
+        assert_eq!(p.missing_blocks().len(), 129);
+    }
+}
+
+#[test]
+fn full_orphan_block_quota_allows_the_parent_that_releases_validation() {
+    let (mut p, auth, keys) = fixture();
+    p.apply(
+        1000,
+        Event::Wake {
+            slot: 1,
+            ingress_complete: true,
+        },
+    )
+    .unwrap();
+    let parent = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            1,
+            p.genesis,
+            BlockValue {
+                block_id: BlockId([201; 32]),
+                parent_block_id: p.genesis_value.block_id,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let parent_id = Authentication::block_id(&parent).unwrap();
+    let mut first = None;
+    for index in 0..128_u32 {
+        let mut bytes = [202; 32];
+        bytes[..4].copy_from_slice(&index.to_le_bytes());
+        let child = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                2,
+                parent_id,
+                BlockValue {
+                    block_id: BlockId(bytes),
+                    parent_block_id: parent.value.block_id,
+                    height: 2,
+                },
+            )
+            .unwrap();
+        first.get_or_insert(Authentication::block_id(&child).unwrap());
+        p.apply(
+            1001,
+            Event::Receive {
+                payload: Payload::Block(child),
+                arrival_ms: 1001,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(p.waiting_blocks.len(), 128);
+    let effects = p
+        .apply(
+            1001,
+            Event::Receive {
+                payload: Payload::Block(parent),
+                arrival_ms: 1001,
+            },
+        )
+        .unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ValidateBlock { id, .. } if *id == parent_id))
+    );
+    let effects = p
+        .apply(
+            1001,
+            Event::Validated {
+                block: parent_id,
+                valid: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::ValidateBlock { .. }))
+            .count(),
+        128
+    );
+    p.apply(
+        1001,
+        Event::Validated {
+            block: first.unwrap(),
+            valid: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(p.waiting_blocks.len(), 127);
+}
+
+#[test]
+fn full_orphan_quota_recovers_ancestry_during_sleep_and_pending_turns() {
+    for (wake_first, arrival_ms) in [(false, 900), (true, 1000), (true, 1001)] {
+        let (mut p, auth, keys) = fixture();
+        let mut chain = Vec::new();
+        let mut parent = p.genesis;
+        let mut parent_value = p.genesis_value.clone();
+        for slot in 1..=3 {
+            let block = auth
+                .sign_block(
+                    &keys[1],
+                    NodeId(2),
+                    slot,
+                    parent,
+                    BlockValue {
+                        block_id: BlockId([210 + u8::try_from(slot).unwrap(); 32]),
+                        parent_block_id: parent_value.block_id,
+                        height: slot,
+                    },
+                )
+                .unwrap();
+            parent = Authentication::block_id(&block).unwrap();
+            parent_value = block.value.clone();
+            chain.push((parent, block));
+        }
+        for index in 0..128_u32 {
+            let mut target = [215; 32];
+            target[..4].copy_from_slice(&index.to_le_bytes());
+            let target = if index == 0 { parent } else { Hash32(target) };
+            let vote = auth.sign_vote(&keys[1], NodeId(2), 3, target).unwrap();
+            p.apply(
+                900,
+                Event::Receive {
+                    payload: Payload::Vote(vote),
+                    arrival_ms: 900,
+                },
+            )
+            .unwrap();
+        }
+        if wake_first {
+            p.apply(
+                1000,
+                Event::Wake {
+                    slot: 1,
+                    ingress_complete: false,
+                },
+            )
+            .unwrap();
+        }
+        let unrelated = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                1,
+                p.genesis,
+                BlockValue {
+                    block_id: BlockId([216; 32]),
+                    parent_block_id: p.genesis_value.block_id,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            p.apply(
+                arrival_ms,
+                Event::Receive {
+                    payload: Payload::Block(unrelated),
+                    arrival_ms,
+                }
+            ),
+            Err(EngineError::IngressBackpressured)
+        ));
+        for (_, block) in chain.iter().rev() {
+            p.apply(
+                arrival_ms,
+                Event::Receive {
+                    payload: Payload::Block(block.clone()),
+                    arrival_ms,
+                },
+            )
+            .unwrap();
+        }
+        if !wake_first || arrival_ms > 1000 {
+            assert!(
+                p.waiting_blocks.is_empty(),
+                "queued arrivals keep their cutoff"
+            );
+        }
+        if !wake_first {
+            p.apply(
+                1000,
+                Event::Wake {
+                    slot: 1,
+                    ingress_complete: false,
+                },
+            )
+            .unwrap();
+        }
+        p.apply(1001, Event::IngressDrained).unwrap();
+        for (id, _) in chain {
+            assert!(p.waiting_blocks[&id].validation_requested);
+            p.apply(
+                1001,
+                Event::Validated {
+                    block: id,
+                    valid: true,
+                },
+            )
+            .unwrap();
+            assert!(p.block(id).is_some());
+        }
+        assert!(p.pending_turn.is_none());
+        assert!(p.waiting_blocks.is_empty());
+        assert!(p.sleeping_messages.is_empty());
+        assert_eq!(p.waiting_messages.len(), 127);
+        let vote = auth
+            .sign_vote(&keys[1], NodeId(2), 3, Hash32([217; 32]))
+            .unwrap();
+        p.apply(
+            1001,
+            Event::Receive {
+                payload: Payload::Vote(vote),
+                arrival_ms: 1001,
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn suspended_replays_preserve_earliest_arrival_and_distinct_equivocations() {
     let (mut p, auth, keys) = fixture();
     let blocks = [61, 62].map(|marker| {

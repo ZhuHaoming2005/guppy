@@ -26,6 +26,12 @@ describe the shared contracts.
 `protocol.rs` owns the deterministic state machine; `engine.rs` adapts it to host
 actions. Failed admission rolls back the whole candidate, including clock and
 forwarding markers. Historical blocks and dependencies have no chain-length cap.
+New pending inputs use a `32n` admission threshold per signing member across
+suspended receptions and sleep queues. Full quotas backpressure new inputs before state
+mutation; duplicates, ready vote targets and blocks resolving accepted dependencies
+can still progress. Dependency ancestors can arrive during timed turns or sleep;
+unneeded SYNC results retire without entering the pending queue. Already accepted
+sleep traffic is retained when waking.
 Slot indexes and shared candidate containers avoid full-history copies; GHOST
 propagates support along shared ancestry once and confirmation emits the new suffix.
 
