@@ -462,8 +462,12 @@ impl Engine {
             }
             self.continuation_timer = None;
         }
+        let assembly_count = self.proposal_assemblies.len();
         self.proposal_assemblies
             .retain(|_, assembly| assembly.deadline >= now);
+        if self.proposal_assemblies.len() != assembly_count {
+            self.refresh_proposal_dependencies();
+        }
         // The current input is not processed yet, even if a synthetic caller
         // supplies a closed prefix covering it. Host timing also keeps other
         // queued/retrying ingress visible until their dispatch has finished.
@@ -646,6 +650,7 @@ impl Engine {
             _ => {}
         }
         self.advance(now, timing.ingress_closed_through_unix_ms)?;
+        self.drive_proposal_parts(now)?;
         self.drain_effects(now, !ingress, &mut transition)?;
         self.drive_validations(now, &mut transition)?;
         self.drive_build(now, &mut transition)?;
@@ -1123,7 +1128,22 @@ impl Engine {
         if !self.protocol.awake() {
             return Ok(());
         }
-        for id in self.protocol.missing_blocks() {
+        let missing = self.protocol.missing_blocks();
+        let queued = self.protocol.queued_dependencies();
+        let retired = self
+            .fetches
+            .iter()
+            .filter_map(|(id, fetch)| {
+                (matches!(fetch.selector, SyncObjectSelector::ProtocolObject { .. })
+                    && !missing.contains(id)
+                    && !queued.contains(id))
+                .then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        for id in retired {
+            self.remove_fetch(id);
+        }
+        for id in missing {
             self.request_fetch(
                 id,
                 SyncObjectSelector::ProtocolObject {
@@ -1175,10 +1195,13 @@ impl Engine {
                     return Ok(());
                 }
                 self.remove_fetch(id);
-                if !self.protocol.missing_blocks().contains(object_id) {
+                let block: Block = decode(&object.canonical_bytes, limit).map_err(input)?;
+                self.reject_proposal_target(*object_id, block.slot);
+                if !self.protocol.missing_blocks().contains(object_id)
+                    && !self.protocol.queued_dependencies().contains(object_id)
+                {
                     return Ok(());
                 }
-                let block: Block = decode(&object.canonical_bytes, limit).map_err(input)?;
                 self.apply_protocol(
                     now,
                     Event::Receive {
@@ -1466,6 +1489,36 @@ fn synced_ancestry_progresses_at_full_quota_and_unneeded_fetches_retire() {
     assert!(!engine.protocol.missing_blocks().contains(&unneeded_id));
     assert_eq!(engine.queued_validations.len(), 1);
     assert_eq!(engine.queued_validations[0].1.value.height, 1);
+    let mut transition = EngineTransition::empty();
+    engine
+        .request_fetch(
+            unneeded_id,
+            SyncObjectSelector::ProtocolObject {
+                protocol_object_kind: crate::BLOCK,
+                object_id: unneeded_id,
+            },
+            &mut transition,
+        )
+        .unwrap();
+    let application_id = Hash32([227; 32]);
+    engine
+        .request_fetch(
+            application_id,
+            SyncObjectSelector::Block {
+                block_id: BlockId(application_id.0),
+            },
+            &mut transition,
+        )
+        .unwrap();
+    engine.fetch_dependencies(&mut transition).unwrap();
+    assert!(!engine.fetches.contains_key(&unneeded_id));
+    assert!(
+        engine
+            .fetch_deadlines
+            .iter()
+            .all(|(_, id)| *id != unneeded_id)
+    );
+    assert!(engine.fetches.contains_key(&application_id));
 }
 
 #[cfg(test)]

@@ -134,6 +134,7 @@ pub struct Protocol {
     waiting_blocks: CandidateMap<Hash32, WaitingBlock>,
     waiting_messages: CandidateMap<Hash32, WaitingMessage>,
     sleeping_messages: CandidateMap<Hash32, WaitingMessage>,
+    proposal_dependencies: CandidateSet<Hash32>,
     sleeping_validations: CandidateVec<(Hash32, bool)>,
     forwarded_blocks: CandidateSet<Hash32>,
     forwarded_votes: CandidateSet<(u64, NodeId, Hash32)>,
@@ -191,6 +192,7 @@ impl Protocol {
             waiting_blocks: CandidateMap::new(),
             waiting_messages: CandidateMap::new(),
             sleeping_messages: CandidateMap::new(),
+            proposal_dependencies: CandidateSet::new(),
             sleeping_validations: CandidateVec::new(),
             forwarded_blocks: CandidateSet::new(),
             forwarded_votes: CandidateSet::new(),
@@ -252,7 +254,11 @@ impl Protocol {
             .values()
             .map(|b| b.block.parent)
             .collect::<BTreeSet<_>>();
+        missing.extend(self.proposal_dependencies.iter().copied());
         for message in self.waiting_messages.values() {
+            if let Some(block) = message.payload.block() {
+                missing.insert(block.parent);
+            }
             match &message.payload {
                 Payload::Vote(v) => {
                     missing.insert(v.target);
@@ -265,6 +271,43 @@ impl Protocol {
         }
         missing.retain(|id| self.value(*id).is_none() && !self.waiting_blocks.contains_key(id));
         missing
+    }
+
+    pub(crate) fn queued_dependencies(&self) -> BTreeSet<Hash32> {
+        let mut dependencies = BTreeSet::new();
+        for message in self.sleeping_messages.values() {
+            if let Some(block) = message.payload.block() {
+                dependencies.insert(block.parent);
+            }
+            match &message.payload {
+                Payload::Vote(vote) => {
+                    dependencies.insert(vote.target);
+                }
+                Payload::Propose(proposal) => {
+                    dependencies.extend(proposal.evidence.iter().map(|vote| vote.target));
+                }
+                _ => {}
+            }
+        }
+        dependencies
+            .retain(|id| self.value(*id).is_none() && !self.waiting_blocks.contains_key(id));
+        dependencies
+    }
+
+    pub(crate) fn set_proposal_dependencies(&mut self, dependencies: CandidateSet<Hash32>) {
+        self.proposal_dependencies = dependencies;
+    }
+
+    pub(crate) fn proposal_votes_ready(&self, votes: &[Vote]) -> Option<bool> {
+        let mut ready = true;
+        for vote in votes {
+            match self.block_slot(vote.target) {
+                Some(slot) if slot > vote.slot => return Some(false),
+                Some(_) => {}
+                None => ready = false,
+            }
+        }
+        ready.then_some(true)
     }
 
     /// Transactional event application. Rejected output admission also rolls back
@@ -689,6 +732,7 @@ impl Protocol {
             let id = Authentication::block_id(block).map_err(input)?;
             // Accepted receptions must be able to recover their complete ancestry.
             if self.buffer.contains_key(&id)
+                || self.proposal_dependencies.contains(&id)
                 || self.waiting_blocks.contains_key(&id)
                 || self
                     .waiting_blocks

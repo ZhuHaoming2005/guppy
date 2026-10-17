@@ -467,12 +467,17 @@ impl Protocol {
                 }
             }
             Event::Receive {
+                payload: Payload::Vote(ref vote),
+                arrival_ms,
+            } if arrival_ms <= now && self.authentication.verify_vote(vote).is_err() => {}
+            Event::Receive {
                 payload,
                 arrival_ms,
             } => {
                 if arrival_ms > now {
                     return Err(input("Goldfish arrival is in the future"));
                 }
+                self.check_pending_vote_capacity(&payload, arrival_ms)?;
                 if let Payload::Block(block) = &payload {
                     self.observe_dependency(block)?;
                 }
@@ -482,8 +487,10 @@ impl Protocol {
                     self.receive(message)?;
                 } else {
                     let id = Self::message_id(&message.payload)?;
-                    let queued = self.queued.entry(id).or_insert(message);
-                    queued.arrival = queued.arrival.min(arrival_ms);
+                    if !self.messages.contains_key(&id) && !self.relayed.contains(&id) {
+                        let queued = self.queued.entry(id).or_insert(message);
+                        queued.arrival = queued.arrival.min(arrival_ms);
+                    }
                 }
             }
             Event::ReceiveRetainedProposal {
@@ -575,6 +582,42 @@ impl Protocol {
             .map_err(input);
         }
         crypto::hash_borsh("GOLDFISH_MESSAGE", payload).map_err(input)
+    }
+    fn check_pending_vote_capacity(
+        &self,
+        payload: &Payload,
+        arrival_ms: u64,
+    ) -> Result<(), EngineError> {
+        let Payload::Vote(vote) = payload else {
+            return Ok(());
+        };
+        // Immediately processable votes need no waiting slot, even at capacity.
+        if self.awake()
+            && self.pending.is_none_or(|turn| arrival_ms <= turn.cutoff)
+            && vote.slot <= self.slot
+            && (!self.vote_admissible(vote) || self.has_validation_block(vote.target))
+        {
+            return Ok(());
+        }
+        let id = Self::message_id(payload)?;
+        if self.relayed.contains(&id) || self.reception_pending(id) {
+            return Ok(());
+        }
+        let limit = self.authentication.members().len().saturating_mul(32);
+        if self
+            .messages
+            .values()
+            .chain(self.queued.values())
+            .filter(|message| {
+                matches!(message.payload.as_ref(), Payload::Vote(v) if v.sender == vote.sender)
+            })
+            .take(limit)
+            .count()
+            >= limit
+        {
+            return Err(EngineError::IngressBackpressured);
+        }
+        Ok(())
     }
     pub(crate) fn has_message(&self, id: Hash32) -> bool {
         #[cfg(test)]

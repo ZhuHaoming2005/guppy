@@ -29,8 +29,10 @@ forwarding markers. Historical blocks and dependencies have no chain-length cap.
 New pending inputs use a `32n` admission threshold per signing member across
 suspended receptions and sleep queues. Full quotas backpressure new inputs before state
 mutation; duplicates, ready vote targets and blocks resolving accepted dependencies
-can still progress. Dependency ancestors can arrive during timed turns or sleep;
-unneeded SYNC results retire without entering the pending queue. Already accepted
+can still progress. Dependency ancestors can arrive during timed turns or sleep.
+Protocol fetches retain ownership from active receptions and queues beyond a timed
+cutoff. Unneeded fetches retire their retries and authorizations even without a
+response; unneeded SYNC results never enter the pending queue. Already accepted
 sleep traffic is retained when waking.
 Slot indexes and shared candidate containers avoid full-history copies; GHOST
 propagates support along shared ancestry once and confirmation emits the new suffix.
@@ -53,7 +55,14 @@ validation and mutable eligibility are never replaced by cached checks.
 and aligned offset. Reordered or duplicate partitions become eligible only after
 complete signature/evidence validation before the deadline. Invalid PROPOSE/READY
 statements cannot contribute eligibility or counts, but independently authenticated
-blocks still follow their own validation path. Expired assemblies are released.
+blocks still follow their own validation path. Each signing proposer owns at most
+one unfinished commitment and one frame with unresolved vote targets. Further frames
+receive backpressure until those targets validate; duplicates preserve the earliest
+receipt. The unresolved frame budget is at most `n * max_protocol_payload_bytes`.
+Verified ranges can grow with valid evidence without a total evidence-length cap.
+Repeated evidence across offsets is rejected before storage. A complete signed
+proposal follows normal dependency validation, including the final frame's targets.
+Expired assemblies release their dependency ownership and unused fetches.
 The minimum payload capacity is 589 bytes; a proposal with one vote per member
 uses `441 + 140 * n` bytes. Partitioning never truncates equivocation evidence.
 

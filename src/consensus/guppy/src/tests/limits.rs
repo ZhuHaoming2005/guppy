@@ -529,6 +529,174 @@ fn unavailable_fetch_rotates_after_response_window_and_renews_full_budget() {
     }
 }
 
+fn pending_proposal_fetch(
+    engine: &mut dyn ConsensusEngine,
+    bundle: &VerifierBundle,
+    keys: &[crypto::ThresholdSecretShare],
+) -> (Block, Block) {
+    wake(engine);
+    for now in [1000, 1001, 1101, 1201, 1301, 1401, 1501, 1601] {
+        tick(engine, now);
+    }
+    let auth = &bundle.codec.authentication;
+    let genesis = bundle.codec.genesis_block;
+    let target = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            1,
+            Hash32(genesis.0),
+            BlockValue {
+                block_id: BlockId([91; 32]),
+                parent_block_id: genesis,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let missing = Authentication::block_id(&target).unwrap();
+    let vote = auth.sign_vote(&keys[1], NodeId(2), 2, missing).unwrap();
+    let block = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            4,
+            Hash32(genesis.0),
+            BlockValue {
+                block_id: BlockId([92; 32]),
+                parent_block_id: genesis,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let proposal = auth
+        .sign_proposal(&keys[1], block.clone(), vec![vote])
+        .unwrap();
+    let t = apply(
+        engine,
+        peer_payload(bundle, WirePayload::Propose(proposal), 2),
+        1602,
+    );
+    proposal_parts::validate(engine, &t, &block.value, 1603);
+    (block, target)
+}
+
+#[test]
+fn expired_proposal_retires_its_fetch_without_a_response() {
+    let (mut engine, bundle, keys) = setup(1001);
+    let (_, target) = pending_proposal_fetch(&mut *engine, &bundle, &keys);
+    let missing = Authentication::block_id(&target).unwrap();
+    let live = Hash32([93; 32]);
+    apply(&mut *engine, peer_vote(&bundle, &keys, 3, 4, live), 1604);
+    let has_fetch = |engine: &dyn ConsensusEngine, id| {
+        engine
+            .active_work_authorizations()
+            .iter()
+            .any(|a| a.subject == WorkSubject::Object { object_id: id })
+    };
+    assert!(has_fetch(&*engine, missing));
+    assert!(has_fetch(&*engine, live));
+    tick(&mut *engine, 1700);
+    assert!(has_fetch(&*engine, missing));
+    // Expired suspended receptions retire at the next logical protocol turn.
+    tick(&mut *engine, 1701);
+    let before = engine.active_work_authorizations();
+    assert!(
+        engine
+            .on_event_with_timing(
+                event(EngineEventBody::TransactionAvailable {
+                    tx_id: TxId([1; 32])
+                }),
+                timing(1801),
+                &mut |_, _| false,
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(engine.active_work_authorizations(), before);
+    for now in (1801..=2501).step_by(100) {
+        let t = tick(&mut *engine, now);
+        assert!(!has_fetch(&*engine, missing));
+        assert!(has_fetch(&*engine, live));
+        assert!(!t.action_intents.iter().any(|intent| matches!(
+            intent,
+            EngineActionIntent::Direct {
+                body: CanonicalActionBody::Sync {
+                    selector: SyncObjectSelector::ProtocolObject { object_id, .. }, ..
+                }, ..
+            } if *object_id == missing
+        )));
+    }
+}
+
+#[test]
+fn queued_vote_keeps_its_fetch_authorization_across_expired_proposal_retirement() {
+    for response_while_queued in [false, true] {
+        let (mut engine, bundle, keys) = setup(1001);
+        let (block, target) = pending_proposal_fetch(&mut *engine, &bundle, &keys);
+        let missing = Authentication::block_id(&target).unwrap();
+        let original = engine
+            .active_work_authorizations()
+            .into_iter()
+            .find(|a| a.subject == WorkSubject::Object { object_id: missing })
+            .unwrap();
+        let mut pending = timing(1701);
+        pending.ingress_closed_through_unix_ms = Some(1697);
+        engine
+            .on_event_with_timing(
+                event(peer_vote(&bundle, &keys, 3, 4, missing)),
+                pending,
+                &mut |_, _| true,
+            )
+            .unwrap()
+            .unwrap();
+        let mut reordered = timing(1702);
+        reordered.received_unix_ms = 1698;
+        reordered.ingress_closed_through_unix_ms = Some(1697);
+        let body = event(peer_payload(&bundle, WirePayload::Block(block), 2));
+        assert!(
+            engine
+                .on_event_with_timing(body.clone(), reordered, &mut |_, _| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.active_work_authorizations().contains(&original));
+        engine
+            .on_event_with_timing(body, reordered, &mut |_, _| true)
+            .unwrap()
+            .unwrap();
+        assert!(engine.active_work_authorizations().contains(&original));
+        if response_while_queued {
+            let mut response = timing(1702);
+            response.ingress_closed_through_unix_ms = Some(1697);
+            engine
+                .on_event_with_timing(
+                    event(proposal_parts::fetched_block(missing, &target)),
+                    response,
+                    &mut |_, _| true,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                !engine
+                    .active_work_authorizations()
+                    .iter()
+                    .any(|a| a.subject == original.subject)
+            );
+        }
+        tick(&mut *engine, 1703);
+        if response_while_queued {
+            assert!(
+                !engine
+                    .active_work_authorizations()
+                    .iter()
+                    .any(|a| a.subject == original.subject)
+            );
+        } else {
+            assert!(engine.active_work_authorizations().contains(&original));
+        }
+    }
+}
+
 #[test]
 fn fetch_clock_allowance_must_fit_validated_parameters() {
     let (context, _) = fixture();

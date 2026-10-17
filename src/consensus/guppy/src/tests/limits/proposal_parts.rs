@@ -1,4 +1,5 @@
 use super::*;
+use consensus_api::EngineError;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn frames(transition: &EngineTransition) -> Vec<WirePayload> {
@@ -356,17 +357,63 @@ fn incomplete_late_or_invalid_signed_whole_cannot_vote() {
         );
         validate(&mut *engine, &t, &parts[0].block.value, 1698);
         if case != "missing" {
-            apply(
-                &mut *engine,
-                peer_payload(&bundle, WirePayload::ProposalPart(parts[1].clone()), 2),
-                if case == "late" { 1701 } else { 1700 },
-            );
+            let body = peer_payload(&bundle, WirePayload::ProposalPart(parts[1].clone()), 2);
+            if case == "mixed" {
+                assert!(matches!(
+                    engine.on_event_with_timing(event(body), timing(1700), &mut |_, _| true),
+                    Err(EngineError::IngressBackpressured)
+                ));
+            } else {
+                apply(&mut *engine, body, if case == "late" { 1701 } else { 1700 });
+            }
         }
         assert!(
             !voted_for(&tick(&mut *engine, 1702), &parts[0].block),
             "{case}"
         );
     }
+}
+
+#[test]
+fn unfinished_commitment_backpressures_replacements_but_allows_completion_and_retry() {
+    let (mut engine, bundle, parts) = receiving_fixture();
+    let first = peer_payload(&bundle, WirePayload::ProposalPart(parts[0].clone()), 2);
+    let t = apply(&mut *engine, first.clone(), 1697);
+    validate(&mut *engine, &t, &parts[0].block.value, 1697);
+    apply(&mut *engine, first, 1698);
+    for index in 1..=32_u32 {
+        let mut replacement = parts[0].clone();
+        replacement.signature[0] ^= 1;
+        replacement.signature[1..5].copy_from_slice(&index.to_le_bytes());
+        assert!(matches!(
+            engine.on_event_with_timing(
+                event(peer_payload(
+                    &bundle,
+                    WirePayload::ProposalPart(replacement),
+                    2
+                )),
+                timing(1698),
+                &mut |_, _| true,
+            ),
+            Err(EngineError::IngressBackpressured)
+        ));
+    }
+    let mut repeated = parts[1].clone();
+    repeated.evidence[0] = parts[0].evidence[0].clone();
+    apply(
+        &mut *engine,
+        peer_payload(&bundle, WirePayload::ProposalPart(repeated), 2),
+        1698,
+    );
+    let last = peer_payload(&bundle, WirePayload::ProposalPart(parts[1].clone()), 2);
+    assert!(
+        engine
+            .on_event_with_timing(event(last.clone()), timing(1699), &mut |_, _| false)
+            .unwrap()
+            .is_none()
+    );
+    apply(&mut *engine, last, 1700);
+    assert!(voted_for(&tick(&mut *engine, 1701), &parts[0].block));
 }
 
 #[test]
@@ -425,4 +472,318 @@ fn denied_part_admission_rolls_back_assembly() {
     validate(&mut *engine, &t, &parts[0].block.value, 1698);
     apply(&mut *engine, first, 1701);
     assert!(!voted_for(&tick(&mut *engine, 1702), &parts[0].block));
+}
+
+#[test]
+fn a_single_commitment_cannot_accumulate_unresolved_votes() {
+    for asleep in [false, true] {
+        let (mut engine, bundle, keys) = setup(589);
+        if !asleep {
+            wake(&mut *engine);
+            for now in [1000, 1001, 1101, 1201, 1301, 1401, 1501, 1601] {
+                tick(&mut *engine, now);
+            }
+        }
+        let genesis = bundle.codec.genesis_block;
+        let auth = &bundle.codec.authentication;
+        let block = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                4,
+                Hash32(genesis.0),
+                BlockValue {
+                    block_id: BlockId([94; 32]),
+                    parent_block_id: genesis,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let part = |index: u32| {
+            let mut target = [95; 32];
+            target[..4].copy_from_slice(&index.to_le_bytes());
+            ProposalPart {
+                block: block.clone(),
+                signature: [0; 96],
+                evidence_count: u32::MAX,
+                offset: index,
+                evidence: vec![
+                    auth.sign_vote(&keys[1], NodeId(2), 2, Hash32(target))
+                        .unwrap(),
+                ],
+            }
+        };
+        let first = peer_payload(&bundle, WirePayload::ProposalPart(part(0)), 2);
+        assert!(
+            engine
+                .on_event_with_timing(event(first.clone()), timing(1602), &mut |_, _| false)
+                .unwrap()
+                .is_none()
+        );
+        apply(&mut *engine, first.clone(), 1602);
+        apply(&mut *engine, first, 1603);
+        let before = engine.active_work_authorizations();
+        for index in 1..=256 {
+            assert!(matches!(
+                engine.on_event_with_timing(
+                    event(peer_payload(
+                        &bundle,
+                        WirePayload::ProposalPart(part(index)),
+                        2
+                    )),
+                    timing(1603),
+                    &mut |_, _| true,
+                ),
+                Err(EngineError::IngressBackpressured)
+            ));
+        }
+        assert_eq!(engine.active_work_authorizations(), before);
+        if !asleep {
+            assert!(
+                before
+                    .iter()
+                    .any(|a| matches!(a.subject, WorkSubject::Object { .. }))
+            );
+            tick(&mut *engine, 1701);
+            assert!(
+                !engine
+                    .active_work_authorizations()
+                    .iter()
+                    .any(|a| matches!(a.subject, WorkSubject::Object { .. }))
+            );
+        }
+    }
+}
+
+pub(super) fn fetched_block(id: Hash32, block: &Block) -> EngineEventBody {
+    EngineEventBody::DataAvailable {
+        work_request_id: WorkRequestId([1; 32]),
+        source_action_id: ActionId([1; 32]),
+        selector: SyncObjectSelector::ProtocolObject {
+            protocol_object_kind: BLOCK,
+            object_id: id,
+        },
+        source_kind: 1,
+        recovery_session_id: None,
+        objects: vec![AvailableObject {
+            object_ref: ActionObjectRef {
+                object_kind: ActionObjectKind::ProtocolObject,
+                object_id: id,
+            },
+            canonical_bytes: borsh::to_vec(block).unwrap(),
+        }]
+        .into(),
+    }
+}
+
+#[test]
+fn unresolved_parts_resume_after_sync_and_complete_without_truncation() {
+    for (unresolved, target_slot) in [(0, 1), (2, 1), (0, 3)] {
+        let (mut engine, bundle, keys) = setup(589);
+        wake(&mut *engine);
+        for now in [1000, 1001, 1101, 1201, 1301, 1401, 1501, 1601] {
+            tick(&mut *engine, now);
+        }
+        let auth = &bundle.codec.authentication;
+        let genesis = bundle.codec.genesis_block;
+        let target = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                target_slot,
+                Hash32(genesis.0),
+                BlockValue {
+                    block_id: BlockId([96; 32]),
+                    parent_block_id: genesis,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let target_id = Authentication::block_id(&target).unwrap();
+        let block = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                4,
+                Hash32(genesis.0),
+                BlockValue {
+                    block_id: BlockId([97; 32]),
+                    parent_block_id: genesis,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let evidence = (0..3)
+            .map(|index| {
+                auth.sign_vote(
+                    &keys[index + 1],
+                    NodeId(u32::try_from(index + 2).unwrap()),
+                    2,
+                    if index == unresolved {
+                        target_id
+                    } else {
+                        Hash32(genesis.0)
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        let proposal = auth
+            .sign_proposal(&keys[1], block.clone(), evidence)
+            .unwrap();
+        let part = |index: usize| {
+            peer_payload(
+                &bundle,
+                WirePayload::ProposalPart(ProposalPart {
+                    block: block.clone(),
+                    signature: proposal.signature,
+                    evidence_count: 3,
+                    offset: u32::try_from(index).unwrap(),
+                    evidence: vec![proposal.evidence[index].clone()],
+                }),
+                2,
+            )
+        };
+        let t = apply(&mut *engine, part(0), 1602);
+        validate(&mut *engine, &t, &block.value, 1602);
+        if unresolved == 0 {
+            assert!(matches!(
+                engine.on_event_with_timing(event(part(1)), timing(1603), &mut |_, _| true),
+                Err(EngineError::IngressBackpressured)
+            ));
+            for index in 0..128_u32 {
+                let mut missing = [100; 32];
+                missing[..4].copy_from_slice(&index.to_le_bytes());
+                apply(
+                    &mut *engine,
+                    peer_vote(&bundle, &keys, 2, 1, Hash32(missing)),
+                    1603,
+                );
+            }
+        } else {
+            apply(&mut *engine, part(1), 1603);
+            apply(&mut *engine, part(2), 1603);
+        }
+        let original = engine
+            .active_work_authorizations()
+            .into_iter()
+            .find(|a| {
+                a.subject
+                    == WorkSubject::Object {
+                        object_id: target_id,
+                    }
+            })
+            .unwrap();
+        let fetched = event(fetched_block(target_id, &target));
+        assert!(
+            engine
+                .on_event_with_timing(fetched.clone(), timing(1604), &mut |_, _| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.active_work_authorizations().contains(&original));
+        let t = apply(&mut *engine, fetched.body, 1604);
+        if target_slot > 2 {
+            assert!(
+                !engine
+                    .active_work_authorizations()
+                    .iter()
+                    .any(|a| a.subject == original.subject)
+            );
+            assert!(!t.action_intents.iter().any(|intent| matches!(intent,
+                EngineActionIntent::Direct { body: CanonicalActionBody::LocalWork {
+                    work: LocalWorkBody::ValidateBlock { block_id, .. }
+                }, .. } if *block_id == target.value.block_id
+            )));
+            assert!(
+                !frames(&tick(&mut *engine, 1701))
+                    .iter()
+                    .any(|frame| matches!(frame, WirePayload::Vote(vote) if vote.slot == 4))
+            );
+            continue;
+        }
+        validate(&mut *engine, &t, &target.value, 1605);
+        if unresolved == 0 {
+            apply(&mut *engine, part(1), 1606);
+            apply(&mut *engine, part(2), 1606);
+        }
+        assert!(frames(&tick(&mut *engine, 1701)).iter().any(
+            |frame| matches!(frame, WirePayload::Vote(vote) if vote.slot == 4 && vote.target == target_id)
+        ));
+    }
+}
+
+#[test]
+fn verified_evidence_can_exceed_the_pending_input_quota() {
+    let (mut engine, bundle, keys) = setup(589);
+    wake(&mut *engine);
+    tick(&mut *engine, 1000);
+    let genesis = bundle.codec.genesis_block;
+    let auth = &bundle.codec.authentication;
+    let mut evidence = Vec::new();
+    for index in 0..130_u32 {
+        let mut id = [98; 32];
+        id[..4].copy_from_slice(&index.to_le_bytes());
+        let target = auth
+            .sign_block(
+                &keys[1],
+                NodeId(2),
+                1,
+                Hash32(genesis.0),
+                BlockValue {
+                    block_id: BlockId(id),
+                    parent_block_id: genesis,
+                    height: 1,
+                },
+            )
+            .unwrap();
+        let id = Authentication::block_id(&target).unwrap();
+        let t = apply(
+            &mut *engine,
+            peer_payload(&bundle, WirePayload::Block(target.clone()), 2),
+            1002,
+        );
+        validate(&mut *engine, &t, &target.value, 1002);
+        evidence.push(auth.sign_vote(&keys[1], NodeId(2), 2, id).unwrap());
+    }
+    for now in [1101, 1201, 1301, 1401, 1501, 1601] {
+        tick(&mut *engine, now);
+    }
+    let block = auth
+        .sign_block(
+            &keys[1],
+            NodeId(2),
+            4,
+            Hash32(genesis.0),
+            BlockValue {
+                block_id: BlockId([99; 32]),
+                parent_block_id: genesis,
+                height: 1,
+            },
+        )
+        .unwrap();
+    let proposal = auth
+        .sign_proposal(&keys[1], block.clone(), evidence)
+        .unwrap();
+    for (offset, vote) in proposal.evidence.iter().enumerate() {
+        let t = apply(
+            &mut *engine,
+            peer_payload(
+                &bundle,
+                WirePayload::ProposalPart(ProposalPart {
+                    block: block.clone(),
+                    signature: proposal.signature,
+                    evidence_count: 130,
+                    offset: u32::try_from(offset).unwrap(),
+                    evidence: vec![vote.clone()],
+                }),
+                2,
+            ),
+            1602,
+        );
+        if offset == 0 {
+            validate(&mut *engine, &t, &block.value, 1602);
+        }
+    }
+    assert!(voted_for(&tick(&mut *engine, 1701), &block));
 }

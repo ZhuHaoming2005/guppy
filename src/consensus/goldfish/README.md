@@ -35,6 +35,10 @@ Application height is independent of protocol slot.
 `protocol.rs` owns the state machine and `engine.rs` adapts it to host actions.
 Blocks require application validation against their parent. Future pieces and
 missing dependencies wait; unavailable input is distinct from invalid input.
+New waiting votes share a `32n` admission threshold per signing member across
+active receptions and sleep queues. Duplicates and immediately processable votes
+can progress at capacity, and waking preserves accepted traffic. Vote slots must
+map to representable schedule boundaries.
 Bounded validations and SYNC retries use correlated tickets and fresh authorizations.
 Timed handlers close their ingress prefix and drain enabled validations; later
 arrivals wait. Expired phases are skipped through DREAMY without replaying votes.

@@ -470,6 +470,67 @@ fn fixture() -> (
     .unwrap();
     (p, auth, keys)
 }
+
+#[test]
+fn pending_votes_share_a_signer_quota_across_active_and_sleep_queues() {
+    for sleep_at in [None, Some(0), Some(64)] {
+        let (mut p, auth, keys) = fixture();
+        p.apply(1000, Event::Wake).unwrap();
+        let limit = auth.members().len() * 32;
+        let votes = (0..=limit)
+            .map(|index| {
+                auth.sign_vote(
+                    &keys[1],
+                    NodeId(2),
+                    10 + u64::try_from(index).unwrap(),
+                    p.genesis,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let receive = |vote: &Vote| Event::Receive {
+            payload: Payload::Vote(vote.clone()),
+            arrival_ms: 1000,
+        };
+        for (index, vote) in votes.iter().take(limit).enumerate() {
+            if sleep_at == Some(index) {
+                p.apply(1000, Event::Sleep).unwrap();
+            }
+            p.apply(1000, receive(vote)).unwrap();
+        }
+        assert_eq!(p.messages.len() + p.queued.len(), limit);
+        let before = p.clone();
+        assert!(matches!(
+            p.apply(1001, receive(&votes[limit])),
+            Err(EngineError::IngressBackpressured)
+        ));
+        assert_eq!(p.now, before.now);
+        assert!(p.messages.ptr_eq(&before.messages));
+        assert!(p.queued.ptr_eq(&before.queued));
+        p.apply(1000, receive(&votes[0])).unwrap();
+        let other = auth.sign_vote(&keys[2], NodeId(3), 10, p.genesis).unwrap();
+        p.apply(1000, receive(&other)).unwrap();
+        // Invalid future coordinates never occupy either waiting queue.
+        let mut invalid = votes[0].clone();
+        invalid.slot = u64::MAX;
+        p.apply(1000, receive(&invalid)).unwrap();
+        assert_eq!(p.messages.len() + p.queued.len(), limit + 1);
+        p.apply(1000, Event::Wake).unwrap();
+        assert!(p.queued.is_empty());
+        assert_eq!(p.messages.len(), limit + 1);
+        // The full quota must not prevent immediately enabled reception.
+        let ready = auth.sign_vote(&keys[1], NodeId(2), 1, p.genesis).unwrap();
+        p.apply(1000, receive(&ready)).unwrap();
+        assert!(p.buffer_votes.contains_key(&(1, NodeId(2), p.genesis)));
+        assert_eq!(p.messages.len(), limit + 1);
+        let now = p.params.boundary(10).unwrap();
+        p.apply(now, Event::IngressDrained).unwrap();
+        assert_eq!(p.messages.len(), limit - 1);
+        p.apply(now, receive(&votes[limit])).unwrap();
+        assert_eq!(p.messages.len(), limit);
+    }
+}
+
 fn child(
     auth: &Authentication,
     key: &crypto::ThresholdSecretShare,

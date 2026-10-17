@@ -250,7 +250,7 @@ impl Authentication {
     /// # Errors
     /// Rejects invalid membership, signature or coordinates; target availability is an engine predicate.
     pub fn verify_vote(&self, vote: &Vote) -> Result<(), CodecError> {
-        if vote.slot == 0 || vote.target.is_zero() {
+        if self.params.boundary(vote.slot).is_none() || vote.target.is_zero() {
             return Err(bad("invalid Goldfish vote"));
         }
         self.verify_lottery(vote.sender, crate::VOTE, vote.slot, vote.rho, &vote.pi)?;
@@ -565,6 +565,40 @@ impl Authentication {
 #[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn votes_require_a_representable_schedule_boundary() {
+        let (context, keys) = crate::tests::fixture();
+        let bundle = crate::VerifierBundle::new(context).unwrap();
+        let auth = bundle.codec().authentication();
+        let last =
+            (u64::MAX - auth.params.schedule_origin_unix_ms) / (4 * auth.params.delta_ms) + 1;
+        let target = Hash32(auth.genesis.block_id.0);
+        auth.sign_vote(&keys[1], NodeId(2), last, target).unwrap();
+        for slot in [0, last + 1, u64::MAX] {
+            assert!(auth.sign_vote(&keys[1], NodeId(2), slot, target).is_err());
+            if slot == 0 {
+                continue;
+            }
+            let (rho, pi) = auth.open(&keys[1], NodeId(2), crate::VOTE, slot).unwrap();
+            let signature = keys[1].sign(
+                auth.digest("GOLDFISH_VOTE", &(NodeId(2), slot, target, rho, pi))
+                    .unwrap()
+                    .as_bytes(),
+            );
+            assert!(
+                auth.verify_vote(&Vote {
+                    slot,
+                    target,
+                    sender: NodeId(2),
+                    rho,
+                    pi,
+                    signature,
+                })
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn piece_verdict_cache_is_bounded_and_preserves_snapshots() {
