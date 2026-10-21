@@ -150,11 +150,11 @@ pub(super) fn peer_input_charge(objects: &[AvailableObject]) -> Result<usize> {
         .context("peer block response total charge overflow")
 }
 
-pub(super) fn prepare_peer_blocks(
-    selector: SyncObjectSelector,
+pub(super) fn prepare_peer_block(
+    selector: &SyncObjectSelector,
     objects: Vec<AvailableObject>,
     byte_permit: BytePermit,
-) -> Result<PreparedPeerBlocks> {
+) -> Result<PreparedPeerBlock> {
     let SyncObjectSelector::Block {
         block_id: selected_block_id,
     } = selector
@@ -171,13 +171,12 @@ pub(super) fn prepare_peer_blocks(
     );
     let block_id = BlockId(object.object_ref.object_id.0);
     ensure!(
-        block_id == selected_block_id,
+        block_id == *selected_block_id,
         "peer BLOCK sync differs from its selector"
     );
     let block: FullBlock =
         types::strict_decode(&object.canonical_bytes, object.canonical_bytes.len())?;
-    Ok(PreparedPeerBlocks {
-        selector,
+    Ok(PreparedPeerBlock {
         objects,
         block_id,
         block,
@@ -387,8 +386,7 @@ pub(super) struct ProposalPlan {
     pub(super) started_at: Instant,
 }
 
-pub(super) struct PreparedPeerBlocks {
-    pub(super) selector: SyncObjectSelector,
+pub(super) struct PreparedPeerBlock {
     pub(super) objects: Vec<AvailableObject>,
     pub(super) block_id: BlockId,
     pub(super) block: FullBlock,
@@ -429,10 +427,9 @@ pub(super) struct PeerBlockPlan {
     pub(super) lifecycle_generation: u64,
     pub(super) base_stamp: ParentStamp,
     pub(super) base_parent: ParentState,
-    pub(super) selector: SyncObjectSelector,
+    pub(super) block_id: BlockId,
     pub(super) objects: Vec<AvailableObject>,
-    pub(super) pending_block_ids: Vec<BlockId>,
-    pub(super) decoded_parent_first: Vec<(BlockId, FullBlock)>,
+    pub(super) block: Option<FullBlock>,
     pub(super) _byte_permit: BytePermit,
 }
 
@@ -606,9 +603,9 @@ pub(super) enum CoordinatorCommand {
         objects: Vec<AvailableObject>,
         reply: Reply<Vec<AvailableObject>>,
     },
-    CapturePeerBlocks {
+    CapturePeerBlock {
         lifecycle_generation: u64,
-        prepared: PreparedPeerBlocks,
+        prepared: PreparedPeerBlock,
         reply: Reply<PeerBlockPlan>,
     },
     CachePeerBlockContent {
@@ -616,9 +613,9 @@ pub(super) enum CoordinatorCommand {
         prepared: Vec<execution::PreparedBlock>,
         reply: Reply<()>,
     },
-    InstallPeerBlocks {
+    InstallPeerBlock {
         plan: Arc<PeerBlockPlan>,
-        staged_parent_first: Vec<Arc<ExecutedBlock>>,
+        executed: Option<Arc<ExecutedBlock>>,
         reply: Reply<Option<Arc<ExecutedBlock>>>,
     },
     IngestContent {

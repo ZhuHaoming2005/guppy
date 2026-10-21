@@ -392,6 +392,80 @@ async fn cached_block_lookup_waits_for_queue_capacity_and_preserves_generation()
 }
 
 #[tokio::test]
+async fn single_block_import_reuses_execution_and_rejects_invalid_installation() {
+    let genesis = retained_genesis();
+    let (_directory, coordinator) = coordinator_for(&genesis);
+    let chain = empty_chain(&genesis, 2);
+    let first = &chain[0];
+    let selector = SyncObjectSelector::Block {
+        block_id: first.block_id(),
+    };
+    let objects = vec![object(first)];
+    let permit = coordinator
+        .peer_budget
+        .try_acquire(peer_input_charge(&objects).unwrap())
+        .unwrap();
+    let prepared = prepare_peer_block(&selector, objects, permit).unwrap();
+    let cpu = coordinator.clone();
+    let plan = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            cpu.call(false, |reply| CoordinatorCommand::CapturePeerBlock {
+                lifecycle_generation: STARTUP_GENERATION,
+                prepared,
+                reply,
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap(),
+    );
+    let install = |executed| {
+        let cpu = coordinator.clone();
+        let plan = Arc::clone(&plan);
+        tokio::task::spawn_blocking(move || {
+            cpu.call(false, |reply| CoordinatorCommand::InstallPeerBlock {
+                plan,
+                executed,
+                reply,
+            })
+        })
+    };
+    assert!(install(None).await.unwrap().is_err());
+    assert!(
+        install(Some(Arc::new(chain[1].clone())))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let imported = coordinator
+        .import_peer_sync(
+            None,
+            STARTUP_GENERATION,
+            selector.clone(),
+            vec![object(first)],
+        )
+        .await
+        .unwrap();
+    let repeated = coordinator
+        .import_peer_sync(None, STARTUP_GENERATION, selector, vec![object(first)])
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        imported.execution.as_ref().unwrap(),
+        repeated.execution.as_ref().unwrap()
+    ));
+    assert_eq!(repeated.objects, vec![object(first)]);
+    coordinator.advance_generation().await.unwrap();
+    assert!(
+        install(Some(Arc::new(first.clone())))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn malformed_peer_protocol_object_is_rejected_before_cache_admission() {
     let genesis = retained_genesis();
     let (_directory, coordinator) = coordinator_for(&genesis);

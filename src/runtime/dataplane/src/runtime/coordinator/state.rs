@@ -9,7 +9,7 @@ use super::{
     BytePermit, ContentInsertError, CoordinatorState, DecisionValue, DeliveryResult, ExecutedBlock,
     FinalizationAuthorization, FinalizationPlan, FinalizationUpdate, FinalizedCursor,
     GenerationAdvance, GossipRescanPage, Hash32, Head, Lifecycle, Nonce, Ordering, ParentStamp,
-    ParentState, PeerBlockPlan, PreparedFinalization, PreparedPeerBlocks, ProposalFollowup,
+    ParentState, PeerBlockPlan, PreparedFinalization, PreparedPeerBlock, ProposalFollowup,
     ProposalPlan, ProposalResult, Result, RuntimeSnapshot, SPECULATIVE_CACHE_FULL,
     SharedContentAttachment, SyncObjectSelector, SyncResolvePlan, TxId, VerifiedTransaction,
     block_value, delivered_slots, finalized_anchor, regular_block_ref,
@@ -655,58 +655,51 @@ impl CoordinatorState {
         Ok(objects)
     }
 
-    pub(super) fn capture_peer_blocks(
+    pub(super) fn capture_peer_block(
         &self,
         lifecycle_generation: u64,
-        prepared: PreparedPeerBlocks,
+        prepared: PreparedPeerBlock,
     ) -> Result<PeerBlockPlan, String> {
-        let PreparedPeerBlocks {
-            selector,
+        let PreparedPeerBlock {
             objects,
             block_id,
             block,
             byte_permit,
         } = prepared;
-        let (base_parent, decoded_parent_first) =
-            if let Some(existing) = self.speculative.get(&block_id) {
-                if existing.block() != &block {
-                    return Err("one block ID resolved to a different peer block".to_owned());
-                }
-                (
-                    ParentState {
-                        block_id: existing.block_id(),
-                        height: existing.block().header.height,
-                        state: existing.post_state().clone(),
-                    },
-                    Vec::new(),
-                )
-            } else {
-                let parent = self
-                    .parent(block.header.parent_block_id)
-                    .ok_or_else(|| "peer block parent state is unavailable".to_owned())?;
-                (parent, vec![(block_id, block)])
-            };
-        let pending_block_ids = decoded_parent_first
-            .iter()
-            .map(|(block_id, _)| *block_id)
-            .collect();
+        let (base_parent, block) = if let Some(existing) = self.speculative.get(&block_id) {
+            if existing.block() != &block {
+                return Err("one block ID resolved to a different peer block".to_owned());
+            }
+            (
+                ParentState {
+                    block_id: existing.block_id(),
+                    height: existing.block().header.height,
+                    state: existing.post_state().clone(),
+                },
+                None,
+            )
+        } else {
+            let parent = self
+                .parent(block.header.parent_block_id)
+                .ok_or_else(|| "peer block parent state is unavailable".to_owned())?;
+            (parent, Some(block))
+        };
         Ok(PeerBlockPlan {
             _parent_execution: self.speculative.get(&base_parent.block_id).cloned(),
             lifecycle_generation,
             base_stamp: ParentStamp::from_parent(&base_parent),
             base_parent,
-            selector,
+            block_id,
             objects,
-            pending_block_ids,
-            decoded_parent_first,
+            block,
             _byte_permit: byte_permit,
         })
     }
 
-    pub(super) fn install_peer_blocks(
+    pub(super) fn install_peer_block(
         &mut self,
         plan: &PeerBlockPlan,
-        staged_parent_first: Vec<Arc<ExecutedBlock>>,
+        executed: Option<Arc<ExecutedBlock>>,
     ) -> Result<Option<Arc<ExecutedBlock>>, String> {
         if plan.lifecycle_generation != self.lifecycle_generation {
             return Ok(None);
@@ -719,60 +712,29 @@ impl CoordinatorState {
         {
             return Ok(None);
         }
-        if staged_parent_first.len() != plan.pending_block_ids.len() {
-            return Err("peer block execution count changed before installation".to_owned());
-        }
-        let SyncObjectSelector::Block {
-            block_id: expected_head,
-        } = plan.selector
-        else {
-            return Err("peer block installation has a non-block selector".to_owned());
-        };
-        let installed_head = staged_parent_first
-            .last()
-            .map_or(plan.base_stamp.block_id, |block| block.block_id());
-        if installed_head != expected_head {
-            return Err("peer block execution head differs from its selector".to_owned());
-        }
-        let mut expected_parent = plan.base_stamp.block_id;
-        let mut expected_height = plan.base_stamp.height;
-        for (executed, expected_block_id) in staged_parent_first.iter().zip(&plan.pending_block_ids)
-        {
-            expected_height = expected_height
-                .checked_add(1)
-                .ok_or_else(|| "peer block height overflow".to_owned())?;
-            if executed.block_id() != *expected_block_id
-                || executed.block().header.parent_block_id != expected_parent
-                || executed.block().header.height != expected_height
+        if let Some(executed) = executed {
+            if executed.block_id() != plan.block_id
+                || executed.block().header.parent_block_id != plan.base_stamp.block_id
+                || plan.base_stamp.height.checked_add(1) != Some(executed.block().header.height)
                 || executed.post_state().root() != executed.block().header.state_root
             {
-                return Err("peer block execution chain changed before installation".to_owned());
+                return Err("peer block execution changed before installation".to_owned());
             }
-            expected_parent = executed.block_id();
-        }
-        let new_speculative = staged_parent_first
-            .iter()
-            .filter(|executed| !self.speculative.contains_key(&executed.block_id()))
-            .count();
-        if self
-            .speculative
-            .len()
-            .checked_add(new_speculative)
-            .is_none_or(|count| count > self.max_speculative_blocks)
-        {
-            return Err(SPECULATIVE_CACHE_FULL.to_owned());
-        }
-        for executed in &staged_parent_first {
+            if !self.speculative.contains_key(&executed.block_id())
+                && self.speculative.len() >= self.max_speculative_blocks
+            {
+                return Err(SPECULATIVE_CACHE_FULL.to_owned());
+            }
             if let Some(existing) = self.retained_blocks.get(&executed.block_id())
-                && !existing.matches_execution(executed)
+                && !existing.matches_execution(&executed)
             {
                 return Err("one block ID resolved to different execution".to_owned());
             }
-        }
-        for executed in staged_parent_first {
             self.install_executed(executed)?;
+        } else if plan.base_stamp.block_id != plan.block_id {
+            return Err("peer block execution is missing".to_owned());
         }
-        Ok(self.speculative.get(&expected_head).cloned())
+        Ok(self.speculative.get(&plan.block_id).cloned())
     }
 
     pub(super) fn cached_object(

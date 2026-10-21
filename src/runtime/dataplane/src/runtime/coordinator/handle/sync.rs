@@ -2,9 +2,9 @@
 
 use super::{
     Arc, AvailableObject, BlockSyncResolvePlan, BytePermit, CoordinatorCommand, CoordinatorHandle,
-    ExecutedBlock, HostHandle, ImportedSyncObjects, ParentReplayResult, ParentState, PeerBlockPlan,
-    Result, SPECULATIVE_CACHE_FULL, SyncObjectSelector, SyncResolvePlan, anyhow, bail, ensure,
-    peer_input_charge, prepare_peer_blocks,
+    ExecutedBlock, HostHandle, ImportedSyncObjects, ParentReplayResult, PeerBlockPlan, Result,
+    SPECULATIVE_CACHE_FULL, SyncObjectSelector, SyncResolvePlan, anyhow, bail, ensure,
+    peer_input_charge, prepare_peer_block,
 };
 use anyhow::Context;
 use types::Validate;
@@ -222,7 +222,7 @@ impl CoordinatorHandle {
         }
         let permit = self.peer_block_input_permit(&objects)?;
         tokio::task::spawn_blocking(move || {
-            let prepared = prepare_peer_blocks(selector, objects, permit)?;
+            let prepared = prepare_peer_block(&selector, objects, permit)?;
             let _replayed_parent = match this.ensure_parent_blocking(
                 host.as_ref(),
                 lifecycle_generation,
@@ -231,32 +231,24 @@ impl CoordinatorHandle {
                 ParentReplayResult::Ready(execution) => execution,
                 ParentReplayResult::Retry | ParentReplayResult::Unavailable => None,
             };
-            let mut plan = this.call(false, |reply| CoordinatorCommand::CapturePeerBlocks {
+            let mut plan = this.call(false, |reply| CoordinatorCommand::CapturePeerBlock {
                 lifecycle_generation,
                 prepared,
                 reply,
             })?;
             let objects = std::mem::take(&mut plan.objects);
-            let mut parent = plan.base_parent.clone();
-            let mut staged_parent_first = Vec::with_capacity(plan.decoded_parent_first.len());
-            for (claimed_block_id, block) in std::mem::take(&mut plan.decoded_parent_first) {
-                let executed = this
-                    .consensus_verifier
-                    .execute_and_validate_block(&parent, claimed_block_id, block)
-                    .map_err(|error| anyhow!(error.to_string()))?;
-                parent = ParentState {
-                    block_id: executed.block_id(),
-                    height: executed.block().header.height,
-                    state: executed.post_state().clone(),
-                };
-                staged_parent_first.push(Arc::new(executed));
-            }
+            let executed = plan
+                .block
+                .take()
+                .map(|block| {
+                    this.consensus_verifier
+                        .execute_and_validate_block(&plan.base_parent, plan.block_id, block)
+                        .map(Arc::new)
+                        .map_err(|error| anyhow!(error.to_string()))
+                })
+                .transpose()?;
             let execution = this
-                .install_peer_execution_blocking(
-                    host.as_ref(),
-                    &Arc::new(plan),
-                    &staged_parent_first,
-                )?
+                .install_peer_execution_blocking(host.as_ref(), &Arc::new(plan), executed)?
                 .context("peer block parent changed during validation")?;
             Ok(ImportedSyncObjects {
                 objects,
@@ -297,7 +289,7 @@ impl CoordinatorHandle {
         let permit = self.peer_block_input_permit(&objects)?;
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            let page = prepare_peer_blocks(selector, objects, permit)?;
+            let page = prepare_peer_block(&selector, objects, permit)?;
             let prepared = vec![
                 this.consensus_verifier
                     .prepare_block_content(page.block_id, page.block)
@@ -317,27 +309,24 @@ impl CoordinatorHandle {
         &self,
         host: Option<&HostHandle>,
         plan: &Arc<PeerBlockPlan>,
-        staged_parent_first: &[Arc<ExecutedBlock>],
+        executed: Option<Arc<ExecutedBlock>>,
     ) -> Result<Option<Arc<ExecutedBlock>>> {
-        tokio::runtime::Handle::current().block_on(self.install_peer_execution(
-            host,
-            plan,
-            staged_parent_first,
-        ))
+        tokio::runtime::Handle::current()
+            .block_on(self.install_peer_execution(host, plan, executed))
     }
 
     pub(super) async fn install_peer_execution(
         &self,
         host: Option<&HostHandle>,
         plan: &Arc<PeerBlockPlan>,
-        staged_parent_first: &[Arc<ExecutedBlock>],
+        executed: Option<Arc<ExecutedBlock>>,
     ) -> Result<Option<Arc<ExecutedBlock>>> {
         let mut reclaimed = false;
         loop {
             let result = self
-                .call_async(false, |reply| CoordinatorCommand::InstallPeerBlocks {
+                .call_async(false, |reply| CoordinatorCommand::InstallPeerBlock {
                     plan: Arc::clone(plan),
-                    staged_parent_first: staged_parent_first.to_vec(),
+                    executed: executed.clone(),
                     reply,
                 })
                 .await;
@@ -350,8 +339,12 @@ impl CoordinatorHandle {
             if reclaimed {
                 return result;
             }
-            self.reclaim_speculative(host, plan.lifecycle_generation, staged_parent_first.len())
-                .await?;
+            self.reclaim_speculative(
+                host,
+                plan.lifecycle_generation,
+                usize::from(executed.is_some()),
+            )
+            .await?;
             reclaimed = true;
         }
     }

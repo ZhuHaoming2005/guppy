@@ -12,7 +12,7 @@ use super::{
     ProposalFollowup, ProposalPlan, ProposalResult, Reply, Result, RuntimeSnapshot,
     SPECULATIVE_CACHE_FULL, SharedContentAttachment, SyncObjectSelector, SyncResolvePlan, TxId,
     VecDeque, admission_input_charge, anyhow, bail, ensure, peer_input_charge,
-    prepare_finalization, prepare_peer_blocks,
+    prepare_finalization, prepare_peer_block,
 };
 #[cfg(feature = "benchmark")]
 use super::{CommittedBlockMeasurement, Instant};

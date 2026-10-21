@@ -135,14 +135,14 @@ pub(crate) async fn run_coordinator(
                     .and_then(|()| state.import_peer_object(&selector, objects));
                 respond(reply, result);
             }
-            CoordinatorCommand::CapturePeerBlocks {
+            CoordinatorCommand::CapturePeerBlock {
                 lifecycle_generation,
                 prepared,
                 reply,
             } => {
                 let result = state
                     .ensure_generation(lifecycle_generation)
-                    .and_then(|()| state.capture_peer_blocks(lifecycle_generation, prepared));
+                    .and_then(|()| state.capture_peer_block(lifecycle_generation, prepared));
                 respond(reply, result);
             }
             CoordinatorCommand::CachePeerBlockContent {
@@ -155,11 +155,11 @@ pub(crate) async fn run_coordinator(
                     .and_then(|()| state.cache_peer_block_content(prepared));
                 respond(reply, result);
             }
-            CoordinatorCommand::InstallPeerBlocks {
+            CoordinatorCommand::InstallPeerBlock {
                 plan,
-                staged_parent_first,
+                executed,
                 reply,
-            } => respond(reply, state.install_peer_blocks(&plan, staged_parent_first)),
+            } => respond(reply, state.install_peer_block(&plan, executed)),
             CoordinatorCommand::IngestContent {
                 lifecycle_generation,
                 attachments,

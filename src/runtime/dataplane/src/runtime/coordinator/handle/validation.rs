@@ -3,7 +3,7 @@
 use super::{
     Arc, AvailableObject, BlockValidationCapture, BlockValidationResult, BlockValue,
     CoordinatorCommand, CoordinatorHandle, HostHandle, ParentReplayResult, ParentStamp,
-    PeerBlockPlan, Result, SPECULATIVE_CACHE_FULL, SyncObjectSelector, ensure,
+    PeerBlockPlan, Result, SPECULATIVE_CACHE_FULL, ensure,
 };
 use anyhow::Context;
 use runtime_host::ActionTicket;
@@ -195,16 +195,13 @@ impl CoordinatorHandle {
             lifecycle_generation,
             base_stamp: ParentStamp::from_parent(&parent),
             base_parent: parent,
-            selector: SyncObjectSelector::Block {
-                block_id: value.block_id,
-            },
+            block_id: value.block_id,
             objects: Vec::new(),
-            pending_block_ids: vec![value.block_id],
-            decoded_parent_first: Vec::new(),
+            block: None,
             _byte_permit: permit,
         });
         match self
-            .install_peer_execution(Some(host), &plan, &[Arc::new(executed)])
+            .install_peer_execution(Some(host), &plan, Some(Arc::new(executed)))
             .await
         {
             Ok(Some(execution)) => Ok(BlockValidationResult::Valid {
