@@ -1,20 +1,16 @@
-use crate::{
-    Block, Codec, Effect, Event, Payload, Protocol, VerifierBundle, WirePayload,
-    codec::{decode, encode},
-};
+use crate::{Block, Codec, Effect, Event, Payload, Protocol, VerifierBundle, WirePayload};
 use consensus_api::{
-    CandidateMap, CandidateSet, CandidateVec, ConsensusEngine, EngineActionIntent, EngineBootstrap,
-    EngineError, EngineEvent, EngineEventBody, EngineEventTiming, EngineRuntimeContext,
-    EngineStatus, EngineTransition, FactoryError, ProtocolCodec, ProtocolFactory,
-    ProtocolVerifierBundle, WorkAuthorization, regular_block_ref,
+    CandidateMap, CandidateVec, ConsensusEngine, EngineActionIntent, EngineBootstrap, EngineError,
+    EngineEvent, EngineEventBody, EngineEventTiming, EngineRuntimeContext, EngineStatus,
+    EngineTransition, FactoryError, ProtocolCodec, ProtocolFactory, ProtocolVerifierBundle,
+    SyncFetch, SyncFetches, WorkAuthorization, regular_block_ref,
 };
 use std::{collections::BTreeSet, sync::Arc};
 use types::{
     ActionObjectKind, AuthKind, BlockHeader, BlockId, BlockValue, CanonicalActionBody,
-    ConsensusPosition, ConsensusPositionKind, DeadlineKind, DecisionEvidence, DecisionValue,
-    DeliveryBatchCore, DeliveryCore, DeliveryIntent, FinalizedExecutionAnchor, FullBlock, Hash32,
-    LocalWorkBody, NodeId, ProtocolMessageCore, SyncObjectSelector, TimerOperation, Validate,
-    VerifiedDecisionCore, WorkClass, WorkSubject,
+    ConsensusPosition, ConsensusPositionKind, DeadlineKind, DeliveryBatchCore, DeliveryIntent,
+    FinalizedExecutionAnchor, FullBlock, Hash32, LocalWorkBody, NodeId, ProtocolMessageCore,
+    SyncObjectSelector, TimerOperation, Validate, WorkSubject,
 };
 
 #[allow(clippy::needless_pass_by_value)]
@@ -59,12 +55,6 @@ impl ProtocolFactory for Factory {
     fn verifier_bundle(&self) -> Arc<dyn ProtocolVerifierBundle> {
         self.bundle.clone()
     }
-    fn preserves_engine_on_sleep(&self) -> bool {
-        true
-    }
-    fn uses_control_send_position(&self) -> bool {
-        false
-    }
     fn host_action_burst_hint(&self) -> Option<usize> {
         self.bundle.codec.domain().members.len().checked_mul(8)
     }
@@ -103,19 +93,13 @@ impl Factory {
     ) -> Result<Engine, FactoryError> {
         self.validate_local_identity()?;
         runtime.validate().map_err(config)?;
-        bootstrap.validate().map_err(config)?;
         let codec = self.bundle.codec.clone();
-        if bootstrap.genesis_context.as_ref() != Some(codec.context.as_ref())
-            || !bootstrap.protocol_state_entries.is_empty()
-            || bootstrap.finalized_delivery_cursor.is_some()
-        {
+        if bootstrap.genesis_context != *codec.context {
             return Err(FactoryError::InvalidBootstrap(
-                "Guppy bootstrap must supply genesis and no private restart projection".into(),
+                "Guppy bootstrap genesis differs from the bound genesis".into(),
             ));
         }
-        let anchor = bootstrap.finalized_execution_anchor.ok_or_else(|| {
-            FactoryError::InvalidBootstrap("Guppy genesis anchor is absent".into())
-        })?;
+        let anchor = bootstrap.finalized_execution_anchor;
         if anchor.genesis_hash != codec.genesis_hash
             || anchor.block_id != codec.genesis_block
             || anchor.height != 0
@@ -152,8 +136,7 @@ impl Factory {
             queued_validations: CandidateVec::new(),
             deferred_validations: CandidateMap::new(),
             prefer_validation_retry: false,
-            fetches: CandidateMap::new(),
-            fetch_deadlines: CandidateSet::new(),
+            fetches: SyncFetches::new(),
             headers: CandidateMap::new(),
             finalized: anchor,
             delivery: None,
@@ -177,14 +160,6 @@ impl Factory {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Fetch {
-    selector: SyncObjectSelector,
-    authorization: WorkAuthorization,
-    peer: usize,
-    retry_at: u64,
-}
-
 /// GUPPY host adapter. Protocol sleep preserves the live object; process crash
 /// recovery is intentionally absent from the paper and from this factory.
 #[derive(Clone, Debug)]
@@ -203,8 +178,7 @@ pub struct Engine {
     queued_validations: CandidateVec<(Hash32, Block)>,
     deferred_validations: CandidateMap<(u64, Hash32), Block>,
     prefer_validation_retry: bool,
-    fetches: CandidateMap<Hash32, Fetch>,
-    fetch_deadlines: CandidateSet<(u64, Hash32)>,
+    fetches: SyncFetches,
     headers: CandidateMap<BlockId, BlockHeader>,
     finalized: FinalizedExecutionAnchor,
     delivery: Option<DeliveryIntent>,
@@ -614,11 +588,8 @@ impl Engine {
                 }
             }
             EngineEventBody::DataAvailable {
-                selector,
-                recovery_session_id,
-                objects,
-                ..
-            } if recovery_session_id.is_none() => {
+                selector, objects, ..
+            } => {
                 self.data_available(now, &selector, &objects)?;
             }
             EngineEventBody::LedgerFinalized {
@@ -672,20 +643,13 @@ impl Engine {
             .serial
             .checked_add(1)
             .ok_or(EngineError::Arithmetic("Guppy work serial"))?;
-        Ok(WorkAuthorization {
-            class: WorkClass::Normal,
-            authorization_digest: crypto::hash_borsh(
-                "GUPPY_WORK",
-                &(
-                    self.codec.genesis_hash,
-                    self.generation,
-                    self.serial,
-                    &subject,
-                ),
-            )
-            .map_err(input)?,
+        consensus_api::work_authorization(
+            "GUPPY_WORK",
+            self.codec.genesis_hash,
+            self.generation,
+            self.serial,
             subject,
-        })
+        )
     }
     fn drain_effects(
         &mut self,
@@ -874,7 +838,9 @@ impl Engine {
         payload: &WirePayload,
         transition: &mut EngineTransition,
     ) -> Result<(), EngineError> {
-        let bytes: Arc<[u8]> = encode(payload).map_err(input)?.into();
+        let bytes: Arc<[u8]> = consensus_api::canonical_encode(payload)
+            .map_err(input)?
+            .into();
         let hash = crypto::payload_hash(&bytes).map_err(input)?;
         let refs = crate::codec::object_refs(payload);
         let core = ProtocolMessageCore {
@@ -895,7 +861,9 @@ impl Engine {
             payload_hash: hash,
         };
         let id = crypto::message_id(&core).map_err(input)?;
-        let core_bytes: Arc<[u8]> = encode(&core).map_err(input)?.into();
+        let core_bytes: Arc<[u8]> = consensus_api::canonical_encode(&core)
+            .map_err(input)?
+            .into();
         let mut broadcast_id = None;
         for recipient in self
             .codec
@@ -985,7 +953,10 @@ impl Engine {
                     body: CanonicalActionBody::Timer {
                         timer: TimerOperation::Schedule {
                             timer_kind: 1,
-                            timer_scope_borsh: encode(&(slot, voting, waking)).map_err(input)?,
+                            timer_scope_borsh: consensus_api::canonical_encode(&(
+                                slot, voting, waking,
+                            ))
+                            .map_err(input)?,
                             deadline_kind: DeadlineKind::Absolute,
                             deadline_value_ms: if waking {
                                 at
@@ -1013,7 +984,7 @@ impl Engine {
         }
         let subject = match selector {
             SyncObjectSelector::Block { block_id } => WorkSubject::Block { block_id },
-            _ => WorkSubject::Object { object_id: id },
+            SyncObjectSelector::ProtocolObject { .. } => WorkSubject::Object { object_id: id },
         };
         let authorization = self.authorization(subject)?;
         let local_first = matches!(selector, SyncObjectSelector::Block { .. });
@@ -1029,39 +1000,17 @@ impl Engine {
             .params
             .fetch_retry_at(self.now)
             .ok_or(EngineError::Arithmetic("Guppy fetch retry"))?;
-        let fetch = Fetch {
+        let fetch = SyncFetch {
             selector,
             authorization,
             peer,
             retry_at,
         };
-        transition.action_intents.push(self.fetch_action(&fetch));
-        self.track_fetch(id, fetch);
+        transition
+            .action_intents
+            .push(fetch.action(&self.codec.domain().members));
+        self.fetches.insert(id, fetch);
         Ok(())
-    }
-    fn track_fetch(&mut self, id: Hash32, fetch: Fetch) {
-        if let Some(previous) = self.fetches.get(&id) {
-            self.fetch_deadlines.remove(&(previous.retry_at, id));
-        }
-        self.fetch_deadlines.insert((fetch.retry_at, id));
-        self.fetches.insert_discard(id, fetch);
-    }
-    fn remove_fetch(&mut self, id: Hash32) -> Option<Fetch> {
-        let fetch = self.fetches.remove(&id)?;
-        self.fetch_deadlines.remove(&(fetch.retry_at, id));
-        Some(fetch)
-    }
-    fn fetch_action(&self, fetch: &Fetch) -> EngineActionIntent {
-        EngineActionIntent::Direct {
-            declared_object_refs: Vec::new(),
-            body: CanonicalActionBody::Sync {
-                recipient: self.codec.domain().members[fetch.peer],
-                selector: fetch.selector.clone(),
-                class: fetch.authorization.class,
-                subject: fetch.authorization.subject.clone(),
-                authorization_digest: fetch.authorization.authorization_digest,
-            },
-        }
     }
     fn retry_fetches(
         &mut self,
@@ -1071,19 +1020,12 @@ impl Engine {
         if !self.protocol.awake() {
             return Ok(());
         }
-        let due = self
-            .fetch_deadlines
-            .iter()
-            .take_while(|(at, _)| *at <= now)
-            .take(4)
-            .copied()
-            .collect::<Vec<_>>();
         // Only four retries can be published; all other requests remain retained.
-        for (_, id) in due {
+        for id in self.fetches.due(now, 4) {
             if !transition.sync_has_capacity() {
                 break;
             }
-            let mut fetch = self.remove_fetch(id).expect("due fetch");
+            let mut fetch = self.fetches.remove(id).expect("due fetch");
             fetch.peer = (fetch.peer + 1) % self.codec.domain().members.len();
             fetch.authorization = self.authorization(fetch.authorization.subject.clone())?;
             fetch.retry_at = self
@@ -1091,8 +1033,10 @@ impl Engine {
                 .params
                 .fetch_retry_at(now)
                 .ok_or(EngineError::Arithmetic("Guppy fetch retry"))?;
-            transition.action_intents.push(self.fetch_action(&fetch));
-            self.track_fetch(id, fetch);
+            transition
+                .action_intents
+                .push(fetch.action(&self.codec.domain().members));
+            self.fetches.insert(id, fetch);
         }
         let validation_retry = (self.validations.len() < MAX_ACTIVE_VALIDATIONS)
             .then(|| {
@@ -1103,10 +1047,8 @@ impl Engine {
             })
             .flatten();
         let next = self
-            .fetch_deadlines
-            .iter()
-            .next()
-            .map(|(at, _)| *at)
+            .fetches
+            .next_deadline()
             .into_iter()
             .chain(validation_retry)
             .min();
@@ -1141,7 +1083,7 @@ impl Engine {
             })
             .collect::<Vec<_>>();
         for id in retired {
-            self.remove_fetch(id);
+            self.fetches.remove(id);
         }
         for id in missing {
             self.request_fetch(
@@ -1194,8 +1136,9 @@ impl Engine {
                 {
                     return Ok(());
                 }
-                self.remove_fetch(id);
-                let block: Block = decode(&object.canonical_bytes, limit).map_err(input)?;
+                self.fetches.remove(id);
+                let block: Block = consensus_api::canonical_decode(&object.canonical_bytes, limit)
+                    .map_err(input)?;
                 self.reject_proposal_target(*object_id, block.slot);
                 if !self.protocol.missing_blocks().contains(object_id)
                     && !self.protocol.queued_dependencies().contains(object_id)
@@ -1217,7 +1160,9 @@ impl Engine {
                 else {
                     return Ok(());
                 };
-                let block: FullBlock = decode(&object.canonical_bytes, limit).map_err(input)?;
+                let block: FullBlock =
+                    consensus_api::canonical_decode(&object.canonical_bytes, limit)
+                        .map_err(input)?;
                 block.validate().map_err(input)?;
                 if crypto::block_id(&block.header).map_err(input)? != *block_id
                     || block.header.chain_id != self.codec.domain().chain_id
@@ -1227,9 +1172,9 @@ impl Engine {
                     return Err(input("Guppy fetched header identity mismatch"));
                 }
                 self.headers.insert_discard(*block_id, block.header);
-                self.remove_fetch(id);
+                self.fetches.remove(id);
             }
-            _ => {}
+            SyncObjectSelector::ProtocolObject { .. } => {}
         }
         Ok(())
     }
@@ -1262,39 +1207,12 @@ impl Engine {
         {
             return Err(input("Guppy finalized header projection"));
         }
-        let decision = VerifiedDecisionCore {
-            chain_id: self.codec.domain().chain_id,
-            genesis_hash: self.codec.genesis_hash,
-            protocol_id: crate::PROTOCOL_ID,
-            epoch: self.codec.domain().epoch,
-            membership_hash: self.codec.domain().membership_hash,
-            consensus_position: ConsensusPosition {
-                position_kind: ConsensusPositionKind::Slot,
-                instance: 0,
-                index: block.value.height,
-            },
-            decision_value: DecisionValue::Block(block.value.clone()),
-        };
-        let delivery = DeliveryIntent {
-            protocol_objects: Vec::new(),
-            logical_deliveries: vec![DeliveryCore {
-                chain_id: decision.chain_id,
-                genesis_hash: decision.genesis_hash,
-                protocol_id: decision.protocol_id,
-                epoch: decision.epoch,
-                membership_hash: decision.membership_hash,
-                consensus_position: decision.consensus_position.clone(),
-                decision_identity: crypto::decision_identity(&decision).map_err(input)?,
-                decision_offset: 0,
-                delivered_value: DecisionValue::Block(block.value),
-            }],
-            decision_evidence: DecisionEvidence {
-                verified_decision_core: decision,
-                logical_ancestry_headers: vec![header],
-                native_proof_evidence: None,
-            },
-        };
-        delivery.validate().map_err(input)?;
+        let delivery = consensus_api::slot_block_delivery(
+            self.codec.domain(),
+            crate::PROTOCOL_ID,
+            block.value,
+            header,
+        )?;
         self.delivery = Some(delivery.clone());
         transition
             .action_intents
@@ -1335,7 +1253,7 @@ impl ConsensusEngine for Engine {
         self.validations
             .values()
             .map(|(_, a)| a.clone())
-            .chain(self.fetches.values().map(|f| f.authorization.clone()))
+            .chain(self.fetches.authorizations().cloned())
             .collect()
     }
     fn block_cache_roots(&self) -> Result<BTreeSet<BlockId>, EngineError> {
@@ -1363,7 +1281,7 @@ impl ConsensusEngine for Engine {
         }
         self.protocol
             .block(id)
-            .map(|b| encode(b).map_err(input))
+            .map(|b| consensus_api::canonical_encode(b).map_err(input))
             .transpose()
     }
     fn status(&self) -> EngineStatus {
@@ -1481,7 +1399,7 @@ fn synced_ancestry_progresses_at_full_quota_and_unneeded_fetches_retire() {
                 object_kind: ActionObjectKind::ProtocolObject,
                 object_id: id,
             },
-            canonical_bytes: encode(&block).unwrap(),
+            canonical_bytes: consensus_api::canonical_encode(&block).unwrap(),
         };
         engine.data_available(1000, &selector, &[object]).unwrap();
         assert!(!engine.fetches.contains_key(&id));
@@ -1511,13 +1429,8 @@ fn synced_ancestry_progresses_at_full_quota_and_unneeded_fetches_retire() {
         )
         .unwrap();
     engine.fetch_dependencies(&mut transition).unwrap();
+    // SyncFetches retires the deadline together with its fetch.
     assert!(!engine.fetches.contains_key(&unneeded_id));
-    assert!(
-        engine
-            .fetch_deadlines
-            .iter()
-            .all(|(_, id)| *id != unneeded_id)
-    );
     assert!(engine.fetches.contains_key(&application_id));
 }
 

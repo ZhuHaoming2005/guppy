@@ -1,5 +1,5 @@
 use crate::{
-    FactoryError, GenesisContext, Hash32, NativeProofSpec, NodeId, PayloadSpec, ProtocolFactory,
+    FactoryError, GenesisContext, Hash32, NodeId, PayloadSpec, ProtocolFactory,
     ProtocolVerifierBundle,
 };
 use types::{AbsoluteSchedulerContract, ProtocolConfig, ProtocolSemantics};
@@ -10,7 +10,7 @@ pub type ProtocolFactoryConstructor =
 pub type ProtocolVerifierConstructor =
     fn(GenesisContext) -> Result<Box<dyn ProtocolVerifierBundle>, FactoryError>;
 
-pub type ProtocolCatalogDeriver = fn(&GenesisContext) -> Result<(Hash32, Hash32), FactoryError>;
+pub type ProtocolCatalogDeriver = fn(&GenesisContext) -> Result<Hash32, FactoryError>;
 
 pub type HumanProtocolConfigParser = fn(&str) -> Result<ProtocolConfig, FactoryError>;
 
@@ -31,10 +31,9 @@ pub struct ProtocolRegistration {
     /// Human configuration builds expose it to generic experiment tooling.
     pub experiment_json: Option<&'static str>,
     pub payload_specs: &'static [PayloadSpec],
-    pub native_proof_specs: &'static [NativeProofSpec],
     pub create_factory: Option<ProtocolFactoryConstructor>,
     pub create_verifier: ProtocolVerifierConstructor,
-    pub derive_catalog_hashes: ProtocolCatalogDeriver,
+    pub derive_catalog_hash: ProtocolCatalogDeriver,
     /// Optional human-facing configuration parser. Isolated verifier-only
     /// builds omit it and consume canonical opaque protocol configuration.
     pub parse_human_config: Option<HumanProtocolConfigParser>,

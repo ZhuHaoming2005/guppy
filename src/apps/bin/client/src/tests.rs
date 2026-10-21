@@ -7,9 +7,9 @@ use axum::{
 use client_sdk::domain::{
     self, Balance, BlockHeader, BlockId, BlockValue, ChainId, Committee, ConsensusCriticalLimits,
     ConsensusManifest, ConsensusPosition, ConsensusPositionKind, DecisionEvidence, DecisionValue,
-    DeliveryCore, Epoch, FinalityEvidenceBundle, FinalityReferenceCore, FinalityReferenceKind,
-    GenesisContext, GenesisCore, Hash32, InitialAccount, Member, NodeId, Nonce, ProtocolConfig,
-    ProtocolId, ReceiptMatchCore, ReplicaFinalizedReceipt, TxId, X25519PublicKey,
+    DeliveryCore, Epoch, FinalityEvidenceBundle, FinalityReferenceCore, GenesisContext,
+    GenesisCore, Hash32, InitialAccount, Member, NodeId, Nonce, ProtocolConfig, ProtocolId,
+    ReceiptMatchCore, ReplicaFinalizedReceipt, TxId, X25519PublicKey,
 };
 use client_sdk::{ClientSafetyMode, TrustedGenesis};
 use consensus_guppy::Params;
@@ -30,20 +30,35 @@ use tokio::{
 const TEST_EPOCH: Epoch = Epoch(1);
 
 #[test]
-fn adapter_policy_preserves_matching_groups_and_ambiguous_evidence_rejection() {
-    use client_sdk::{ClientAcceptanceResult, ResolvedReceiptSet};
+fn receipt_policy_tolerates_unreferenced_evidence_and_rejects_conflicting_groups() {
+    use client_sdk::{ClientAcceptanceResult, ClientError, ResolvedReceiptSet};
 
     let fixture = NetworkFixture::new();
     let bundle =
         consensus_registry::create_verifier_bundle(fixture.trust.context().clone()).unwrap();
-    let policy = bundle.client_acceptance_policy();
-    let committee = &fixture.trust.context().committee;
+    let policy = client_sdk::TrustedReceiptPolicy::new(
+        fixture.trust.as_ref().clone(),
+        ClientSafetyMode::Verified,
+        bundle.as_ref(),
+    )
+    .unwrap();
     let (evidence, receipts) = fixture.finalized_receipts();
-    let mut set = ResolvedReceiptSet {
+    let canonical = |mut set: ResolvedReceiptSet| {
+        set.receipts.sort_by_key(|receipt| {
+            (
+                receipt_match_digest(&receipt.match_core).unwrap(),
+                receipt.signer,
+            )
+        });
+        set.decision_evidence_objects
+            .sort_by_key(|evidence| decision_evidence_id(evidence).unwrap());
+        set
+    };
+    let set = ResolvedReceiptSet {
         receipts,
         decision_evidence_objects: vec![evidence.clone()],
     };
-    let accepted = policy.evaluate(committee, &set);
+    let accepted = policy.evaluate_detailed(&set).unwrap().result;
     assert!(matches!(
         accepted,
         ClientAcceptanceResult::Accepted {
@@ -52,34 +67,17 @@ fn adapter_policy_preserves_matching_groups_and_ambiguous_evidence_rejection() {
         }
     ));
 
-    set.receipts.push(set.receipts[0].clone());
-    assert_eq!(policy.evaluate(committee, &set), accepted);
-    set.receipts[1].signature.0[0] ^= 1;
-    assert!(matches!(
-        policy.evaluate(committee, &set),
-        ClientAcceptanceResult::Pending {
-            distinct_valid_signers: 1,
-            required: 2,
-        }
-    ));
-    set.receipts[1].signature.0[0] ^= 1;
-
-    set.decision_evidence_objects.push(evidence.clone());
-    assert!(matches!(
-        policy.evaluate(committee, &set),
-        ClientAcceptanceResult::Rejected { .. }
-    ));
-    set.decision_evidence_objects.pop();
     let mut unreferenced = evidence;
     unreferenced.verified_decision_core.consensus_position.index += 1;
-    let mut invalid_unreferenced = unreferenced.clone();
-    invalid_unreferenced.logical_ancestry_headers[0].chain_id = ChainId([0x55; 32]);
-    set.decision_evidence_objects.extend([
-        unreferenced.clone(),
-        unreferenced,
-        invalid_unreferenced,
-    ]);
-    assert_eq!(policy.evaluate(committee, &set), accepted);
+    let mut with_unreferenced = set.clone();
+    with_unreferenced
+        .decision_evidence_objects
+        .push(unreferenced);
+    let with_unreferenced = canonical(with_unreferenced);
+    assert_eq!(
+        policy.evaluate_detailed(&with_unreferenced).unwrap().result,
+        accepted
+    );
 
     let mut conflicting = set.receipts[..2].to_vec();
     for (receipt, key) in conflicting.iter_mut().zip(&fixture.validator_keys) {
@@ -91,15 +89,16 @@ fn adapter_policy_preserves_matching_groups_and_ambiguous_evidence_rejection() {
         .unwrap();
         receipt.signature = key.sign(digest.as_bytes());
     }
-    set.receipts.extend(conflicting);
+    let mut with_conflict = set;
+    with_conflict.receipts.extend(conflicting);
     assert!(matches!(
-        policy.evaluate(committee, &set),
-        ClientAcceptanceResult::Rejected { .. }
+        policy.evaluate_detailed(&canonical(with_conflict)),
+        Err(ClientError::ConflictingAcceptedReceiptGroups)
     ));
 }
 
 #[test]
-fn sdk_and_bundle_enforce_the_same_trusted_receipt_constraints() {
+fn receipt_policy_rejects_foreign_decision_context_for_each_protocol() {
     use client_sdk::{ClientAcceptanceResult, ResolvedReceiptSet};
 
     for protocol_id in [
@@ -109,7 +108,6 @@ fn sdk_and_bundle_enforce_the_same_trusted_receipt_constraints() {
         let fixture = NetworkFixture::for_protocol(protocol_id);
         let bundle =
             consensus_registry::create_verifier_bundle(fixture.trust.context().clone()).unwrap();
-        let policy = bundle.client_acceptance_policy();
         let sdk = client_sdk::TrustedReceiptPolicy::new(
             fixture.trust.as_ref().clone(),
             ClientSafetyMode::Verified,
@@ -122,17 +120,11 @@ fn sdk_and_bundle_enforce_the_same_trusted_receipt_constraints() {
             receipts,
             decision_evidence_objects: vec![evidence],
         };
-        assert_eq!(
-            sdk.evaluate_detailed_with_verifier(&valid, Some(bundle.as_ref()))
-                .unwrap()
-                .result,
-            policy.evaluate(committee, &valid),
-        );
         assert!(matches!(
-            policy.evaluate(committee, &valid),
+            sdk.evaluate_detailed(&valid).unwrap().result,
             ClientAcceptanceResult::Accepted { .. }
         ));
-        for case in 0..5 {
+        for case in 0..4 {
             let (mut evidence, mut receipts) = fixture.finalized_receipts();
             match case {
                 0 => {
@@ -143,15 +135,13 @@ fn sdk_and_bundle_enforce_the_same_trusted_receipt_constraints() {
                     evidence.verified_decision_core.consensus_position.index = 0;
                 }
                 1 => evidence.verified_decision_core.consensus_position.index += 1,
-                4 => evidence.verified_decision_core.protocol_id = ProtocolId(9),
+                3 => evidence.verified_decision_core.protocol_id = ProtocolId(9),
                 _ => {}
             }
             let evidence_id = decision_evidence_id(&evidence).unwrap();
             let decision = &evidence.verified_decision_core;
             for (receipt, key) in receipts.iter_mut().zip(&fixture.validator_keys) {
                 if case == 2 {
-                    receipt.finality_reference.reference_kind = FinalityReferenceKind::Direct;
-                } else if case == 3 {
                     receipt.match_core.tx_index = 1;
                 }
                 let delivery = &mut receipt.evidence_bundle.delivery_core;
@@ -172,8 +162,8 @@ fn sdk_and_bundle_enforce_the_same_trusted_receipt_constraints() {
                 .unwrap();
                 receipt.signature = key.sign(digest.as_bytes());
                 let signer = &committee.members[usize::try_from(receipt.signer.0 - 1).unwrap()];
-                let common = crypto::validate_replica_receipt_structure(receipt, &evidence, signer);
-                if case == 3 {
+                let common = crypto::validate_replica_receipt(receipt, &evidence, signer);
+                if case == 2 {
                     assert!(common.is_err(), "out-of-range transaction index");
                 } else {
                     common.unwrap();
@@ -183,21 +173,12 @@ fn sdk_and_bundle_enforce_the_same_trusted_receipt_constraints() {
                 receipts,
                 decision_evidence_objects: vec![evidence],
             };
-            let report = sdk
-                .evaluate_detailed_with_verifier(&set, Some(bundle.as_ref()))
-                .unwrap();
+            let report = sdk.evaluate_detailed(&set).unwrap();
             assert_eq!(
                 report.valid_receipts, 0,
                 "protocol {protocol_id:?}, case {case}"
             );
             assert_eq!(report.invalid_receipts, 2);
-            assert!(
-                matches!(
-                    policy.evaluate(committee, &set),
-                    ClientAcceptanceResult::Rejected { .. }
-                ),
-                "case {case}"
-            );
         }
     }
 }
@@ -268,7 +249,6 @@ impl NetworkFixture {
                 fault_bound_f: 1,
                 sleep_bound_s: 0,
                 payload_catalog_hash: Hash32::ZERO,
-                native_proof_catalog_hash: Hash32::ZERO,
                 protocol_config: if protocol_id == consensus_guppy::PROTOCOL_ID {
                     ProtocolConfig::from_params(&Params {
                         delta_ms: 500,
@@ -293,11 +273,9 @@ impl NetworkFixture {
                 },
             },
         };
-        let (payload_catalog_hash, native_proof_catalog_hash) =
-            consensus_registry::derive_genesis_catalog_hashes(&context)
-                .expect("protocol catalog hashes");
-        context.manifest.payload_catalog_hash = payload_catalog_hash;
-        context.manifest.native_proof_catalog_hash = native_proof_catalog_hash;
+        context.manifest.payload_catalog_hash =
+            consensus_registry::derive_genesis_catalog_hash(&context)
+                .expect("protocol catalog hash");
         context.genesis.protocol_manifest_hash =
             protocol_manifest_hash(&context.manifest).expect("protocol manifest hash");
         let trust = Arc::new(TrustedGenesis::new(context).expect("trusted genesis"));
@@ -362,7 +340,6 @@ impl NetworkFixture {
         let evidence = DecisionEvidence {
             verified_decision_core: decision.clone(),
             logical_ancestry_headers: vec![header],
-            native_proof_evidence: None,
         };
         let evidence_id = decision_evidence_id(&evidence).expect("decision evidence ID");
         let decision_identity = decision_identity(&decision).expect("decision identity");
@@ -378,14 +355,12 @@ impl NetworkFixture {
             delivered_value: decision.decision_value,
         };
         let reference = FinalityReferenceCore {
-            reference_kind: FinalityReferenceKind::AdapterOnly,
             consensus_position: position,
             decision_identity,
             delivery_id: delivery_id(&delivery).expect("delivery ID"),
             decision_evidence_id: evidence_id,
             ancestry_path_digest: ancestry_path_digest(&[finalized_block_id])
                 .expect("ancestry digest"),
-            native_proof: None,
         };
         let evidence_bundle = FinalityEvidenceBundle {
             delivery_core: delivery,
@@ -1079,7 +1054,7 @@ async fn transaction_query_isolates_bad_evidence_before_collecting_delayed_recei
     head.block_id.0[0] ^= 1;
     let evidence_bytes = domain::strict_encode(&evidence).expect("canonically encodable evidence");
     let evidence_id = decision_evidence_id(&evidence).expect("recomputed evidence ID");
-    assert!(crypto::validate_decision_evidence_structure(&evidence).is_err());
+    assert!(crypto::validate_decision_evidence(&evidence).is_err());
 
     let identity = fixture.identity_response(3);
     let mut transaction = fixture.transaction_response();
@@ -1124,102 +1099,6 @@ async fn transaction_query_isolates_bad_evidence_before_collecting_delayed_recei
                 .as_str()
                 .is_some_and(|reason| reason.contains("projection"))
     }));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transaction_query_preserves_candidate_preference_before_native_proof_policy() {
-    let fixture = NetworkFixture::new();
-    let (mut evidence, receipts) = fixture.finalized_receipts();
-    let proof_bytes = vec![1];
-    let mut proof_digest =
-        crypto::native_proof_digest(ProtocolId(7), TEST_EPOCH, 1, &proof_bytes).unwrap();
-    // Native-proof failures belong to policy diagnostics, not node_errors.
-    proof_digest.0[0] ^= 1;
-    evidence.native_proof_evidence = Some(domain::NativeProofEvidence {
-        native_proof_kind: 1,
-        native_proof_digest: proof_digest,
-        canonical_proof_bytes: Some(proof_bytes),
-    });
-    assert!(crypto::validate_decision_evidence_structure(&evidence).is_ok());
-    assert!(crypto::validate_decision_evidence(&evidence).is_err());
-    let evidence_id = decision_evidence_id(&evidence).unwrap();
-    let mut preferred = receipts[0].clone();
-    preferred.finality_reference.reference_kind = FinalityReferenceKind::Prefix;
-    preferred.finality_reference.native_proof = Some(domain::NativeProofRef {
-        native_proof_kind: 1,
-        native_proof_digest: proof_digest,
-    });
-    preferred.finality_reference.decision_evidence_id = evidence_id;
-    preferred.evidence_bundle.decision_evidence_id = evidence_id;
-    let signature_digest = receipt_signature_digest(
-        receipt_match_digest(&preferred.match_core).unwrap(),
-        &preferred.finality_reference,
-    )
-    .unwrap();
-    preferred.signature = fixture.validator_keys[0].sign(signature_digest.as_bytes());
-    assert!(
-        crypto::validate_replica_receipt_structure(
-            &preferred,
-            &evidence,
-            &fixture.trust.committee().members[0],
-        )
-        .is_ok()
-    );
-    assert!(borsh::to_vec(&preferred).unwrap() < borsh::to_vec(&receipts[0]).unwrap());
-
-    let identity = fixture.identity_response(1);
-    let mut transaction = fixture.transaction_response();
-    let resolved = &mut transaction["resolved_receipt_set"];
-    let mut preferred_json = resolved["receipts"][0].clone();
-    preferred_json["finality_reference_borsh"] = json!(hex::encode(
-        domain::strict_encode(&preferred.finality_reference).unwrap(),
-    ));
-    preferred_json["evidence_bundle_borsh"] = json!(hex::encode(
-        domain::strict_encode(&preferred.evidence_bundle).unwrap(),
-    ));
-    preferred_json["signature"] = json!(hex::encode(preferred.signature.0));
-    // Arrival order is deliberately opposite to the canonical preference.
-    resolved["receipts"]
-        .as_array_mut()
-        .unwrap()
-        .push(preferred_json);
-    resolved["decision_evidence_objects"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
-            "decision_evidence_id": hex::encode(evidence_id.0),
-            "canonical_borsh": hex::encode(domain::strict_encode(&evidence).unwrap()),
-        }));
-    let router = Router::new()
-        .route("/node", get(move || async move { Json(identity) }))
-        .route(
-            "/transactions/{tx_id}",
-            get(move || async move { Json(transaction) }),
-        );
-    let server = spawn_router(router).await;
-    let client =
-        build_http_client_with_timeouts(Duration::from_millis(100), Duration::from_secs(2))
-            .expect("HTTP client");
-    let query = TransactionQuery {
-        node: vec![server.endpoint.clone()],
-        tx_id: hex::encode(fixture.tx_id.0),
-    };
-    let result = query_transaction(&client, &fixture.trust, ClientSafetyMode::Verified, &query)
-        .await
-        .expect("candidate aggregation");
-    // Guppy forbids the selected candidate's proof. A later base-valid copy
-    // must not silently replace the canonical choice after the policy check.
-    assert_eq!(result["node_errors"], json!([]));
-    assert_eq!(result["acceptance"]["state"], "PENDING");
-    assert_eq!(result["valid_receipts"], 1);
-    assert_eq!(result["invalid_receipts"], 1);
-    assert!(
-        result["native_proofs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|proof| proof["status"] == "INVALID")
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

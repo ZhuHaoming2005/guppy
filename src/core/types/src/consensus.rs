@@ -1,13 +1,10 @@
 use crate::{
-    BlockHeader, BlockId, ChainId, DecisionEvidenceId, DeliveryBatchId, DeliveryId,
-    Ed25519Signature, Epoch, Hash32, MessageId, NodeId, ProtocolId, TxId, ValidationError,
+    BlockHeader, BlockId, ChainId, DecisionEvidenceId, DeliveryId, Ed25519Signature, Epoch, Hash32,
+    MessageId, NodeId, ProtocolId, TxId, ValidationError,
     strict::{Validate, ensure_non_empty},
 };
 use borsh::{BorshDeserialize, BorshSerialize};
 use std::sync::Arc;
-
-/// Encoded `DecisionEvidence` bytes excluding ancestry headers and native proof bytes.
-pub const DECISION_EVIDENCE_NATIVE_PROOF_FIXED_BYTES: u64 = 240;
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, BorshSerialize, BorshDeserialize,
@@ -189,57 +186,14 @@ impl Validate for VerifiedDecisionCore {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct NativeProofRef {
-    pub native_proof_kind: u16,
-    pub native_proof_digest: Hash32,
-}
-
-impl Validate for NativeProofRef {
-    fn validate(&self) -> Result<(), ValidationError> {
-        if self.native_proof_kind == 0 {
-            Err(ValidationError::Zero {
-                field: "native_proof_kind",
-            })
-        } else {
-            Ok(())
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct NativeProofEvidence {
-    pub native_proof_kind: u16,
-    pub native_proof_digest: Hash32,
-    pub canonical_proof_bytes: Option<Vec<u8>>,
-}
-
-impl Validate for NativeProofEvidence {
-    fn validate(&self) -> Result<(), ValidationError> {
-        if self.native_proof_kind == 0 {
-            return Err(ValidationError::Zero {
-                field: "native_proof_kind",
-            });
-        }
-        if let Some(bytes) = &self.canonical_proof_bytes {
-            ensure_non_empty(bytes, "canonical_proof_bytes")?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct DecisionEvidence {
     pub verified_decision_core: VerifiedDecisionCore,
     pub logical_ancestry_headers: Vec<BlockHeader>,
-    pub native_proof_evidence: Option<NativeProofEvidence>,
 }
 
 impl Validate for DecisionEvidence {
     fn validate(&self) -> Result<(), ValidationError> {
         self.verified_decision_core.validate()?;
-        if let Some(proof) = &self.native_proof_evidence {
-            proof.validate()?;
-        }
         match &self.verified_decision_core.decision_value {
             DecisionValue::Noop(_) if self.logical_ancestry_headers.is_empty() => Ok(()),
             DecisionValue::Noop(_) => Err(ValidationError::Invalid {
@@ -396,60 +350,17 @@ impl Validate for DeliveryBatchCore {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct DeliveryBatchEvidence {
-    pub delivery_batch_id: DeliveryBatchId,
-    pub decision_evidence_id: DecisionEvidenceId,
-    pub evidence_bundles: Vec<FinalityEvidenceBundle>,
-}
-
-impl Validate for DeliveryBatchEvidence {
-    fn validate(&self) -> Result<(), ValidationError> {
-        if self.evidence_bundles.is_empty() {
-            return Err(ValidationError::Required {
-                field: "DeliveryBatchEvidence.evidence_bundles",
-            });
-        }
-        for bundle in &self.evidence_bundles {
-            bundle.validate()?;
-            if bundle.decision_evidence_id != self.decision_evidence_id {
-                return Err(ValidationError::ProjectionMismatch {
-                    field: "DeliveryBatchEvidence.decision_evidence_id",
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, BorshSerialize, BorshDeserialize,
-)]
-#[borsh(use_discriminant = true)]
-#[repr(u8)]
-pub enum FinalityReferenceKind {
-    Direct = 1,
-    Prefix = 2,
-    AdapterOnly = 3,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct FinalityReferenceCore {
-    pub reference_kind: FinalityReferenceKind,
     pub consensus_position: ConsensusPosition,
     pub decision_identity: Hash32,
     pub delivery_id: DeliveryId,
     pub decision_evidence_id: DecisionEvidenceId,
     pub ancestry_path_digest: Hash32,
-    pub native_proof: Option<NativeProofRef>,
 }
 
 impl Validate for FinalityReferenceCore {
     fn validate(&self) -> Result<(), ValidationError> {
-        self.consensus_position.validate()?;
-        if let Some(proof) = &self.native_proof {
-            proof.validate()?;
-        }
-        Ok(())
+        self.consensus_position.validate()
     }
 }
 
@@ -561,25 +472,6 @@ impl Validate for PayloadDescriptor {
             });
         }
         Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct NativeProofDescriptor {
-    pub native_proof_kind: u16,
-    pub max_proof_bytes: u32,
-    pub max_nesting: u16,
-}
-
-impl Validate for NativeProofDescriptor {
-    fn validate(&self) -> Result<(), ValidationError> {
-        if self.native_proof_kind == 0 || self.max_proof_bytes == 0 || self.max_nesting == 0 {
-            Err(ValidationError::Zero {
-                field: "NativeProofDescriptor fields",
-            })
-        } else {
-            Ok(())
-        }
     }
 }
 

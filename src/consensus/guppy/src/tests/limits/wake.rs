@@ -155,10 +155,7 @@ fn unavailable_validation_releases_timed_drain_without_losing_its_authorization(
 fn resume(engine: &mut dyn ConsensusEngine, now: u64) {
     apply(
         engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 2,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 2 },
         now,
     );
 }
@@ -216,10 +213,7 @@ fn ready_wake() -> (
     validate(&mut *engine, &received, &a.value, 1403);
     apply(
         &mut *engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 1,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 1 },
         1450,
     );
     for member in [3_u8, 4] {
@@ -471,10 +465,7 @@ fn wake_readiness_waits_for_odd_entry_ingress_and_validations() {
     assert!(engine.status().recovery_complete);
     apply(
         &mut *engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 1,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 1 },
         1050,
     );
     assert!(!engine.status().recovery_complete);

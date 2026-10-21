@@ -202,7 +202,6 @@ fn project_human_genesis(input: HumanGenesis) -> Result<HumanGenesisProjection> 
         fault_bound_f: input.manifest.fault_bound_f,
         sleep_bound_s: input.manifest.sleep_bound_s,
         payload_catalog_hash: Hash32::ZERO,
-        native_proof_catalog_hash: Hash32::ZERO,
         protocol_config,
     };
     let limits = project_limits(&input.consensus_critical_limits)?;
@@ -226,16 +225,14 @@ fn project_human_genesis(input: HumanGenesis) -> Result<HumanGenesisProjection> 
     Ok(HumanGenesisProjection { context })
 }
 
-/// Installs registry-derived descriptor hashes, recomputes the manifest and
+/// Installs the registry-derived descriptor hash, recomputes the manifest and
 /// genesis hashes, validates the complete cross-object contract, and emits the
 /// unique canonical Borsh bundle.
 pub fn finalize_human_genesis(
     mut projection: HumanGenesisProjection,
     payload_catalog_hash: Hash32,
-    native_proof_catalog_hash: Hash32,
 ) -> Result<CanonicalGenesisBundle> {
     projection.context.manifest.payload_catalog_hash = payload_catalog_hash;
-    projection.context.manifest.native_proof_catalog_hash = native_proof_catalog_hash;
     projection.context.genesis.protocol_manifest_hash =
         protocol_manifest_hash(&projection.context.manifest)
             .context("derive finalized protocol manifest hash")?;

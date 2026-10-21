@@ -2,17 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-use ::crypto::ValidatedDecisionEvidenceStructure;
+use ::crypto::ValidatedDecisionEvidence;
 pub use ::crypto::{
-    CryptoError, decision_evidence_id, native_proof_digest, receipt_match_digest,
-    validate_decision_evidence, validate_decision_evidence_structure, validate_genesis_context,
-    validate_replica_receipt, validate_replica_receipt_structure,
+    CryptoError, decision_evidence_id, receipt_match_digest, validate_decision_evidence,
+    validate_genesis_context, validate_replica_receipt,
 };
-use consensus_api::ClientAcceptancePolicy;
-pub use consensus_api::{ClientAcceptanceResult, ProtocolVerifierBundle};
+pub use consensus_api::ProtocolVerifierBundle;
 pub use types::{
-    ClientNativeProofPolicy, Committee, DecisionEvidence, DecisionEvidenceId, GenesisContext,
-    Hash32, Member, NodeId, ProtocolSemantics, ReplicaFinalizedReceipt, ResolvedReceiptSet,
+    Committee, DecisionEvidence, DecisionEvidenceId, GenesisContext, Hash32, Member, NodeId,
+    ProtocolSemantics, ReplicaFinalizedReceipt, ResolvedReceiptSet,
 };
 
 /// Client-facing canonical domain types. Re-exporting them keeps the CLI's

@@ -7,22 +7,6 @@ use super::{
 };
 
 impl LedgerHandle {
-    pub(crate) fn try_load_public_protocol_object(
-        &self,
-        object_id: types::Hash32,
-        max_response_bytes: usize,
-    ) -> Result<LedgerTicket<LedgerReadResponse<Option<Vec<u8>>>>, LedgerSubmitError> {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.try_enqueue_read(
-            ReadCommand::PublicProtocolObject {
-                object_id,
-                max_response_bytes,
-                reply,
-            },
-            receiver,
-        )
-    }
-
     /// Allows an already waiting store operation to finish with its contention
     /// error during permanent shutdown. Sleep and host rebuild must not use this.
     pub(crate) fn stop_storage_retries(&self) {
@@ -118,19 +102,15 @@ impl LedgerHandle {
     ///
     /// # Errors
     /// Returns a bounded-queue error.
-    pub fn try_load_block_ancestry(
+    pub fn try_load_sync_block(
         &self,
-        head_block_id: BlockId,
-        stop_block_id_exclusive: Option<BlockId>,
-        max_blocks: usize,
+        block_id: BlockId,
         max_response_bytes: usize,
-    ) -> Result<LedgerTicket<LedgerReadResponse<Vec<StoredBlock>>>, LedgerSubmitError> {
+    ) -> Result<LedgerTicket<LedgerReadResponse<Option<StoredBlock>>>, LedgerSubmitError> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.try_enqueue_read(
-            ReadCommand::BlockAncestry {
-                head_block_id,
-                stop_block_id_exclusive,
-                max_blocks,
+            ReadCommand::SyncBlock {
+                block_id,
                 max_response_bytes,
                 reply,
             },

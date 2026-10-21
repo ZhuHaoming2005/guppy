@@ -5,13 +5,12 @@ use std::io::{self, BufWriter, Write};
 use types::{
     ActionId, Address32, AuthorityOperationId, AuthorityOperationKind, BlockHeader, BlockId,
     BootId, Committee, ConsensusCriticalLimits, ConsensusManifest, DecisionEvidence,
-    DecisionEvidenceId, DeliveryBatchCore, DeliveryBatchEvidence, DeliveryBatchId, DeliveryCore,
-    DeliveryId, Ed25519PublicKey, Epoch, ExecutionResultCore, FinalityEvidenceBundle,
-    FinalityEvidenceId, FinalityReferenceCore, GenesisBlockCore, GenesisCore, HandshakeCore,
-    HandshakeStep, Hash32, MessageId, NativeProofDescriptor, NodeId, PayloadDescriptor, ProtocolId,
-    ProtocolMessageCore, ProtocolObjectId, ReceiptMatchCore, SessionId, SignedTransfer, SnapshotId,
-    SyncManifestCore, SyncObjectSelector, SyncRequestId, SyncSessionId, TimerToken, TxId,
-    UnsignedTransfer, Validate, ValidationError, VerifiedDecisionCore, WorkRequestId,
+    DecisionEvidenceId, DeliveryBatchCore, DeliveryBatchId, DeliveryCore, DeliveryId,
+    Ed25519PublicKey, ExecutionResultCore, FinalityReferenceCore, GenesisBlockCore, GenesisCore,
+    HandshakeCore, HandshakeStep, Hash32, MessageId, NodeId, PayloadDescriptor,
+    ProtocolMessageCore, ReceiptMatchCore, SessionId, SignedTransfer, SyncManifestCore,
+    SyncObjectSelector, SyncRequestId, SyncSessionId, TimerToken, TxId, UnsignedTransfer, Validate,
+    ValidationError, VerifiedDecisionCore, WorkRequestId,
 };
 
 pub const HASH_PREFIX: &[u8; 6] = b"GUPPY\0";
@@ -144,11 +143,6 @@ pub fn payload_catalog_hash(catalog: &[PayloadDescriptor]) -> Result<Hash32, Cry
     hash_borsh("protocol/payload-catalog", &catalog)
 }
 
-pub fn native_proof_catalog_hash(catalog: &[NativeProofDescriptor]) -> Result<Hash32, CryptoError> {
-    ensure_catalog_order(catalog, |entry| entry.native_proof_kind)?;
-    hash_borsh("protocol/native-proof-catalog", &catalog)
-}
-
 fn ensure_catalog_order<T>(catalog: &[T], key: impl Fn(&T) -> u16) -> Result<(), CryptoError> {
     if catalog.windows(2).all(|pair| key(&pair[0]) < key(&pair[1])) {
         Ok(())
@@ -257,25 +251,6 @@ pub fn decision_identity(decision: &VerifiedDecisionCore) -> Result<Hash32, Cryp
     hash_borsh("consensus/decision", decision)
 }
 
-pub fn native_proof_digest(
-    protocol_id: ProtocolId,
-    epoch: Epoch,
-    native_proof_kind: u16,
-    canonical_proof_bytes: &[u8],
-) -> Result<Hash32, CryptoError> {
-    if native_proof_kind == 0 || canonical_proof_bytes.is_empty() {
-        return Err(ValidationError::Invalid {
-            field: "native proof",
-            reason: "kind and bytes must be non-zero/non-empty",
-        }
-        .into());
-    }
-    hash_borsh(
-        "consensus/native-proof",
-        &(protocol_id, epoch, native_proof_kind, canonical_proof_bytes),
-    )
-}
-
 pub fn receipt_match_digest(core: &ReceiptMatchCore) -> Result<Hash32, CryptoError> {
     core.validate()?;
     hash_borsh("client/receipt-match", core)
@@ -301,11 +276,6 @@ pub fn delivery_batch_id(core: &DeliveryBatchCore) -> Result<DeliveryBatchId, Cr
     ))
 }
 
-pub fn delivery_batch_evidence_id(evidence: &DeliveryBatchEvidence) -> Result<Hash32, CryptoError> {
-    evidence.validate()?;
-    hash_borsh("ledger/delivery-batch-evidence", evidence)
-}
-
 pub fn ancestry_path_digest(block_ids: &[BlockId]) -> Result<Hash32, CryptoError> {
     if block_ids.is_empty() {
         return Err(ValidationError::Required {
@@ -325,15 +295,6 @@ pub fn decision_evidence_id(
     ))
 }
 
-pub fn finality_evidence_id(
-    evidence: &FinalityEvidenceBundle,
-) -> Result<FinalityEvidenceId, CryptoError> {
-    evidence.validate()?;
-    Ok(FinalityEvidenceId(
-        hash_borsh("client/finality-evidence", evidence)?.0,
-    ))
-}
-
 pub fn sync_object_hash(object_bytes: &[u8]) -> Result<Hash32, CryptoError> {
     domain_hash("sync/object", object_bytes)
 }
@@ -349,38 +310,6 @@ pub fn sync_chunk_hash(
 pub fn sync_manifest_id(manifest: &SyncManifestCore) -> Result<Hash32, CryptoError> {
     manifest.validate()?;
     hash_borsh("sync/manifest", manifest)
-}
-
-/// Commits the snapshot anchor, state root, total count and complete page chain.
-pub fn execution_snapshot_manifest_id(
-    snapshot: &types::ExecutionSnapshotManifest,
-) -> Result<SnapshotId, CryptoError> {
-    snapshot.validate()?;
-    Ok(SnapshotId(
-        hash_borsh("sync/execution-manifest", snapshot)?.0,
-    ))
-}
-
-pub fn protocol_object_id(
-    protocol_id: ProtocolId,
-    epoch: Epoch,
-    object_kind: u16,
-    canonical_object_bytes: &[u8],
-) -> Result<ProtocolObjectId, CryptoError> {
-    if object_kind == 0 || canonical_object_bytes.is_empty() {
-        return Err(ValidationError::Invalid {
-            field: "protocol object",
-            reason: "kind and bytes must be present",
-        }
-        .into());
-    }
-    Ok(ProtocolObjectId(
-        hash_borsh(
-            "consensus/protocol-object",
-            &(protocol_id, epoch, object_kind, canonical_object_bytes),
-        )?
-        .0,
-    ))
 }
 
 pub fn sync_request_id(

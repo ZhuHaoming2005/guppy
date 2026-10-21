@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime::work::local_work_loop;
-use consensus_api::{EngineActionIntent, StableDelta};
+use consensus_api::EngineActionIntent;
 use execution::build_block_from_verified_with_pool;
 use types::{CanonicalActionBody, LocalWorkBody, WorkClass, WorkSubject};
 
@@ -128,7 +128,6 @@ impl ConsensusEngine for ValidationProbe {
             _ => Vec::new(),
         };
         Ok(EngineTransition {
-            stable_delta: StableDelta::empty(),
             content_attachments: Vec::new(),
             action_intents,
         })
@@ -512,7 +511,7 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
     for mode in [NodeRunMode::Default, test_mode()] {
         let (_directory, coordinator) = coordinator_in_mode(&genesis, mode);
         let parent = ParentState {
-            block_id: coordinator.genesis_block_id,
+            block_id: genesis_block_id(&genesis),
             height: 0,
             state: StateSnapshot::from_accounts(&genesis.genesis.initial_accounts).unwrap(),
         };
@@ -582,7 +581,6 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
         };
         let identity = crypto::decision_identity(&decision).unwrap();
         let intent = types::DeliveryIntent {
-            protocol_objects: Vec::new(),
             logical_deliveries: chain
                 .iter()
                 .map(|block| types::DeliveryCore {
@@ -600,7 +598,6 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
             decision_evidence: types::DecisionEvidence {
                 verified_decision_core: decision,
                 logical_ancestry_headers: chain.iter().map(|b| b.block().header.clone()).collect(),
-                native_proof_evidence: None,
             },
         };
         let prepared = coordinator
@@ -651,12 +648,10 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
         );
         assert_eq!(coordinator.snapshot().await.unwrap().cursor, confirmed);
         let mut held_reads = Vec::new();
-        while let Ok(ticket) = coordinator.ledger.try_load_block_ancestry(
-            chain[2].block_id(),
-            None,
-            1,
-            coordinator.peer_max_canonical_bytes,
-        ) {
+        while let Ok(ticket) = coordinator
+            .ledger
+            .try_load_sync_block(chain[2].block_id(), coordinator.peer_max_canonical_bytes)
+        {
             held_reads.push(ticket.wait_async().await.unwrap().unwrap());
         }
         assert!(!held_reads.is_empty());
@@ -678,16 +673,14 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
         let synced = coordinator
             .cached_sync_blocks(
                 STARTUP_GENERATION,
-                SyncObjectSelector::BlockAncestry {
-                    head_block_id: chain[2].block_id(),
-                    stop_block_id_exclusive: Some(coordinator.genesis_block_id),
-                    max_blocks: 3,
+                SyncObjectSelector::Block {
+                    block_id: chain[2].block_id(),
                 },
             )
             .await
             .unwrap();
-        assert_eq!(synced.len(), 3);
-        assert_eq!(synced[2].canonical_bytes, chain[0].canonical_block_bytes());
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].canonical_bytes, chain[2].canonical_block_bytes());
         let ledger = coordinator.recent_chain(3, 3).await.unwrap();
         let accounts = load_accounts(&coordinator, &genesis).await;
         assert_eq!(
@@ -722,7 +715,7 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
 
         // Finalization releases body bytes. Ledger replay keeps the historical parent exact.
         for (parent, height) in [
-            (coordinator.genesis_block_id, 1),
+            (genesis_block_id(&genesis), 1),
             (chain[0].block_id(), 2),
             (chain[1].block_id(), 3),
         ] {
@@ -769,7 +762,7 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
                 .build_proposal(
                     None,
                     STARTUP_GENERATION + 1,
-                    coordinator.genesis_block_id,
+                    genesis_block_id(&genesis),
                     1,
                     1,
                     1_000_000
@@ -840,7 +833,7 @@ async fn prepared_sidecar_cache_checks_generation_parent_and_retained_budget() {
             .is_none()
     );
     let parent = ParentState {
-        block_id: coordinator.genesis_block_id,
+        block_id: genesis_block_id(&genesis),
         height: 0,
         state: StateSnapshot::from_accounts(&genesis.genesis.initial_accounts).unwrap(),
     };
@@ -1235,119 +1228,6 @@ fn different_sidecar_bytes_with_one_block_id_are_prepared_within_worker_bounds()
 }
 
 #[tokio::test]
-async fn cached_sync_ancestry_excludes_the_stop_even_when_it_is_the_head() {
-    let genesis = retained_genesis();
-    let (_directory, coordinator) = coordinator_for(&genesis);
-    let chain = empty_chain(&genesis, 3);
-    let head = chain[2].block_id();
-    let selector = SyncObjectSelector::BlockAncestry {
-        head_block_id: head,
-        stop_block_id_exclusive: Some(coordinator.genesis_block_id),
-        max_blocks: 3,
-    };
-    coordinator
-        .import_block_content(
-            STARTUP_GENERATION,
-            selector,
-            chain.iter().rev().map(object).collect(),
-        )
-        .await
-        .unwrap();
-    for executed in [false, true] {
-        if executed {
-            for block in &chain {
-                let imported = coordinator
-                    .import_peer_sync(
-                        None,
-                        STARTUP_GENERATION,
-                        SyncObjectSelector::Block {
-                            block_id: block.block_id(),
-                        },
-                        vec![object(block)],
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(imported.execution.unwrap().block_id(), block.block_id());
-            }
-        }
-        for (stop, limit, expected) in [
-            (Some(head), 3, vec![]),
-            (Some(chain[1].block_id()), 3, vec![head]),
-            (
-                Some(coordinator.genesis_block_id),
-                2,
-                vec![head, chain[1].block_id()],
-            ),
-            (
-                None,
-                3,
-                chain.iter().rev().map(ExecutedBlock::block_id).collect(),
-            ),
-        ] {
-            let objects = coordinator
-                .cached_sync_blocks(
-                    STARTUP_GENERATION,
-                    SyncObjectSelector::BlockAncestry {
-                        head_block_id: head,
-                        stop_block_id_exclusive: stop,
-                        max_blocks: limit,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                objects
-                    .iter()
-                    .map(|object| BlockId(object.object_ref.object_id.0))
-                    .collect::<Vec<_>>(),
-                expected,
-            );
-        }
-        let selector = SyncObjectSelector::BlockAncestry {
-            head_block_id: head,
-            stop_block_id_exclusive: Some(coordinator.genesis_block_id),
-            max_blocks: u32::MAX,
-        };
-        let bytes = chain
-            .iter()
-            .map(|block| block.canonical_block_bytes().len())
-            .sum();
-        let mut bounded = coordinator.clone();
-        bounded.peer_max_canonical_bytes = bytes;
-        assert_eq!(
-            bounded
-                .cached_sync_blocks(STARTUP_GENERATION, selector.clone())
-                .await
-                .unwrap()
-                .len(),
-            3
-        );
-        bounded.peer_max_canonical_bytes -= 1;
-        assert_eq!(
-            bounded
-                .cached_sync_blocks(STARTUP_GENERATION, selector.clone())
-                .await
-                .unwrap(),
-            [] as [consensus_api::AvailableObject; 0]
-        );
-        bounded.peer_max_canonical_bytes = bytes;
-        bounded.peer_max_object_bytes = chain[2].canonical_block_bytes().len() - 1;
-        assert!(
-            bounded
-                .cached_sync_blocks(STARTUP_GENERATION, selector.clone())
-                .await
-                .is_err()
-        );
-        assert!(
-            coordinator
-                .cached_sync_blocks(STARTUP_GENERATION + 1, selector)
-                .await
-                .is_err()
-        );
-    }
-}
-
-#[tokio::test]
 async fn shutdown_completes_before_a_busy_or_timed_out_snapshot_query() {
     let genesis = Arc::new(retained_genesis());
     let (_directory, coordinator) = coordinator_for(&genesis);
@@ -1456,7 +1336,6 @@ async fn sleeping_retained_engine_worker_failure_is_fatal() {
         events: Arc::new(Mutex::new(Vec::new())),
     }));
     let failure = ConsensusFailureContext {
-        preserves_engine_on_sleep: true,
         lifecycle_active: Arc::new(Mutex::new(true)),
         failed: Arc::new(AtomicBool::new(false)),
         fatal: Arc::new(RuntimeFailure::new()),
@@ -1495,7 +1374,7 @@ async fn revoked_validation_cancels_its_network_wait_and_releases_the_only_worke
         .unwrap();
     let missing = BlockValue {
         block_id: BlockId([0xe1; 32]),
-        parent_block_id: coordinator.genesis_block_id,
+        parent_block_id: genesis_block_id(&peer.genesis),
         height: 1,
     };
     let engine = ValidationProbe::new(vec![missing.clone(), block_value(&block)]);
@@ -1572,9 +1451,8 @@ fn retained_genesis() -> GenesisContext {
         .genesis
         .consensus_critical_limits
         .max_recovery_manifest_entries = 32;
-    let (payloads, proofs) = consensus_registry::derive_genesis_catalog_hashes(&genesis).unwrap();
+    let payloads = consensus_registry::derive_genesis_catalog_hash(&genesis).unwrap();
     genesis.manifest.payload_catalog_hash = payloads;
-    genesis.manifest.native_proof_catalog_hash = proofs;
     genesis.genesis.protocol_manifest_hash =
         crypto::protocol_manifest_hash(&genesis.manifest).unwrap();
     genesis
@@ -1597,12 +1475,6 @@ async fn known_send_completes_with_full_ack_window_and_blocked_full_queue() {
         }
         fn codec(&self) -> &dyn consensus_api::ProtocolCodec {
             &crate::peers::tests::RELAY_CODEC
-        }
-        fn finality_verifier(&self) -> &dyn consensus_api::FinalityVerifier {
-            self.0.finality_verifier()
-        }
-        fn client_acceptance_policy(&self) -> &dyn consensus_api::ClientAcceptancePolicy {
-            self.0.client_acceptance_policy()
         }
     }
     impl ProtocolFactory for RelayFactory {
@@ -1852,85 +1724,10 @@ async fn known_send_completes_with_full_ack_window_and_blocked_full_queue() {
     running.task.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn unsupported_snapshot_requests_preserve_the_finalized_cursor() {
-    let genesis = retained_genesis();
-    let (_directory, coordinator) = coordinator_for(&genesis);
-    let before = coordinator.snapshot().await.unwrap().cursor;
-    let selector = SyncObjectSelector::ExecutionSnapshot {
-        anchor_block_id: before.head.block_id,
-        height: before.head.height,
-        state_root: before.head.state_root,
-    };
-    assert!(
-        coordinator
-            .resolve_sync(STARTUP_GENERATION, selector.clone())
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported")
-    );
-    assert!(
-        coordinator
-            .import_peer_sync(None, STARTUP_GENERATION, selector, Vec::new())
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported")
-    );
-    let refs = vec![ActionObjectRef {
-        object_kind: ActionObjectKind::ExecutionSnapshot,
-        object_id: Hash32([9; 32]),
-    }]
-    .into();
-    assert!(
-        coordinator
-            .acquire_content(STARTUP_GENERATION, Arc::from([]), refs)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported")
-    );
-    assert_eq!(coordinator.snapshot().await.unwrap().cursor, before);
-}
-
-#[test]
-fn unsupported_private_projection_cannot_initialize_a_ledger() {
-    let genesis = retained_genesis();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("ledger.sqlite3");
-    drop(Store::open(StoreMode::default_at(&path)).unwrap());
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    connection
-        .execute("INSERT INTO protocol_state VALUES(x'01', x'02')", [])
-        .unwrap();
-    drop(connection);
-    let error = spawn_coordinator_with_fatal(
-        NodeId(1),
-        NodeRunMode::Default,
-        &genesis,
-        crypto::genesis_hash(&genesis.genesis).unwrap(),
-        directory.path(),
-        &test_resources(),
-        Arc::new(RuntimeFailure::new()),
-        #[cfg(feature = "benchmark")]
-        Arc::new(PerformanceMetrics::default()),
-        consensus_registry::create_verifier_bundle(genesis.clone())
-            .unwrap()
-            .into(),
-    )
-    .err()
-    .expect("private projection is unsupported");
-    assert!(error.to_string().contains("unsupported"));
-    let store = Store::open(StoreMode::default_at(&path)).unwrap();
-    assert_eq!(store.load_finalized_cursor().unwrap(), None);
-    assert_eq!(store.load_account_page(None, 2048).unwrap(), []);
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(
-        connection
-            .query_row("SELECT value FROM protocol_state", [], |row| row
-                .get::<_, Vec<u8>>(0))
-            .unwrap(),
-        [2]
-    );
+fn genesis_block_id(genesis: &GenesisContext) -> types::BlockId {
+    crypto::genesis_block_id(&types::GenesisBlockCore {
+        genesis_hash: crypto::genesis_hash(&genesis.genesis).unwrap(),
+        initial_state_root: genesis.genesis.initial_state_root,
+    })
+    .unwrap()
 }

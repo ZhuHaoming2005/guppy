@@ -84,7 +84,6 @@ impl CoordinatorHandle {
             delivered_slots,
             finalized_parent,
             blocks,
-            protocol_objects: archive_objects,
         } = plan;
         let has_blocks = !blocks.is_empty();
         let mut parent = finalized_parent;
@@ -140,27 +139,7 @@ impl CoordinatorHandle {
                 height: parent.height,
                 transaction_count: executed.block().header.tx_count,
             });
-            let mut protocol_objects = Vec::new();
-            if let Some(store::FinalityRecord::Inline(bytes)) = &certificate {
-                let record =
-                    super::super::BlockFinalityRecord::decode(bytes).map_err(anyhow::Error::msg)?;
-                protocol_objects = self
-                    .protocol_bundle
-                    .codec()
-                    .extract_delivery_objects(&record.decision_evidence, &archive_objects)?;
-                for object in &protocol_objects {
-                    ensure!(
-                        object.object_kind == types::ActionObjectKind::ProtocolObject,
-                        "delivery projected a non-protocol object"
-                    );
-                    ensure!(
-                        object.canonical_bytes.len() <= self.peer_max_object_bytes,
-                        "delivery protocol object exceeds the object bound"
-                    );
-                }
-            }
-            let commit = store::CommitBatch::from_executed(expected_parent, executed, certificate)
-                .with_protocol_objects(protocol_objects);
+            let commit = store::CommitBatch::from_executed(expected_parent, executed, certificate);
             expected_parent = commit.head();
             store_blocks.push(commit);
         }

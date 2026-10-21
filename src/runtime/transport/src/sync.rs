@@ -10,13 +10,9 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use consensus_api::AvailableObject;
-use crypto::{
-    decision_evidence_id, delivery_batch_evidence_id, delivery_batch_id, finality_evidence_id,
-    sync_chunk_hash, sync_manifest_id, sync_object_hash,
-};
+use crypto::{sync_chunk_hash, sync_manifest_id, sync_object_hash};
 use types::{
-    ActionObjectKind, ActionObjectRef, ConsensusCriticalLimits, DecisionEvidence,
-    DeliveryBatchCore, DeliveryBatchEvidence, FinalityEvidenceBundle, Hash32, NodeId, SyncChunk,
+    ActionObjectKind, ActionObjectRef, ConsensusCriticalLimits, Hash32, NodeId, SyncChunk,
     SyncManifestCore, SyncManifestObjectKind, SyncObjectManifestEntry, SyncObjectSelector,
     SyncRequestCore, Validate,
 };
@@ -144,7 +140,7 @@ impl SyncResponsePlan {
         limits: &ConsensusCriticalLimits,
     ) -> Result<Self> {
         request.validate()?;
-        validate_projection(request, &objects, ProjectionTrust::LocalSource)?;
+        validate_projection(request, &objects)?;
         ensure!(limits.max_sync_chunk_bytes > 0, "zero sync chunk limit");
         let mut seen = BTreeSet::new();
         let mut entries = Vec::with_capacity(objects.len());
@@ -155,7 +151,7 @@ impl SyncResponsePlan {
                 seen.insert(object.object_ref.object_id),
                 "duplicate sync object ID"
             );
-            let object_kind = manifest_kind(object.object_ref.object_kind)?;
+            let object_kind = manifest_kind(object.object_ref.object_kind);
             let total_bytes = u64::try_from(object.canonical_bytes.len())?;
             ensure!(total_bytes > 0, "empty sync object");
             session_bytes = session_bytes
@@ -499,7 +495,7 @@ impl SyncReassembler {
             .into_iter()
             .map(|object| reassemble_object(&self.manifest.selector, object))
             .collect::<Result<Vec<_>>>()?;
-        validate_projection(request, &objects, ProjectionTrust::UntrustedRemote)?;
+        validate_projection(request, &objects)?;
         Ok(ReassembledSync {
             scope: self.manifest.scope,
             manifest_id: self.manifest_id,
@@ -542,54 +538,31 @@ pub struct ReassembledSync {
     _byte_lease: SyncByteLease,
 }
 
-fn manifest_kind(kind: ActionObjectKind) -> Result<SyncManifestObjectKind> {
-    Ok(match kind {
+const fn manifest_kind(kind: ActionObjectKind) -> SyncManifestObjectKind {
+    match kind {
         ActionObjectKind::RegularBlock => SyncManifestObjectKind::Block,
         ActionObjectKind::ProtocolObject => SyncManifestObjectKind::ProtocolObject,
-        ActionObjectKind::DecisionEvidence
-        | ActionObjectKind::FinalityEvidence
-        | ActionObjectKind::DeliveryBatchCore
-        | ActionObjectKind::DeliveryBatchEvidence => SyncManifestObjectKind::ContentObject,
-        ActionObjectKind::ExecutionSnapshot | ActionObjectKind::ExecutionSnapshotPage => {
-            bail!("execution snapshots are unsupported")
-        }
-        ActionObjectKind::GenesisBlock => bail!("genesis block is not a sync manifest object"),
-    })
+    }
 }
 
 fn object_ref(
     selector: &SyncObjectSelector,
     entry: &SyncObjectManifestEntry,
 ) -> Result<ActionObjectRef> {
-    let object_kind = match selector {
-        SyncObjectSelector::Block { .. } | SyncObjectSelector::BlockAncestry { .. } => {
-            ensure!(
-                entry.object_kind == SyncManifestObjectKind::Block,
-                "non-block ancestry entry"
-            );
-            ActionObjectKind::RegularBlock
-        }
-        SyncObjectSelector::ExecutionSnapshot { .. } => {
-            bail!("execution snapshots are unsupported")
-        }
-        SyncObjectSelector::ProtocolObject { .. } => {
-            ensure!(
-                entry.object_kind == SyncManifestObjectKind::ProtocolObject,
-                "non-protocol entry"
-            );
-            ActionObjectKind::ProtocolObject
-        }
-        SyncObjectSelector::ContentObject {
-            content_object_kind,
-            ..
-        } => {
-            ensure!(
-                entry.object_kind == SyncManifestObjectKind::ContentObject,
-                "non-content entry"
-            );
-            content_action_kind(*content_object_kind)?
-        }
+    let (manifest_kind, object_kind) = match selector {
+        SyncObjectSelector::Block { .. } => (
+            SyncManifestObjectKind::Block,
+            ActionObjectKind::RegularBlock,
+        ),
+        SyncObjectSelector::ProtocolObject { .. } => (
+            SyncManifestObjectKind::ProtocolObject,
+            ActionObjectKind::ProtocolObject,
+        ),
     };
+    ensure!(
+        entry.object_kind == manifest_kind,
+        "manifest entry kind differs from its selector"
+    );
     Ok(ActionObjectRef {
         object_kind,
         object_id: entry.object_id,
@@ -597,179 +570,44 @@ fn object_ref(
 }
 
 fn validate_manifest_shape(manifest: &SyncManifestCore) -> Result<()> {
-    match &manifest.selector {
+    let [entry] = manifest.entries.as_slice() else {
+        bail!("SYNC manifest cardinality")
+    };
+    let (kind, object_id) = match &manifest.selector {
         SyncObjectSelector::Block { block_id } => {
-            let [entry] = manifest.entries.as_slice() else {
-                bail!("BLOCK manifest cardinality")
-            };
-            ensure!(
-                entry.object_kind == SyncManifestObjectKind::Block
-                    && entry.object_id == Hash32(block_id.0),
-                "BLOCK manifest projection mismatch"
-            );
-        }
-        SyncObjectSelector::BlockAncestry {
-            head_block_id,
-            max_blocks,
-            ..
-        } => ensure!(
-            !manifest.entries.is_empty()
-                && manifest.entries.len() <= *max_blocks as usize
-                && manifest.entries[0].object_id == Hash32(head_block_id.0)
-                && manifest
-                    .entries
-                    .iter()
-                    .all(|entry| entry.object_kind == SyncManifestObjectKind::Block),
-            "BLOCK_ANCESTRY manifest projection mismatch"
-        ),
-        SyncObjectSelector::ExecutionSnapshot { .. } => {
-            bail!("execution snapshots are unsupported")
+            (SyncManifestObjectKind::Block, Hash32(block_id.0))
         }
         SyncObjectSelector::ProtocolObject { object_id, .. } => {
-            let [entry] = manifest.entries.as_slice() else {
-                bail!("PROTOCOL manifest cardinality")
-            };
-            ensure!(
-                entry.object_kind == SyncManifestObjectKind::ProtocolObject
-                    && entry.object_id == *object_id,
-                "protocol manifest projection mismatch"
-            );
+            (SyncManifestObjectKind::ProtocolObject, *object_id)
         }
-        SyncObjectSelector::ContentObject {
-            object_id,
-            content_object_kind,
-        } => {
-            content_action_kind(*content_object_kind)?;
-            let [entry] = manifest.entries.as_slice() else {
-                bail!("CONTENT manifest cardinality")
-            };
-            ensure!(
-                entry.object_kind == SyncManifestObjectKind::ContentObject
-                    && entry.object_id == *object_id,
-                "content manifest projection mismatch"
-            );
-        }
-    }
+    };
+    ensure!(
+        entry.object_kind == kind && entry.object_id == object_id,
+        "SYNC manifest projection mismatch"
+    );
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum ProjectionTrust {
-    // Runtime-owned source objects need only framing/selector correlation.
-    LocalSource,
-    // Peer protocol/content objects enter a cache directly and are therefore
-    // checked here. Blocks are checked once by runtime import.
-    UntrustedRemote,
-}
-
-fn validate_projection(
-    request: &SyncRequestCore,
-    objects: &[AvailableObject],
-    trust: ProjectionTrust,
-) -> Result<()> {
-    ensure!(!objects.is_empty(), "sync source is unavailable");
-    match &request.selector {
+fn validate_projection(request: &SyncRequestCore, objects: &[AvailableObject]) -> Result<()> {
+    let [object] = objects else {
+        bail!("SYNC response cardinality")
+    };
+    // Protocol-object identity is defined by ProtocolCodec. The runtime import
+    // boundary checks it before admitting bytes to its content cache; blocks
+    // are checked once by runtime import.
+    let (kind, object_id) = match &request.selector {
         SyncObjectSelector::Block { block_id } => {
-            let [object] = objects else {
-                bail!("BLOCK response cardinality")
-            };
-            ensure!(
-                object.object_ref.object_kind == ActionObjectKind::RegularBlock
-                    && object.object_ref.object_id == Hash32(block_id.0),
-                "BLOCK response projection mismatch"
-            );
-        }
-        SyncObjectSelector::BlockAncestry {
-            head_block_id,
-            stop_block_id_exclusive: _,
-            max_blocks,
-        } => ensure!(
-            !objects.is_empty()
-                && objects.len() <= *max_blocks as usize
-                && objects[0].object_ref.object_id == Hash32(head_block_id.0)
-                && objects.iter().all(|object| {
-                    object.object_ref.object_kind == ActionObjectKind::RegularBlock
-                }),
-            "BLOCK_ANCESTRY response projection mismatch"
-        ),
-        SyncObjectSelector::ExecutionSnapshot { .. } => {
-            bail!("execution snapshots are unsupported")
+            (ActionObjectKind::RegularBlock, Hash32(block_id.0))
         }
         SyncObjectSelector::ProtocolObject { object_id, .. } => {
-            let [object] = objects else {
-                bail!("PROTOCOL response cardinality")
-            };
-            // Private identity is defined by ProtocolCodec. The runtime import
-            // boundary checks it before admitting bytes to its content cache.
-            ensure!(
-                object.object_ref.object_kind == ActionObjectKind::ProtocolObject
-                    && object.object_ref.object_id == *object_id,
-                "PROTOCOL response projection mismatch"
-            );
+            (ActionObjectKind::ProtocolObject, *object_id)
         }
-        SyncObjectSelector::ContentObject {
-            content_object_kind,
-            object_id,
-        } => {
-            let [object] = objects else {
-                bail!("CONTENT response cardinality")
-            };
-            let computed = match trust {
-                ProjectionTrust::LocalSource => *object_id,
-                ProjectionTrust::UntrustedRemote => {
-                    content_object_id(*content_object_kind, &object.canonical_bytes)?
-                }
-            };
-            ensure!(
-                object.object_ref.object_kind == content_action_kind(*content_object_kind)?
-                    && computed == *object_id
-                    && object.object_ref.object_id == *object_id,
-                "CONTENT response projection mismatch"
-            );
-        }
-    }
+    };
+    ensure!(
+        object.object_ref.object_kind == kind && object.object_ref.object_id == object_id,
+        "SYNC response projection mismatch"
+    );
     Ok(())
-}
-
-fn content_object_id(kind: u8, bytes: &[u8]) -> Result<Hash32> {
-    Ok(match kind {
-        3 => Hash32(
-            decision_evidence_id(&types::strict_decode::<DecisionEvidence>(
-                bytes,
-                bytes.len(),
-            )?)?
-            .0,
-        ),
-        4 => Hash32(
-            finality_evidence_id(&types::strict_decode::<FinalityEvidenceBundle>(
-                bytes,
-                bytes.len(),
-            )?)?
-            .0,
-        ),
-        7 => Hash32(
-            delivery_batch_id(&types::strict_decode::<DeliveryBatchCore>(
-                bytes,
-                bytes.len(),
-            )?)?
-            .0,
-        ),
-        8 => delivery_batch_evidence_id(&types::strict_decode::<DeliveryBatchEvidence>(
-            bytes,
-            bytes.len(),
-        )?)?,
-        _ => bail!("unsupported content sync kind"),
-    })
-}
-
-fn content_action_kind(kind: u8) -> Result<ActionObjectKind> {
-    Ok(match kind {
-        3 => ActionObjectKind::DecisionEvidence,
-        4 => ActionObjectKind::FinalityEvidence,
-        7 => ActionObjectKind::DeliveryBatchCore,
-        8 => ActionObjectKind::DeliveryBatchEvidence,
-        _ => bail!("unsupported content sync kind"),
-    })
 }
 
 fn expected_chunk_len(entry: &SyncObjectManifestEntry, chunk_index: u32) -> Result<usize> {
@@ -818,8 +656,7 @@ mod tests {
     fn request(selector: SyncObjectSelector) -> SyncRequestCore {
         let target_block_id = match &selector {
             SyncObjectSelector::Block { block_id } => *block_id,
-            SyncObjectSelector::BlockAncestry { head_block_id, .. } => *head_block_id,
-            _ => BlockId([0x31; 32]),
+            SyncObjectSelector::ProtocolObject { .. } => BlockId([0x31; 32]),
         };
         SyncRequestCore {
             scope: types::SyncScope {
@@ -886,75 +723,6 @@ mod tests {
             reassembler.accept_chunk(&chunk).expect("valid chunk");
         }
         reassembler
-    }
-
-    #[test]
-    fn snapshots_and_pages_are_rejected_before_reassembly_reserves_bytes() {
-        let limits = limits();
-        let id = Hash32([0x61; 32]);
-        for (selector, object_kind, manifest_kind) in [
-            (
-                SyncObjectSelector::ExecutionSnapshot {
-                    anchor_block_id: BlockId([0x62; 32]),
-                    height: 1,
-                    state_root: Hash32([0x63; 32]),
-                },
-                ActionObjectKind::ExecutionSnapshot,
-                SyncManifestObjectKind::ExecutionSnapshot,
-            ),
-            (
-                SyncObjectSelector::ContentObject {
-                    content_object_kind: 9,
-                    object_id: id,
-                },
-                ActionObjectKind::ExecutionSnapshotPage,
-                SyncManifestObjectKind::ContentObject,
-            ),
-        ] {
-            let request = request(selector);
-            request.validate().unwrap();
-            let expected_error = match object_kind {
-                ActionObjectKind::ExecutionSnapshot => "execution snapshots are unsupported",
-                _ => "unsupported content sync kind",
-            };
-            let bytes = vec![1];
-            let object = AvailableObject {
-                object_ref: ActionObjectRef {
-                    object_kind,
-                    object_id: id,
-                },
-                canonical_bytes: bytes.clone(),
-            };
-            assert_eq!(
-                SyncResponsePlan::new(&request, vec![object], &limits)
-                    .err()
-                    .expect("unsupported outbound snapshot")
-                    .to_string(),
-                expected_error
-            );
-            let manifest = SyncManifestCore {
-                scope: request.scope,
-                selector: request.selector,
-                entries: vec![SyncObjectManifestEntry {
-                    ordinal: 0,
-                    object_kind: manifest_kind,
-                    object_id: id,
-                    total_bytes: 1,
-                    chunk_size: 1,
-                    chunk_count: 1,
-                    full_hash: sync_object_hash(&bytes).unwrap(),
-                }],
-            };
-            let budget = Arc::new(SyncByteBudget::new(limits.max_sync_session_bytes).unwrap());
-            assert_eq!(
-                SyncReassembler::try_new(manifest, &limits, &budget, NodeId(2))
-                    .err()
-                    .expect("unsupported inbound snapshot")
-                    .to_string(),
-                expected_error
-            );
-            assert_eq!(budget.reserved_bytes(), 0);
-        }
     }
 
     #[test]
@@ -1199,7 +967,7 @@ mod tests {
         assert!(
             rejection
                 .to_string()
-                .contains("BLOCK response projection mismatch")
+                .contains("SYNC response projection mismatch")
         );
     }
 
@@ -1219,10 +987,9 @@ mod tests {
         assert!(rejection.to_string().contains("does not match its request"));
 
         let mut different_selector = request.clone();
-        different_selector.selector = SyncObjectSelector::BlockAncestry {
-            head_block_id: block_id,
-            stop_block_id_exclusive: Some(GENESIS_BLOCK_ID),
-            max_blocks: 1,
+        different_selector.selector = SyncObjectSelector::ProtocolObject {
+            protocol_object_kind: 1,
+            object_id: Hash32(block_id.0),
         };
         let rejection = complete_reassembler(&plan, &limits)
             .finish(&different_selector)

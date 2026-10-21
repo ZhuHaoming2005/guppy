@@ -72,8 +72,8 @@ Publication gives VOTE/READY six of eight turns when ordinary work is also ready
 retries retain their class. BLOCK/VOTE permit relay echo suppression; PROPOSE,
 partitions and READY remain author-only. Sidecars are always delivered.
 
-The native proof catalog is empty: READY subsets cannot establish the complete
-local denominator remotely. Client acceptance requires `f+1` matching
+Guppy exports no native finality proof: READY subsets cannot establish the
+complete local denominator remotely. Client acceptance requires `f+1` matching
 post-finalization receipts, distinct from local confirmation.
 
 ## Sleep and timing

@@ -64,7 +64,6 @@ fn deadline(task: &TimerTask) -> u64 {
 fn lifecycle(kind: u8) -> EngineEventBody {
     EngineEventBody::Lifecycle {
         lifecycle_kind: kind,
-        recovery_session_id: None,
     }
 }
 

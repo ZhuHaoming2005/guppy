@@ -168,21 +168,14 @@ enum HighPriorityCommand {
 
 enum ReadCommand {
     Shutdown,
-    PublicProtocolObject {
-        object_id: types::Hash32,
-        max_response_bytes: usize,
-        reply: Reply<LedgerReadResponse<Option<Vec<u8>>>>,
-    },
     Account {
         address: Address32,
         reply: Reply<Option<StoredAccount>>,
     },
-    BlockAncestry {
-        head_block_id: BlockId,
-        stop_block_id_exclusive: Option<BlockId>,
-        max_blocks: usize,
+    SyncBlock {
+        block_id: BlockId,
         max_response_bytes: usize,
-        reply: Reply<LedgerReadResponse<Vec<StoredBlock>>>,
+        reply: Reply<LedgerReadResponse<Option<StoredBlock>>>,
     },
     FinalizedTransaction {
         tx_id: TxId,
@@ -229,10 +222,6 @@ fn commit_batch_heap_bytes(batch: &store::CommitBatch) -> usize {
         // Strong and weak counters for each of the four Arc allocations.
         .saturating_add(allocation_bytes::<usize>(8))
         .saturating_add(batch.canonical_block_bytes().len())
-        .saturating_add(batch.protocol_objects().iter().fold(
-            allocation_bytes::<types::ContentAttachment>(batch.protocol_objects().len()),
-            |total, object| total.saturating_add(object.canonical_bytes.capacity()),
-        ))
         .saturating_add(batch.certificate().map_or(0, |record| match record {
             store::FinalityRecord::Inline(certificate) => certificate.capacity(),
             store::FinalityRecord::Covering { .. } => 0,
@@ -275,10 +264,7 @@ fn read_command_weight(command: &ReadCommand) -> usize {
         ReadCommand::ExistingTransactions { tx_ids, .. } => {
             fixed_bytes.saturating_add(allocation_bytes::<TxId>(tx_ids.capacity()))
         }
-        ReadCommand::BlockAncestry {
-            max_response_bytes, ..
-        }
-        | ReadCommand::PublicProtocolObject {
+        ReadCommand::SyncBlock {
             max_response_bytes, ..
         }
         | ReadCommand::RecentChainPage {

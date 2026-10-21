@@ -12,16 +12,15 @@ use super::{
     AdmissionStatus, Arc, AtomicU8, AtomicUsize, AvailableObject, BTreeMap, BTreeSet, BlockId,
     BlockValue, BorshDeserialize, BorshSerialize, BoundedContentCache,
     COMPACT_CHAIN_RESPONSE_BASE_BYTES, COORDINATOR_QUEUE_CAPACITY, COORDINATOR_SNAPSHOT_TIMEOUT,
-    ChangedAccount, ClientNativeProofPolicy, CompactChainBlock, ContentInsertError,
-    DecisionEvidence, DecisionValue, DeliveryBatchCore, DeliveryCore, DeliveryIntent, Duration,
-    ExecutedBlock, ExecutionConfig, ExecutionError, ExecutionPool, FatalOnDrop,
-    FinalityEvidenceBundle, FinalityRecord, FinalityReferenceCore, FinalityReferenceKind,
-    FinalizedBatch, FinalizedCursor, FinalizedDeliveryCursor, FinalizedExecutionAnchor, FullBlock,
+    ChangedAccount, CompactChainBlock, ContentInsertError, DecisionEvidence, DecisionValue,
+    DeliveryBatchCore, DeliveryCore, DeliveryIntent, Duration, ExecutedBlock, ExecutionConfig,
+    ExecutionError, ExecutionPool, FatalOnDrop, FinalityEvidenceBundle, FinalityRecord,
+    FinalityReferenceCore, FinalizedBatch, FinalizedCursor, FinalizedExecutionAnchor, FullBlock,
     GenesisBlockCore, GenesisContext, GossipRescanPage, HOST_BACKPRESSURE_RETRY_DELAY, Hash32,
     Head, HostHandle, INFLIGHT_BYTE_MULTIPLIER, InitialState, LedgerHandle, LedgerWorker,
-    Lifecycle, MAX_TRANSACTION_BATCH_ITEMS, NativeProofRef, NodeId, NodeRunMode, NonZeroU64, Nonce,
-    Ordering, P2pHandle, ParentState, ReceiptMatchCore, ReplicaFinalizedReceipt, ResourceLimits,
-    Result, RuntimeFailure, RuntimeSnapshot, SPECULATIVE_CACHE_FULL, STARTUP_GENERATION,
+    Lifecycle, MAX_TRANSACTION_BATCH_ITEMS, NodeId, NodeRunMode, NonZeroU64, Nonce, Ordering,
+    P2pHandle, ParentState, ReceiptMatchCore, ReplicaFinalizedReceipt, ResourceLimits, Result,
+    RuntimeFailure, RuntimeSnapshot, SPECULATIVE_CACHE_FULL, STARTUP_GENERATION,
     SharedContentAttachment, StateSnapshot, Store, StoreDomain, StoreMode, SyncObjectSelector,
     TransactionVerifier, TransactionWakeup, TxId, Validate, ValidationError, VecDeque,
     VerificationCache, VerificationCacheLimits, VerifiedTransaction, anyhow, bail, block_value,
@@ -152,163 +151,38 @@ pub(super) fn peer_input_charge(objects: &[AvailableObject]) -> Result<usize> {
 }
 
 pub(super) fn prepare_peer_blocks(
-    genesis_block_id: BlockId,
     selector: SyncObjectSelector,
     objects: Vec<AvailableObject>,
     byte_permit: BytePermit,
 ) -> Result<PreparedPeerBlocks> {
-    ensure!(!objects.is_empty(), "peer sync returned no objects");
-    let mut decoded_head_first = Vec::with_capacity(objects.len());
-    let mut seen = BTreeSet::new();
-    for object in &objects {
-        object.object_ref.validate()?;
-        ensure!(
-            object.object_ref.object_kind == ActionObjectKind::RegularBlock,
-            "peer sync returned a non-block ancestry object"
-        );
-        let block: FullBlock =
-            types::strict_decode(&object.canonical_bytes, object.canonical_bytes.len())?;
-        let claimed_block_id = BlockId(object.object_ref.object_id.0);
-        ensure!(
-            seen.insert(claimed_block_id),
-            "peer sync block identity is duplicated"
-        );
-        decoded_head_first.push((claimed_block_id, block));
-    }
-    match &selector {
-        SyncObjectSelector::Block { block_id } => ensure!(
-            decoded_head_first.len() == 1 && decoded_head_first[0].0 == *block_id,
-            "peer BLOCK sync differs from its selector"
-        ),
-        SyncObjectSelector::BlockAncestry {
-            head_block_id,
-            stop_block_id_exclusive,
-            max_blocks,
-        } => {
-            ensure!(
-                decoded_head_first.len() <= *max_blocks as usize
-                    && decoded_head_first[0].0 == *head_block_id,
-                "peer ancestry count/head differs from its selector"
-            );
-            let mut expected = *head_block_id;
-            for (block_id, block) in &decoded_head_first {
-                ensure!(
-                    *block_id == expected && Some(*block_id) != *stop_block_id_exclusive,
-                    "peer ancestry is not head-to-parent contiguous"
-                );
-                expected = block.header.parent_block_id;
-            }
-            ensure!(
-                decoded_head_first.windows(2).all(|pair| {
-                    pair[1].1.header.height.checked_add(1) == Some(pair[0].1.header.height)
-                }),
-                "peer ancestry heights are not contiguous"
-            );
-            let reached_boundary = stop_block_id_exclusive
-                .map_or(expected == genesis_block_id, |stop| expected == stop);
-            ensure!(
-                reached_boundary || decoded_head_first.len() == *max_blocks as usize,
-                "peer ancestry stopped before a trusted boundary"
-            );
-        }
-        _ => bail!("peer block preparation has a non-block selector"),
-    }
+    let SyncObjectSelector::Block {
+        block_id: selected_block_id,
+    } = selector
+    else {
+        bail!("peer block preparation has a non-block selector")
+    };
+    let [object] = objects.as_slice() else {
+        bail!("peer BLOCK sync must return exactly one object")
+    };
+    object.object_ref.validate()?;
+    ensure!(
+        object.object_ref.object_kind == ActionObjectKind::RegularBlock,
+        "peer sync returned a non-block object"
+    );
+    let block_id = BlockId(object.object_ref.object_id.0);
+    ensure!(
+        block_id == selected_block_id,
+        "peer BLOCK sync differs from its selector"
+    );
+    let block: FullBlock =
+        types::strict_decode(&object.canonical_bytes, object.canonical_bytes.len())?;
     Ok(PreparedPeerBlocks {
         selector,
         objects,
-        decoded_head_first,
+        block_id,
+        block,
         byte_permit,
     })
-}
-
-pub(super) fn materialize_block_sync_objects(
-    selector: &SyncObjectSelector,
-    captured_head_first: &[RetainedBlock],
-    stored_head_first: &[store::StoredBlock],
-    max_object_bytes: usize,
-    max_session_bytes: usize,
-) -> Result<Vec<AvailableObject>, String> {
-    let (head_block_id, stop_block_id_exclusive, max_blocks) = match selector {
-        SyncObjectSelector::Block { block_id } => (*block_id, None, 1_usize),
-        SyncObjectSelector::BlockAncestry {
-            head_block_id,
-            stop_block_id_exclusive,
-            max_blocks,
-        } => (
-            *head_block_id,
-            *stop_block_id_exclusive,
-            usize::try_from(*max_blocks).map_err(|error| error.to_string())?,
-        ),
-        _ => return Err("block sync materialization has a non-block selector".to_owned()),
-    };
-    if captured_head_first
-        .len()
-        .checked_add(stored_head_first.len())
-        .is_none_or(|count| count > max_blocks)
-    {
-        return Err("block sync materialization exceeded its object bound".to_owned());
-    }
-    let mut objects = Vec::with_capacity(
-        captured_head_first
-            .len()
-            .saturating_add(stored_head_first.len()),
-    );
-    let mut expected_block_id = head_block_id;
-    let mut newer_height = None;
-    let mut session_bytes = 0_usize;
-    let mut append = |value: BlockValue, canonical_bytes: Vec<u8>| -> Result<(), String> {
-        if Some(value.block_id) == stop_block_id_exclusive
-            || value.block_id != expected_block_id
-            || newer_height.is_some_and(|height| value.height.checked_add(1) != Some(height))
-        {
-            return Err("block sync ancestry is not selector-contiguous".to_owned());
-        }
-        if canonical_bytes.is_empty() || canonical_bytes.len() > max_object_bytes {
-            return Err("block sync object exceeds max_sync_object_bytes".to_owned());
-        }
-        session_bytes = session_bytes
-            .checked_add(canonical_bytes.len())
-            .ok_or_else(|| "block sync session byte charge overflowed".to_owned())?;
-        if session_bytes > max_session_bytes {
-            return Err("block sync response exceeds max_sync_session_bytes".to_owned());
-        }
-        objects.push(AvailableObject {
-            object_ref: regular_block_ref(value.block_id),
-            canonical_bytes,
-        });
-        expected_block_id = value.parent_block_id;
-        newer_height = Some(value.height);
-        Ok(())
-    };
-    for block in captured_head_first {
-        let bytes = block
-            .canonical_bytes
-            .as_ref()
-            .ok_or_else(|| "captured block sync body is not resident".to_owned())?;
-        append(block.value.clone(), bytes.to_vec())?;
-    }
-    for stored in stored_head_first {
-        if stored.parent_block_id != stored.block.header.parent_block_id
-            || stored.height != stored.block.header.height
-            || stored.state_root != stored.block.header.state_root
-        {
-            return Err("stored block sync projection differs from its block".to_owned());
-        }
-        if crypto::block_id(&stored.block.header).map_err(|error| error.to_string())?
-            != stored.block_id
-        {
-            return Err("block sync object ID differs from its block".to_owned());
-        }
-        append(
-            BlockValue {
-                block_id: stored.block_id,
-                parent_block_id: stored.parent_block_id,
-                height: stored.height,
-            },
-            types::strict_encode(&stored.block).map_err(|error| error.to_string())?,
-        )?;
-    }
-    Ok(objects)
 }
 
 /// One block-shared finality object. No per-transaction signature is created
@@ -426,7 +300,6 @@ pub(super) fn prepare_finalization(
         delivery_batch_id,
         core,
         certificates,
-        protocol_objects: intent.protocol_objects,
     })
 }
 
@@ -503,7 +376,6 @@ pub(super) struct ProposalPlan {
     pub(super) target_height: u64,
     pub(super) max_tx_count: u32,
     pub(super) max_block_bytes: u32,
-    pub(super) allow_empty: bool,
     pub(super) execution: ExecutionConfig,
     pub(super) candidates: execution::ProposalCandidates,
     pub(super) candidate_index: execution::ProposalIndex,
@@ -518,7 +390,8 @@ pub(super) struct ProposalPlan {
 pub(super) struct PreparedPeerBlocks {
     pub(super) selector: SyncObjectSelector,
     pub(super) objects: Vec<AvailableObject>,
-    pub(super) decoded_head_first: Vec<(BlockId, FullBlock)>,
+    pub(super) block_id: BlockId,
+    pub(super) block: FullBlock,
     pub(super) byte_permit: BytePermit,
 }
 
@@ -563,11 +436,10 @@ pub(super) struct PeerBlockPlan {
     pub(super) _byte_permit: BytePermit,
 }
 
+/// A retained resident body, or a durable read when none is captured.
 pub(super) struct BlockSyncResolvePlan {
-    pub(super) selector: SyncObjectSelector,
-    pub(super) captured_head_first: Vec<RetainedBlock>,
-    pub(super) durable_head: Option<BlockId>,
-    pub(super) durable_max_blocks: usize,
+    pub(super) block_id: BlockId,
+    pub(super) captured: Option<RetainedBlock>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -585,7 +457,6 @@ pub(super) struct PreparedFinalization {
     pub(super) delivery_batch_id: types::DeliveryBatchId,
     pub(super) core: DeliveryBatchCore,
     pub(super) certificates: Vec<Option<FinalityRecord>>,
-    pub(super) protocol_objects: Vec<types::ContentAttachment>,
 }
 
 pub(super) struct FinalizationPlan {
@@ -595,7 +466,6 @@ pub(super) struct FinalizationPlan {
     pub(super) delivered_slots: NonZeroU64,
     pub(super) finalized_parent: ParentState,
     pub(super) blocks: Vec<FinalizationBlock>,
-    pub(super) protocol_objects: Vec<types::ContentAttachment>,
 }
 
 pub(super) struct FinalizationBlock {
@@ -659,7 +529,6 @@ pub(super) struct DeliveryResult {
     pub(super) authority_operation_id: types::AuthorityOperationId,
     pub(super) cursor: FinalizedCursor,
     pub(super) anchor: FinalizedExecutionAnchor,
-    pub(super) delivery_cursor: Option<FinalizedDeliveryCursor>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -823,7 +692,6 @@ pub(super) struct CoordinatorHandle {
     pub(super) max_chain_response_bytes: usize,
     pub(super) max_chain_page_bytes: usize,
     pub(super) consensus_verifier: TransactionVerifier,
-    pub(super) genesis_block_id: BlockId,
     #[cfg(feature = "benchmark")]
     pub(super) pending_count: Arc<AtomicUsize>,
     #[cfg(feature = "benchmark")]
@@ -833,8 +701,6 @@ pub(super) struct CoordinatorHandle {
 pub(super) struct CoordinatorState {
     node_id: NodeId,
     genesis_hash: Hash32,
-    allow_empty_proposals: bool,
-    report_finalized_cursor: bool,
     execution: ExecutionConfig,
     consensus_verifier: TransactionVerifier,
     pool: AdmissionPool,
@@ -1006,7 +872,6 @@ pub(super) fn spawn_coordinator_with_fatal(
         NodeRunMode::Performance => StoreMode::Performance,
     };
     let mut store = Store::open(store_mode)?;
-    store.reject_private_protocol_state()?;
     let genesis_block_id = crypto::genesis_block_id(&GenesisBlockCore {
         genesis_hash,
         initial_state_root: genesis.genesis.initial_state_root,
@@ -1147,8 +1012,6 @@ pub(super) fn spawn_coordinator_with_fatal(
     let state = CoordinatorState {
         node_id,
         genesis_hash,
-        allow_empty_proposals: protocol_bundle.descriptor().allow_empty_proposals,
-        report_finalized_cursor: protocol_bundle.descriptor().report_finalized_cursor,
         execution,
         consensus_verifier: consensus_verifier.clone(),
         pool,
@@ -1228,7 +1091,6 @@ pub(super) fn spawn_coordinator_with_fatal(
         max_chain_response_bytes: max_content_bytes,
         max_chain_page_bytes,
         consensus_verifier,
-        genesis_block_id,
         #[cfg(feature = "benchmark")]
         pending_count,
         #[cfg(feature = "benchmark")]

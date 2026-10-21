@@ -32,11 +32,6 @@ CREATE TABLE IF NOT EXISTS finalized_blocks (
     certificate BLOB
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS public_protocol_objects (
-    object_id BLOB PRIMARY KEY CHECK (length(object_id) = 32),
-    canonical_bytes BLOB NOT NULL CHECK (length(canonical_bytes) > 0)
-) WITHOUT ROWID, STRICT;
-
 CREATE TABLE IF NOT EXISTS tx_index (
     tx_id BLOB PRIMARY KEY CHECK (length(tx_id) = 32),
     block_height INTEGER NOT NULL,
@@ -50,20 +45,4 @@ CREATE TABLE IF NOT EXISTS tx_index (
 CREATE INDEX IF NOT EXISTS tx_index_by_block
     ON tx_index(block_height, tx_position);
 
--- Empty private-state tables let startup reject unsupported projections without deleting them.
-CREATE TABLE IF NOT EXISTS protocol_state_meta (
-    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    lifecycle_generation INTEGER NOT NULL CHECK (lifecycle_generation > 0)
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS protocol_state (
-    key BLOB PRIMARY KEY CHECK (length(key) > 0),
-    value BLOB NOT NULL
-) WITHOUT ROWID, STRICT;
-
-CREATE TABLE IF NOT EXISTS protocol_blocks (
-    block_id BLOB PRIMARY KEY CHECK (length(block_id) = 32),
-    height INTEGER NOT NULL CHECK (height > 0),
-    block_bytes BLOB NOT NULL CHECK (length(block_bytes) > 0)
-) WITHOUT ROWID, STRICT;
 ";

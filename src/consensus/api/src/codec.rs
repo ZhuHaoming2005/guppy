@@ -1,14 +1,12 @@
 use thiserror::Error;
-use types::{ActionObjectRef, Hash32, NodeId, ProtocolMessageCore, Validate, ValidationError};
+use types::{ActionObjectRef, Hash32, ProtocolMessageCore, Validate, ValidationError};
 
-use crate::{NativeProofDescriptor, PayloadDescriptor};
+use crate::PayloadDescriptor;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CodecError {
     #[error("unknown payload kind {kind}")]
     UnknownPayload { kind: u16 },
-    #[error("unknown native proof kind {kind}")]
-    UnknownProof { kind: u16 },
     #[error("unknown protocol object")]
     UnknownProtocolObject,
     #[error("canonical bytes exceed the descriptor limit: {actual} > {maximum}")]
@@ -19,6 +17,37 @@ pub enum CodecError {
     Validation(#[from] ValidationError),
     #[error("decoded bytes do not re-encode byte-for-byte")]
     NonCanonical,
+}
+
+/// Encodes a protocol value with its canonical Borsh form.
+///
+/// # Errors
+/// Returns [`CodecError::Decode`] when the value cannot be encoded.
+pub fn canonical_encode<T: borsh::BorshSerialize>(value: &T) -> Result<Vec<u8>, CodecError> {
+    borsh::to_vec(value).map_err(|error| CodecError::Decode(error.to_string()))
+}
+
+/// Strictly decodes at most `limit` bytes and requires byte-exact re-encoding.
+///
+/// # Errors
+/// Rejects oversized, malformed and non-canonical input.
+pub fn canonical_decode<T: borsh::BorshDeserialize + borsh::BorshSerialize>(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<T, CodecError> {
+    if bytes.len() > limit {
+        return Err(CodecError::TooLarge {
+            actual: bytes.len(),
+            maximum: limit,
+        });
+    }
+    let value = T::try_from_slice(bytes).map_err(|error| CodecError::Decode(error.to_string()))?;
+    if !types::is_canonical_encoding(&value, bytes)
+        .map_err(|error| CodecError::Decode(error.to_string()))?
+    {
+        return Err(CodecError::NonCanonical);
+    }
+    Ok(value)
 }
 
 /// Selects optional host block transfer without changing protocol payloads.
@@ -38,8 +67,6 @@ pub enum SidecarPolicy {
 /// reject trailing bytes and must return the exact input after re-encoding.
 pub trait ProtocolCodec: Send + Sync {
     fn payload_descriptors(&self) -> &[PayloadDescriptor];
-
-    fn native_proof_descriptors(&self) -> &[NativeProofDescriptor];
 
     /// Reserves host SEND capacity for latency-sensitive payloads, independently
     /// of their consensus coordinate. This is not an authentication decision.
@@ -61,17 +88,14 @@ pub trait ProtocolCodec: Send + Sync {
         None
     }
 
-    /// Derives both canonical catalog hashes exposed by the codec.
+    /// Derives the canonical payload catalog hash exposed by the codec.
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError`] when a catalog cannot be canonically encoded.
-    fn manifest_catalog_hashes(&self) -> Result<(Hash32, Hash32), CodecError> {
-        let payload = crypto::payload_catalog_hash(self.payload_descriptors())
-            .map_err(|error| CodecError::Decode(format!("derive payload catalog hash: {error}")))?;
-        let proof = crypto::native_proof_catalog_hash(self.native_proof_descriptors())
-            .map_err(|error| CodecError::Decode(format!("derive proof catalog hash: {error}")))?;
-        Ok((payload, proof))
+    /// Returns [`CodecError`] when the catalog cannot be canonically encoded.
+    fn manifest_catalog_hash(&self) -> Result<Hash32, CodecError> {
+        crypto::payload_catalog_hash(self.payload_descriptors())
+            .map_err(|error| CodecError::Decode(format!("derive payload catalog hash: {error}")))
     }
 
     /// Strictly decodes, validates, and reproduces one canonical payload.
@@ -85,76 +109,6 @@ pub trait ProtocolCodec: Send + Sync {
         kind: u16,
         canonical_bytes: &[u8],
     ) -> Result<Vec<u8>, CodecError>;
-
-    /// Strictly decodes, validates, and reproduces one canonical native proof.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError`] for an unknown kind, an allocation-limit
-    /// violation, non-canonical bytes, or an invalid proof structure.
-    fn strict_decode_and_reencode_proof(
-        &self,
-        kind: u16,
-        canonical_bytes: &[u8],
-    ) -> Result<Vec<u8>, CodecError>;
-
-    /// Extracts the complete, strictly sorted and unique signer projection
-    /// from one canonical native decision proof. Threshold proofs return an empty
-    /// list because contributors are not identifiable from their group signature.
-    ///
-    /// Implementations must first perform the same strict proof decoding,
-    /// semantic validation, and byte-exact re-encoding as
-    /// [`Self::strict_decode_and_reencode_proof`]. Protocols without native
-    /// proofs must explicitly return [`CodecError::UnknownProof`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError`] when the proof kind is unsupported or the
-    /// proof is malformed, non-canonical, or semantically invalid.
-    fn extract_native_proof_signers(
-        &self,
-        kind: u16,
-        canonical_bytes: &[u8],
-    ) -> Result<Vec<NodeId>, CodecError>;
-
-    /// Extracts public protocol objects embedded in a native decision proof.
-    /// The host archives them atomically with the finalized ledger, independently
-    /// of private restart state. Results must be sorted by object ID, unique,
-    /// individually bounded and strictly validated, including the proof itself.
-    /// Protocols without embedded public objects retain the empty projection.
-    ///
-    /// # Errors
-    /// Returns [`CodecError`] for an unsupported or invalid proof.
-    fn extract_native_proof_objects(
-        &self,
-        kind: u16,
-        canonical_bytes: &[u8],
-    ) -> Result<Vec<types::ContentAttachment>, CodecError> {
-        self.strict_decode_and_reencode_proof(kind, canonical_bytes)?;
-        Ok(Vec::new())
-    }
-
-    /// Verifies a delivery's public protocol objects and returns the complete,
-    /// strictly validated archive (including native proof objects), sorted by ID.
-    /// Each object is bounded separately; chain length is not an object limit.
-    ///
-    /// # Errors
-    /// Rejects malformed objects, broken ancestry, or a mismatch with the proof.
-    fn extract_delivery_objects(
-        &self,
-        evidence: &types::DecisionEvidence,
-        objects: &[types::ContentAttachment],
-    ) -> Result<Vec<types::ContentAttachment>, CodecError> {
-        if !objects.is_empty() {
-            return Err(CodecError::UnknownProtocolObject);
-        }
-        if let Some(proof) = &evidence.native_proof_evidence
-            && let Some(bytes) = &proof.canonical_proof_bytes
-        {
-            return self.extract_native_proof_objects(proof.native_proof_kind, bytes);
-        }
-        Ok(Vec::new())
-    }
 
     /// Extracts the complete sorted, unique object-reference projection.
     ///

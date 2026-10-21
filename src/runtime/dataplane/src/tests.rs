@@ -1140,41 +1140,19 @@ fn ledger_worker_commits_once_and_serves_reads_on_the_owner_thread() {
             .balance,
         Balance::new(99),
     );
-    let ancestry = handle
-        .try_load_block_ancestry(
-            second_commit.block_id(),
-            Some(initial.head.block_id),
-            4,
-            1024 * 1024,
-        )
-        .expect("enqueue bounded ancestry read")
-        .wait()
-        .expect("ancestry response")
-        .expect("ancestry read");
-    assert_eq!(
-        ancestry
-            .iter()
-            .map(|block| block.block_id)
-            .collect::<Vec<_>>(),
-        vec![second_commit.block_id(), commit.block_id()],
-    );
-    assert_eq!(
-        handle
-            .try_load_block_ancestry(
-                second_commit.block_id(),
-                Some(commit.block_id()),
-                4,
-                1024 * 1024,
-            )
-            .expect("enqueue stop-exclusive ancestry read")
-            .wait()
-            .expect("stop-exclusive ancestry response")
-            .expect("stop-exclusive ancestry read")
-            .iter()
-            .map(|block| block.block_id)
-            .collect::<Vec<_>>(),
-        vec![second_commit.block_id()],
-    );
+    for block in [&commit, &second_commit] {
+        assert_eq!(
+            handle
+                .try_load_sync_block(block.block_id(), 1024 * 1024)
+                .expect("enqueue sync block read")
+                .wait()
+                .expect("sync block response")
+                .expect("sync block read")
+                .as_ref()
+                .map(|stored| stored.block_id),
+            Some(block.block_id()),
+        );
+    }
     let finalized_transaction = handle
         .try_load_finalized_transaction(commit.transaction_metadata()[0].tx_id)
         .expect("enqueue finalized transaction projection")
@@ -1280,10 +1258,10 @@ fn ledger_worker_commits_once_and_serves_reads_on_the_owner_thread() {
     for block in [&commit, &second_commit] {
         assert_eq!(
             store
-                .load_block_ancestry(block.block_id(), None, 1, usize::MAX)
+                .load_sync_block(block.block_id(), usize::MAX)
                 .expect("block after join")
-                .len(),
-            1
+                .map(|stored| stored.block_id),
+            Some(block.block_id())
         );
         assert!(
             store

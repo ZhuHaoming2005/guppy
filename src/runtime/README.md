@@ -54,8 +54,8 @@ cancellation preserves it, receiver drop aborts queued work, and graceful shutdo
 drains completed preparation in lane order.
 
 Guppy and Goldfish retain their live engine and inbox through sleep in every mode.
-The runtime rejects private restart projections and execution-snapshot requests;
-it provides no private crash recovery or durable action replay.
+The runtime provides no private crash recovery, execution snapshots or durable
+action replay.
 
 ## Ledger and execution
 
@@ -197,16 +197,11 @@ is performed.
 usage. Live roots may exhaust storage; collection never removes reachable
 data to force progress and never prunes the durable ledger.
 
-## Unsupported snapshot requests
+## Historical data
 
-The ABI retains snapshot discriminators and validation, but neither registered
-protocol uses execution snapshots. The host rejects snapshot work before candidate
-commit or action publication; it does not schedule snapshot completions. The runtime
-rejects export, installation, snapshot content and snapshot SYNC requests. Transport
-rejects snapshot manifests and pages before reserving reassembly bytes.
-Historical public blocks use verified
-block SYNC and replay. Existing ledger/checkpoint rows are preserved; private
-restart projections are rejected at startup without modifying their data.
+Historical public blocks use verified single-block SYNC and replay. SYNC has no
+execution-snapshot, ancestry or content-object selectors; existing ledger rows are
+never rewritten to synthesize state.
 
 ## Diagnostics and component benchmarks
 

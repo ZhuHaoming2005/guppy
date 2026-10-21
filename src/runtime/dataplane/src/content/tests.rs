@@ -7,7 +7,7 @@ fn bounded_content_cache_evicts_released_attachments_without_losing_active_ones(
     let four_byte_charge = content_arc_charge(4).expect("four-byte content charge");
     let mut cache = BoundedContentCache::new(2, four_byte_charge * 2, 4);
     let active = SharedContentAttachment {
-        object_kind: ActionObjectKind::DecisionEvidence,
+        object_kind: ActionObjectKind::ProtocolObject,
         object_id: Hash32([1; 32]),
         canonical_bytes: Arc::from(vec![1; 4]),
     };
@@ -22,7 +22,7 @@ fn bounded_content_cache_evicts_released_attachments_without_losing_active_ones(
         cache
             .insert_unpinned(
                 ActionObjectRef {
-                    object_kind: ActionObjectKind::DecisionEvidence,
+                    object_kind: ActionObjectKind::ProtocolObject,
                     object_id: Hash32([marker; 32]),
                 },
                 vec![marker; 4],
@@ -37,7 +37,7 @@ fn bounded_content_cache_evicts_released_attachments_without_losing_active_ones(
     cache
         .insert_unpinned(
             ActionObjectRef {
-                object_kind: ActionObjectKind::DecisionEvidence,
+                object_kind: ActionObjectKind::ProtocolObject,
                 object_id: Hash32([101; 32]),
             },
             vec![101; 4],
@@ -131,7 +131,7 @@ fn bounded_content_cache_keeps_shared_bytes_charged_and_rejects_batches_atomical
     let four_byte_charge = content_arc_charge(4).expect("four-byte content charge");
     let mut cache = BoundedContentCache::new(2, four_byte_charge * 2, 4);
     let retained_ref = ActionObjectRef {
-        object_kind: ActionObjectKind::DecisionEvidence,
+        object_kind: ActionObjectKind::ProtocolObject,
         object_id: Hash32([0x41; 32]),
     };
     let retained_bytes: Arc<[u8]> = Arc::from(vec![0x41; 4]);
@@ -140,12 +140,12 @@ fn bounded_content_cache_keeps_shared_bytes_charged_and_rejects_batches_atomical
         .expect("insert externally shared object");
     let batch = [
         SharedContentAttachment {
-            object_kind: ActionObjectKind::DecisionEvidence,
+            object_kind: ActionObjectKind::ProtocolObject,
             object_id: Hash32([0x42; 32]),
             canonical_bytes: Arc::from(vec![0x42; 4]),
         },
         SharedContentAttachment {
-            object_kind: ActionObjectKind::DecisionEvidence,
+            object_kind: ActionObjectKind::ProtocolObject,
             object_id: Hash32([0x43; 32]),
             canonical_bytes: Arc::from(vec![0x43; 4]),
         },
@@ -226,7 +226,7 @@ fn bounded_content_cache_charges_equal_bytes_from_distinct_shared_cohorts() {
     let four_byte_charge = content_arc_charge(4).expect("four-byte content charge");
     let mut cache = BoundedContentCache::new(2, four_byte_charge * 2, 4);
     let object_ref = ActionObjectRef {
-        object_kind: ActionObjectKind::DecisionEvidence,
+        object_kind: ActionObjectKind::ProtocolObject,
         object_id: Hash32([0x51; 32]),
     };
     let first_bytes: Arc<[u8]> = Arc::from(vec![0x51; 4]);

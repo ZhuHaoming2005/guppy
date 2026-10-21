@@ -2,15 +2,11 @@
   "protocol_id": 7,
   "diagnostic_name": "GUPPY",
   "capability": {
-    "decision_model": 2,
     "protocol_message_auth_bits": 1,
     "lifecycle_mode_bits": 3,
-    "restore_projection_bits": 3,
     "scheduler_kind": 2,
     "sync_mode_bits": 22,
-    "client_acceptance_kind": 1,
-    "client_native_proof_policy": 0,
-    "recovery_evidence_policy": 0
+    "client_acceptance_kind": 1
   },
   "payload_catalog": [
     {"kind": 1, "name": "PROPOSE", "auth_kind": "ED25519", "quorum_countable": false},
@@ -18,6 +14,5 @@
     {"kind": 3, "name": "READY", "auth_kind": "ED25519", "quorum_countable": true},
     {"kind": 4, "name": "BLOCK", "auth_kind": "ED25519", "quorum_countable": false},
     {"kind": 5, "name": "PROPOSAL_PART", "auth_kind": "ED25519", "quorum_countable": false}
-  ],
-  "native_proof_catalog": []
+  ]
 }

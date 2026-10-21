@@ -95,7 +95,7 @@ impl CoordinatorHandle {
             &plan.parent,
             &plan.candidates,
             (plan.max_tx_count, plan.max_block_bytes),
-            plan.allow_empty,
+            true,
             &execution_pool,
             &plan.candidate_index,
         );

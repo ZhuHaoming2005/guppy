@@ -564,7 +564,6 @@ pub(super) fn fetched_block(id: Hash32, block: &Block) -> EngineEventBody {
             object_id: id,
         },
         source_kind: 1,
-        recovery_session_id: None,
         objects: vec![AvailableObject {
             object_ref: ActionObjectRef {
                 object_kind: ActionObjectKind::ProtocolObject,

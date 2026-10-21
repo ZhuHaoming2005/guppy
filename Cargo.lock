@@ -851,6 +851,7 @@ dependencies = [
  "axum",
  "borsh",
  "clap",
+ "client-sdk",
  "consensus-api",
  "consensus-registry",
  "crypto",
@@ -2113,7 +2114,6 @@ name = "simulator"
 version = "0.1.0"
 dependencies = [
  "consensus-api",
- "thiserror 2.0.21",
  "types",
 ]
 

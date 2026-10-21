@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -23,8 +23,8 @@ use tokio::{
 use types::{
     ActionId, ActionObjectKind, ActionObjectRef, AuthorityOperationId, AuthorityOperationKind,
     BlockId, CanonicalActionBody, CanonicalActionPayload, ContentAttachment, Hash32, LocalWorkBody,
-    MessageId, NodeId, RecoverySessionId, SyncObjectSelector, TimerOperation, TimerToken, Validate,
-    WorkClass, WorkRequestId, WorkSubject,
+    MessageId, NodeId, SyncObjectSelector, TimerOperation, TimerToken, Validate, WorkClass,
+    WorkRequestId, WorkSubject,
 };
 
 use crate::{
@@ -55,32 +55,6 @@ fn durable_claim_backpressure() -> HostError {
     }
 }
 
-/// Stopped-engine diagnostics; the summary is untrusted until [`Self::verify`] succeeds.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ProtocolSafetyFault {
-    pub evidence: consensus_api::ProtocolSafetyEvidence,
-    pub claimed_summary: consensus_api::ProtocolSafetyEvidenceSummary,
-}
-
-impl ProtocolSafetyFault {
-    /// # Errors
-    /// Rejects invalid evidence or an engine summary that differs from the
-    /// independently computed, genesis-bound result.
-    pub fn verify(
-        &self,
-        verifier: &dyn consensus_api::ProtocolVerifierBundle,
-    ) -> Result<
-        consensus_api::ProtocolSafetyEvidenceSummary,
-        consensus_api::SafetyEvidenceVerificationError,
-    > {
-        let summary = verifier.verify_protocol_safety_evidence(&self.evidence)?;
-        if summary != self.claimed_summary {
-            return Err(consensus_api::SafetyEvidenceVerificationError::ProjectionMismatch);
-        }
-        Ok(summary)
-    }
-}
-
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum HostError {
     #[error("invalid host configuration: {0}")]
@@ -95,8 +69,6 @@ pub enum HostError {
     EngineRejected(String),
     #[error("consensus engine fault: {0}")]
     EngineFault(String),
-    #[error("consensus engine stopped with protocol safety evidence")]
-    ProtocolSafetyEvidence(Arc<ProtocolSafetyFault>),
     #[error("invalid engine transition: {0}")]
     InvalidTransition(String),
     #[error("{0} action lane is closed")]
@@ -130,7 +102,6 @@ impl HostError {
         matches!(
             self,
             Self::EngineFault(_)
-                | Self::ProtocolSafetyEvidence(_)
                 | Self::InvalidTransition(_)
                 | Self::LaneClosed(_)
                 | Self::Identity(_)
@@ -152,7 +123,6 @@ pub struct HostHandle {
     external_mailbox: mpsc::Sender<ExternalCommand>,
     priority_mailbox: mpsc::Sender<PriorityCommand>,
     sync_actions: watch::Receiver<BTreeSet<ActionTicket>>,
-    safety_fault: Arc<OnceLock<Arc<ProtocolSafetyFault>>>,
     ingress: Arc<ingress::IngressTracker>,
     engine_recovery_complete: Arc<AtomicBool>,
 }
@@ -200,12 +170,6 @@ impl HostHandle {
     pub fn begin_ingress(&self) -> Result<PendingIngress, HostError> {
         self.ingress.begin()
     }
-    /// Available after fail-stop even when the actor and mailboxes have closed.
-    #[must_use]
-    pub fn protocol_safety_fault(&self) -> Option<Arc<ProtocolSafetyFault>> {
-        self.safety_fault.get().cloned()
-    }
-
     /// Reads a bounded public object from the exact running generation.
     /// # Errors
     /// Returns a closed mailbox, encoding failure or oversized-object error.
@@ -564,7 +528,6 @@ pub fn spawn_host_with_bindings(
     };
     let actor = HostActor::new(config, engine);
     let sync_actions = actor.sync_actions.subscribe();
-    let safety_fault = Arc::clone(&actor.safety_fault);
     let ingress = Arc::clone(&actor.ingress);
     let engine_recovery_complete = Arc::clone(&actor.engine_recovery_complete);
     let observes_validation_availability = actor.engine.observes_validation_availability();
@@ -577,7 +540,6 @@ pub fn spawn_host_with_bindings(
             external_mailbox,
             priority_mailbox,
             sync_actions,
-            safety_fault,
             ingress,
             engine_recovery_complete,
         },
@@ -659,7 +621,6 @@ struct HostActor {
     durable_claim: Option<ActionTicket>,
     attachment_budget: Arc<AttachmentByteBudget>,
     sync_actions: watch::Sender<BTreeSet<ActionTicket>>,
-    safety_fault: Arc<OnceLock<Arc<ProtocolSafetyFault>>>,
     ingress: Arc<ingress::IngressTracker>,
     engine_recovery_complete: Arc<AtomicBool>,
 }
@@ -732,13 +693,6 @@ mod turn_sequence_tests {
 
 fn map_engine_error(error: EngineError) -> HostError {
     match error {
-        EngineError::ProtocolSafetyEvidence {
-            evidence,
-            claimed_summary,
-        } => HostError::ProtocolSafetyEvidence(Arc::new(ProtocolSafetyFault {
-            evidence: *evidence,
-            claimed_summary: *claimed_summary,
-        })),
         EngineError::InvalidInput(message) => HostError::EngineRejected(message),
         EngineError::IngressBackpressured => HostError::IngressBackpressured,
         EngineError::Backpressured {
@@ -755,21 +709,14 @@ fn map_engine_error(error: EngineError) -> HostError {
 fn validate_data_source(
     local_node_id: NodeId,
     recipient: NodeId,
-    expected_session: Option<RecoverySessionId>,
     source: DataSource,
 ) -> Result<(), HostError> {
-    let valid = match source {
-        DataSource::FreshPeerRecovery(session) => {
-            recipient != local_node_id && expected_session == Some(session) && !session.is_zero()
-        }
-        DataSource::DeclaredLocalStable => recipient == local_node_id && expected_session.is_none(),
-        DataSource::PublicLedger => recipient != local_node_id && expected_session.is_none(),
-    };
-    if valid {
+    let local = recipient == local_node_id;
+    if local == matches!(source, DataSource::DeclaredLocalStable) {
         Ok(())
     } else {
         Err(HostError::CompletionMismatch(
-            "data source is not bound to the SYNC recipient/recovery session".into(),
+            "data source is not bound to the SYNC recipient".into(),
         ))
     }
 }
@@ -786,11 +733,8 @@ fn completion_name(completion: &ActionCompletion) -> &'static str {
     }
 }
 
-fn pending_local_work(
-    work_request_id: WorkRequestId,
-    work: &LocalWorkBody,
-) -> Result<PendingKind, HostError> {
-    Ok(match work {
+fn pending_local_work(work_request_id: WorkRequestId, work: &LocalWorkBody) -> PendingKind {
+    match work {
         LocalWorkBody::BuildProposal {
             parent_block_id, ..
         } => PendingKind::Proposal {
@@ -808,12 +752,7 @@ fn pending_local_work(
             subject: subject.clone(),
             authorization_digest: *authorization_digest,
         },
-        LocalWorkBody::ExportSnapshot { .. } | LocalWorkBody::InstallSnapshot { .. } => {
-            return Err(HostError::InvalidTransition(
-                "execution snapshots are unsupported".into(),
-            ));
-        }
-    })
+    }
 }
 
 fn require_active_timer(
@@ -872,7 +811,6 @@ enum PendingKind {
         work_request_id: WorkRequestId,
         recipient: NodeId,
         selector: SyncObjectSelector,
-        recovery_session_id: Option<RecoverySessionId>,
         authorization: WorkAuthorization,
     },
     Timer {

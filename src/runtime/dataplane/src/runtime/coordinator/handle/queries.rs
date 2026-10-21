@@ -35,7 +35,6 @@ impl CoordinatorHandle {
         tx_id: TxId,
         node_id: types::NodeId,
         signing_key: Arc<crypto::Ed25519KeyPair>,
-        native_proof_policy: types::ClientNativeProofPolicy,
     ) -> Result<Option<crate::runtime::TransactionLookup>> {
         let Some(finalized) = self
             .ledger
@@ -54,34 +53,31 @@ impl CoordinatorHandle {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            let prepared = if let Some(prepared) = cached.filter(|cached| {
-                cached.block == finalized.block && cached.native_proof_policy == native_proof_policy
-            }) {
-                prepared
-            } else {
-                let mut prepared =
-                    super::super::PreparedReceiptBlock::new(finalized.block, native_proof_policy)
+            let prepared =
+                if let Some(prepared) = cached.filter(|cached| cached.block == finalized.block) {
+                    prepared
+                } else {
+                    let mut prepared = super::super::PreparedReceiptBlock::new(finalized.block)
                         .map_err(anyhow::Error::msg)?;
-                let charge = prepared.retained_cache_bytes();
-                let mut cached = this
-                    .receipt_block
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // shortcut: one block's evidence; use a bounded LRU if historical queries churn it.
-                *cached = None;
-                prepared.permit = this.read_cache_budget.try_acquire(charge);
-                let prepared = Arc::new(prepared);
-                if prepared.permit.is_some() {
-                    *cached = Some(Arc::clone(&prepared));
-                }
-                prepared
-            };
+                    let charge = prepared.retained_cache_bytes();
+                    let mut cached = this
+                        .receipt_block
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // shortcut: one block's evidence; use a bounded LRU if historical queries churn it.
+                    *cached = None;
+                    prepared.permit = this.read_cache_budget.try_acquire(charge);
+                    let prepared = Arc::new(prepared);
+                    if prepared.permit.is_some() {
+                        *cached = Some(Arc::clone(&prepared));
+                    }
+                    prepared
+                };
             let (receipt, decision_evidence) = prepared
                 .build(
                     &super::super::ReceiptSigningContext {
                         node_id,
                         signing_key: signing_key.as_ref(),
-                        native_proof_policy,
                     },
                     &finalized.transaction,
                     finalized.ledger_revision,

@@ -1,7 +1,6 @@
 use consensus_api::{
     ConsensusEngine, ContentAttachment, EngineActionIntent, EngineError, EngineEvent,
-    EngineEventBody, EngineEventTiming, EngineStatus, EngineTransition, StableDelta, StableKvOp,
-    WorkAuthorization,
+    EngineEventBody, EngineEventTiming, EngineStatus, EngineTransition, WorkAuthorization,
 };
 use simulator::{SimulationHost, SimulationPorts};
 use types::{CanonicalActionBody, DeadlineKind, TimerOperation, TxId};
@@ -27,10 +26,6 @@ impl ConsensusEngine for MinimalEngine {
         admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
     ) -> Result<Option<EngineTransition>, EngineError> {
         let mut transition = EngineTransition::empty();
-        transition.stable_delta.operations.push(StableKvOp::Put {
-            key: vec![1],
-            value: vec![self.turns + 1],
-        });
         let EngineEventBody::TransactionAvailable { tx_id } = event.body else {
             return Err(EngineError::InvalidInput("expected transaction".into()));
         };
@@ -67,19 +62,15 @@ impl ConsensusEngine for MinimalEngine {
 #[derive(Default)]
 struct Ports {
     order: Vec<&'static str>,
-    fail_write: bool,
+    fail_content: bool,
     complete_once: bool,
 }
 impl SimulationPorts for Ports {
-    fn persist(&mut self, _: u64, _: &StableDelta) -> Result<(), EngineError> {
-        self.order.push("persist");
-        if self.fail_write {
-            return Err(EngineError::InvalidInput("injected storage failure".into()));
-        }
-        Ok(())
-    }
     fn publish_content(&mut self, _: u64, _: Vec<ContentAttachment>) -> Result<(), EngineError> {
         self.order.push("content");
+        if self.fail_content {
+            return Err(EngineError::InvalidInput("injected content failure".into()));
+        }
         Ok(())
     }
     fn dispatch(
@@ -123,21 +114,21 @@ fn minimal_protocol_uses_shared_host_and_fences_old_completions() {
     };
     assert_eq!(host.drive(&mut ports, 1).unwrap(), 1);
     assert_eq!(host.engine().status().current_view, Some(1));
-    assert_eq!(ports.order, ["persist", "content", "action"]);
+    assert_eq!(ports.order, ["content", "action"]);
     assert_eq!(host.drive(&mut ports, 10).unwrap(), 1);
     assert_eq!(host.engine().status().current_view, Some(2));
 }
 
 #[test]
-fn projection_failure_prevents_actions_and_fences_host() {
+fn port_failure_prevents_actions_and_fences_host() {
     let mut host = SimulationHost::new(Box::new(MinimalEngine::default()), 1, 2, 1).unwrap();
     host.enqueue(event(1), event_timing()).unwrap();
     let mut ports = Ports {
-        fail_write: true,
+        fail_content: true,
         ..Ports::default()
     };
     assert!(host.drive(&mut ports, 10).is_err());
-    assert_eq!(ports.order, ["persist"]);
+    assert_eq!(ports.order, ["content"]);
     assert!(host.enqueue(event(1), event_timing()).is_err());
 }
 

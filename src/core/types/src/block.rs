@@ -1,8 +1,6 @@
 use crate::{BlockId, ChainId, Hash32, SignedTransfer, ValidationError, strict::Validate};
 use borsh::{BorshDeserialize, BorshSerialize, object_length};
 
-pub const GENESIS_BLOCK_RECORD: u8 = 1;
-pub const REGULAR_BLOCK_RECORD: u8 = 2;
 pub const CANONICAL_BLOCK_HEADER_BYTES: u64 = 184;
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

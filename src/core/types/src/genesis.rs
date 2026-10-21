@@ -3,7 +3,7 @@
 use crate::{
     Address32, Balance, BlockId, ChainId, Ed25519PublicKey, Epoch, Hash32, NodeId, Nonce,
     ProtocolId, ValidationError, X25519PublicKey,
-    consensus::{NativeProofDescriptor, PayloadDescriptor},
+    consensus::PayloadDescriptor,
     strict::{Validate, ensure_strictly_sorted_by},
 };
 use borsh::{BorshDeserialize, BorshSerialize};

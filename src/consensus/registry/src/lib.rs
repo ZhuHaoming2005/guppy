@@ -174,7 +174,7 @@ pub fn create_verifier_bundle(
     constructor(genesis).map_err(RegistryError::Factory)
 }
 
-/// Derives the exact payload/native-proof catalog hashes from the selected
+/// Derives the exact payload catalog hash from the selected
 /// protocol codec and the human genesis shape. This remains in the sole
 /// protocol registry so generic config and node runtime code never branch on a
 /// concrete protocol.
@@ -184,12 +184,10 @@ pub fn create_verifier_bundle(
 /// Returns a not-compiled error when the selected verifier/codec is absent,
 /// or [`RegistryError::Catalog`] when the committee/limits cannot produce the
 /// published protocol descriptors.
-pub fn derive_genesis_catalog_hashes(
-    genesis: &GenesisContext,
-) -> Result<(Hash32, Hash32), RegistryError> {
+pub fn derive_genesis_catalog_hash(genesis: &GenesisContext) -> Result<Hash32, RegistryError> {
     let protocol_id = genesis.manifest.protocol_id.0;
     let derive = registration(protocol_id)
-        .map(|entry| entry.derive_catalog_hashes)
+        .map(|entry| entry.derive_catalog_hash)
         .ok_or(RegistryError::VerifierNotCompiled { protocol_id })?;
     derive(genesis).map_err(|error| catalog_error(protocol_id, error))
 }
@@ -250,12 +248,6 @@ mod tests {
                     .windows(2)
                     .all(|pair| pair[0].kind < pair[1].kind)
             );
-            assert!(
-                registration
-                    .native_proof_specs
-                    .windows(2)
-                    .all(|pair| pair[0].kind < pair[1].kind)
-            );
             assert_eq!(
                 registration.payload_specs.len(),
                 registration
@@ -265,20 +257,8 @@ mod tests {
                     .collect::<BTreeSet<_>>()
                     .len()
             );
-            assert_eq!(
-                registration.native_proof_specs.len(),
-                registration
-                    .native_proof_specs
-                    .iter()
-                    .map(|spec| spec.name)
-                    .collect::<BTreeSet<_>>()
-                    .len()
-            );
             for spec in registration.payload_specs {
                 spec.descriptor(1).validate().expect("valid payload spec");
-            }
-            for spec in registration.native_proof_specs {
-                spec.descriptor(1).validate().expect("valid proof spec");
             }
             assert_eq!(
                 registration.create_factory.is_some(),
@@ -316,15 +296,7 @@ mod tests {
             false
         );
         assert_eq!(
-            schema["properties"]["native_proof_catalog"]["items"]["additionalProperties"],
-            false
-        );
-        assert_eq!(
             schema["properties"]["payload_catalog"]["items"]["properties"]["kind"]["maximum"],
-            u64::from(u16::MAX)
-        );
-        assert_eq!(
-            schema["properties"]["native_proof_catalog"]["items"]["properties"]["kind"]["maximum"],
             u64::from(u16::MAX)
         );
         assert_eq!(
@@ -335,7 +307,6 @@ mod tests {
         let root_required = required_keys(&schema);
         let capability_required = required_keys(&schema["properties"]["capability"]);
         let payload_required = required_keys(&schema["properties"]["payload_catalog"]["items"]);
-        let proof_required = required_keys(&schema["properties"]["native_proof_catalog"]["items"]);
         for registration in REGISTRATIONS {
             let manifest: Value = serde_json::from_str(registration.manifest_json)
                 .expect("valid capability manifest JSON");
@@ -360,12 +331,6 @@ mod tests {
                     "payload name is outside the schema alphabet: {name}"
                 );
             }
-            for proof in manifest["native_proof_catalog"]
-                .as_array()
-                .expect("native proof catalog array")
-            {
-                assert_eq!(object_keys(proof), proof_required);
-            }
         }
     }
 
@@ -381,7 +346,6 @@ mod tests {
             let capability = &value["capability"];
             let semantics = registration.semantics.capability;
             for (field, expected_value) in [
-                ("decision_model", u64::from(semantics.decision_model as u8)),
                 (
                     "protocol_message_auth_bits",
                     u64::from(semantics.protocol_message_auth_bits),
@@ -390,23 +354,11 @@ mod tests {
                     "lifecycle_mode_bits",
                     u64::from(semantics.lifecycle_mode_bits),
                 ),
-                (
-                    "restore_projection_bits",
-                    u64::from(semantics.restore_projection_bits),
-                ),
                 ("scheduler_kind", u64::from(semantics.scheduler_kind as u8)),
                 ("sync_mode_bits", u64::from(semantics.sync_mode_bits)),
                 (
                     "client_acceptance_kind",
                     u64::from(semantics.client_acceptance_kind as u8),
-                ),
-                (
-                    "client_native_proof_policy",
-                    u64::from(semantics.client_native_proof_policy as u8),
-                ),
-                (
-                    "recovery_evidence_policy",
-                    u64::from(semantics.recovery_evidence_policy as u8),
                 ),
             ] {
                 assert_eq!(
@@ -424,15 +376,6 @@ mod tests {
                 assert_eq!(payload["name"], spec.name);
                 assert_eq!(payload["auth_kind"], manifest_auth_kind(spec.auth_kind));
                 assert_eq!(payload["quorum_countable"], spec.quorum_countable);
-            }
-
-            let proofs = value["native_proof_catalog"]
-                .as_array()
-                .expect("native proof catalog array");
-            assert_eq!(proofs.len(), registration.native_proof_specs.len());
-            for (proof, spec) in proofs.iter().zip(registration.native_proof_specs) {
-                assert_eq!(proof["kind"], u64::from(spec.kind));
-                assert_eq!(proof["name"], spec.name);
             }
         }
     }

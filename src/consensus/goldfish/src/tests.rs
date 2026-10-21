@@ -181,7 +181,6 @@ pub(super) fn fixture() -> (GenesisContext, Vec<crypto::ThresholdSecretShare>) {
             fault_bound_f: 1,
             sleep_bound_s: 1,
             payload_catalog_hash: Hash32::ZERO,
-            native_proof_catalog_hash: Hash32::ZERO,
             protocol_config: ProtocolConfig::from_params(&Params {
                 delta_ms: 100,
                 confirmation_depth: 16,
@@ -196,9 +195,8 @@ pub(super) fn fixture() -> (GenesisContext, Vec<crypto::ThresholdSecretShare>) {
             .unwrap(),
         },
     };
-    let (payload, proof) = VerifierBundle::derive_manifest_catalog_hashes(&context).unwrap();
+    let payload = VerifierBundle::derive_manifest_catalog_hash(&context).unwrap();
     context.manifest.payload_catalog_hash = payload;
-    context.manifest.native_proof_catalog_hash = proof;
     context.genesis.protocol_manifest_hash =
         crypto::protocol_manifest_hash(&context.manifest).unwrap();
     (context, keys)
@@ -219,15 +217,13 @@ pub(super) fn runtime() -> EngineRuntimeContext {
 fn bootstrap(bundle: &VerifierBundle) -> EngineBootstrap {
     EngineBootstrap {
         lifecycle_generation: 1,
-        genesis_context: Some(bundle.genesis_context().clone()),
-        finalized_execution_anchor: Some(FinalizedExecutionAnchor {
+        genesis_context: bundle.genesis_context().clone(),
+        finalized_execution_anchor: FinalizedExecutionAnchor {
             genesis_hash: bundle.codec.genesis_hash,
             block_id: bundle.codec.genesis_block,
             height: 0,
             state_root: bundle.codec.context.genesis.initial_state_root,
-        }),
-        finalized_delivery_cursor: None,
-        protocol_state_entries: Vec::new(),
+        },
     }
 }
 fn event(body: EngineEventBody) -> EngineEvent {
@@ -297,7 +293,6 @@ fn canonical_codec_binds_nested_signatures_and_rejects_foreign_proofs() {
             )
             .is_err()
     );
-    assert!(codec.strict_decode_and_reencode_proof(1, &[]).is_err());
     assert_eq!(codec.extract_object_refs(PROPOSE, &bytes).unwrap().len(), 1);
 }
 
@@ -319,9 +314,8 @@ pub(super) fn setup(
         .genesis
         .consensus_critical_limits
         .max_protocol_payload_bytes = maximum;
-    let (payload, proof) = VerifierBundle::derive_manifest_catalog_hashes(&context).unwrap();
+    let payload = VerifierBundle::derive_manifest_catalog_hash(&context).unwrap();
     context.manifest.payload_catalog_hash = payload;
-    context.manifest.native_proof_catalog_hash = proof;
     context.genesis.protocol_manifest_hash =
         crypto::protocol_manifest_hash(&context.manifest).unwrap();
     let bundle = VerifierBundle::new(context.clone()).unwrap();
@@ -351,10 +345,7 @@ fn tick(engine: &mut dyn ConsensusEngine, now: u64) -> EngineTransition {
 fn wake(engine: &mut dyn ConsensusEngine) {
     apply(
         engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 2,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 2 },
         800,
     );
 }
@@ -383,10 +374,7 @@ fn wake_dependency_backlog_retries_keep_oldest_order_and_rejected_turns() {
     }
     let mut first = Some(apply(
         &mut *engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 2,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 2 },
         1000,
     ));
     for now in [1000, 1216] {
@@ -671,10 +659,7 @@ fn ingress_and_validation_ignore_send_backpressure() {
         let mut engine = factory.create(runtime(), bootstrap(&bundle)).unwrap();
         apply(
             &mut *engine,
-            EngineEventBody::Lifecycle {
-                lifecycle_kind: 2,
-                recovery_session_id: None,
-            },
+            EngineEventBody::Lifecycle { lifecycle_kind: 2 },
             7410,
         );
         let mut continuation = None;
@@ -773,10 +758,7 @@ fn continuation_coalesces_ingress_and_rolls_back_rejected_admission() {
     let (mut engine, bundle, keys) = setup(822);
     apply(
         &mut *engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 2,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 2 },
         7410,
     );
     let received = EngineEventTiming {
@@ -890,10 +872,7 @@ fn continuation_survives_sleep_and_shares_send_retries() {
         let (mut engine, bundle, keys) = setup(822);
         apply(
             &mut *engine,
-            EngineEventBody::Lifecycle {
-                lifecycle_kind: 2,
-                recovery_session_id: None,
-            },
+            EngineEventBody::Lifecycle { lifecycle_kind: 2 },
             7410,
         );
         let mut pending = Vec::new();
@@ -918,10 +897,7 @@ fn continuation_survives_sleep_and_shares_send_retries() {
         let original = pending.remove(0);
         let sleep = apply(
             &mut *engine,
-            EngineEventBody::Lifecycle {
-                lifecycle_kind: 1,
-                recovery_session_id: None,
-            },
+            EngineEventBody::Lifecycle { lifecycle_kind: 1 },
             7410,
         );
         assert_eq!(
@@ -938,10 +914,7 @@ fn continuation_survives_sleep_and_shares_send_retries() {
         }
         let wake = apply(
             &mut *engine,
-            EngineEventBody::Lifecycle {
-                lifecycle_kind: 2,
-                recovery_session_id: None,
-            },
+            EngineEventBody::Lifecycle { lifecycle_kind: 2 },
             7412,
         );
         assert_eq!(frames(&wake).len(), 8);
@@ -1389,9 +1362,8 @@ fn host_sleep_dreamy_deadline_and_admission_preserve_the_contract() {
     assert!(factory.create(runtime(), bootstrap(&bundle)).is_err());
     assert!(factory.bind_threshold_share(keys[1].clone()).is_err());
     factory.bind_threshold_share(keys[0].clone()).unwrap();
-    assert!(factory.preserves_engine_on_sleep());
     let mut boot = bootstrap(&bundle);
-    boot.finalized_execution_anchor.as_mut().unwrap().height = 1;
+    boot.finalized_execution_anchor.height = 1;
     assert!(factory.create(runtime(), boot).is_err());
     wake(&mut *engine);
     for now in [1001, 1101, 1201] {
@@ -1456,10 +1428,7 @@ fn host_sleep_dreamy_deadline_and_admission_preserve_the_contract() {
     );
     apply(
         &mut *engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 1,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 1 },
         1510,
     );
     assert_eq!(
@@ -1468,10 +1437,7 @@ fn host_sleep_dreamy_deadline_and_admission_preserve_the_contract() {
     );
     apply(
         &mut *engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 2,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 2 },
         1902,
     );
     assert!(!engine.status().recovery_complete);
@@ -1721,18 +1687,12 @@ fn partitions_are_bounded_isolate_forwarders_and_authenticate_the_whole_view() {
         }
         apply(
             &mut *engine,
-            EngineEventBody::Lifecycle {
-                lifecycle_kind: 1,
-                recovery_session_id: None,
-            },
+            EngineEventBody::Lifecycle { lifecycle_kind: 1 },
             1002,
         );
         apply(
             &mut *engine,
-            EngineEventBody::Lifecycle {
-                lifecycle_kind: 2,
-                recovery_session_id: None,
-            },
+            EngineEventBody::Lifecycle { lifecycle_kind: 2 },
             1100,
         );
         tick(&mut *engine, 1101);
@@ -2356,14 +2316,6 @@ fn cached_unbuffered_vote_target_requests_protocol_sync() {
 fn simulator_drives_real_engine_at_absolute_slot_boundary() {
     struct Ports(Vec<consensus_api::EngineActionIntent>);
     impl simulator::SimulationPorts for Ports {
-        fn persist(
-            &mut self,
-            _: u64,
-            delta: &consensus_api::StableDelta,
-        ) -> Result<(), consensus_api::EngineError> {
-            assert_eq!(delta.operations, [] as [consensus_api::StableKvOp; 0]);
-            Ok(())
-        }
         fn publish_content(
             &mut self,
             _: u64,
@@ -2388,10 +2340,7 @@ fn simulator_drives_real_engine_at_absolute_slot_boundary() {
     let mut host = simulator::SimulationHost::new(engine, 1, 4, 16).unwrap();
     let mut ports = Ports(vec![]);
     host.enqueue(
-        event(EngineEventBody::Lifecycle {
-            lifecycle_kind: 2,
-            recovery_session_id: None,
-        }),
+        event(EngineEventBody::Lifecycle { lifecycle_kind: 2 }),
         timing(800),
     )
     .unwrap();

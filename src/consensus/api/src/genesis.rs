@@ -1,5 +1,18 @@
 use crate::{FactoryError, ProtocolCodec};
-use types::{BlockId, GenesisBlockCore, GenesisContext, Hash32, NodeId, ProtocolId};
+use types::{
+    BlockId, ChainId, Epoch, GenesisBlockCore, GenesisContext, Hash32, NodeId, ProtocolId,
+};
+
+/// Genesis-bound committee domain shared by a protocol codec and its engine.
+#[derive(Clone, Debug)]
+pub struct ProtocolDomain {
+    pub chain_id: ChainId,
+    pub genesis_hash: Hash32,
+    pub epoch: Epoch,
+    pub membership_hash: Hash32,
+    /// Committee members in canonical order.
+    pub members: Vec<NodeId>,
+}
 
 /// Validates the common genesis projection, binds it to one protocol ID, and
 /// derives the canonical genesis block ID.
@@ -49,24 +62,22 @@ pub fn validate_local_voting_member(
     Ok(())
 }
 
-/// Checks that canonical genesis commits to the catalogs exposed by its codec.
+/// Checks that canonical genesis commits to the catalog exposed by its codec.
 ///
 /// # Errors
 ///
-/// Returns [`FactoryError`] when catalog hashing fails or either committed
-/// hash differs from the codec projection.
-pub fn validate_manifest_catalogs(
+/// Returns [`FactoryError`] when catalog hashing fails or the committed hash
+/// differs from the codec projection.
+pub fn validate_manifest_catalog(
     context: &GenesisContext,
     codec: &dyn ProtocolCodec,
 ) -> Result<(), FactoryError> {
-    let (payload, proof) = codec
-        .manifest_catalog_hashes()
+    let payload = codec
+        .manifest_catalog_hash()
         .map_err(|error| FactoryError::InvalidConfig(error.to_string()))?;
-    if context.manifest.payload_catalog_hash != payload
-        || context.manifest.native_proof_catalog_hash != proof
-    {
+    if context.manifest.payload_catalog_hash != payload {
         return Err(FactoryError::InvalidConfig(
-            "genesis catalog hashes do not match the protocol codec".to_owned(),
+            "genesis catalog hash does not match the protocol codec".to_owned(),
         ));
     }
     Ok(())

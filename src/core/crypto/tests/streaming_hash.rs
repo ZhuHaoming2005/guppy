@@ -1,13 +1,13 @@
 use borsh::{BorshSerialize, to_vec};
-use crypto::{CryptoError, domain_hash, execution_snapshot_manifest_id, hash_borsh};
+use crypto::{CryptoError, domain_hash, hash_borsh};
 use std::{
     cell::Cell,
     io::{self, Write},
     sync::Arc,
 };
 use types::{
-    ActionObjectRef, Address32, Balance, BlockId, BootId, CanonicalActionBody, ChainId,
-    ExecutionSnapshotManifest, Hash32, NodeId, Nonce, StateSnapshotAccount, strict_encode,
+    ActionObjectRef, Address32, Balance, BootId, CanonicalActionBody, Hash32, NodeId, Nonce,
+    StateSnapshotAccount,
 };
 
 fn assert_matches_materialized<T: BorshSerialize>(domain: &str, value: &T) {
@@ -43,29 +43,6 @@ fn tuples_and_nested_shared_payloads_match_materialized_hashes() {
             &(NodeId(1), BootId([5; 32]), 6_u64, 7_u64, 8_u32, intent),
         );
     }
-}
-
-#[test]
-fn execution_snapshot_canonical_bytes_have_the_typed_snapshot_id() {
-    let snapshot = ExecutionSnapshotManifest {
-        chain_id: ChainId([1; 32]),
-        genesis_hash: Hash32([2; 32]),
-        anchor_block_id: BlockId([3; 32]),
-        height: 4,
-        state_root: Hash32([5; 32]),
-        account_count: 0,
-        page_accounts: 64,
-        first_page: None,
-    };
-    let canonical = strict_encode(&snapshot).unwrap();
-    assert_eq!(
-        execution_snapshot_manifest_id(&snapshot)
-            .unwrap()
-            .into_bytes(),
-        domain_hash("sync/execution-manifest", &canonical)
-            .unwrap()
-            .into_bytes()
-    );
 }
 
 #[test]

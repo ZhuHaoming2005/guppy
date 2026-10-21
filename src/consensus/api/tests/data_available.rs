@@ -1,17 +1,13 @@
 use consensus_api::{AvailableObject, EngineEvent, EngineEventBody};
 use types::{
-    ActionId, ActionObjectKind, ActionObjectRef, BlockId, Hash32, RecoverySessionId,
-    SyncObjectSelector, WorkRequestId, strict_decode, strict_encode,
+    ActionId, ActionObjectKind, ActionObjectRef, BlockId, Hash32, SyncObjectSelector,
+    WorkRequestId, strict_decode, strict_encode,
 };
 
 #[test]
 fn shared_data_available_preserves_the_complete_owned_event_encoding() {
     for count in 0_u8..=2 {
-        for (source_kind, recovery_session_id) in [
-            (1_u8, Some(RecoverySessionId([0x41; 32]))),
-            (2, None),
-            (3, None),
-        ] {
+        for source_kind in [2_u8, 3] {
             let work_request_id = WorkRequestId([0x31; 32]);
             let source_action_id = ActionId([0x32; 32]);
             let selector = SyncObjectSelector::Block {
@@ -35,7 +31,6 @@ fn shared_data_available_preserves_the_complete_owned_event_encoding() {
                 source_action_id,
                 selector.clone(),
                 source_kind,
-                recovery_session_id,
                 objects.clone(),
             ))
             .expect("owned DataAvailable encoding");
@@ -46,7 +41,6 @@ fn shared_data_available_preserves_the_complete_owned_event_encoding() {
                     source_action_id,
                     selector,
                     source_kind,
-                    recovery_session_id,
                     objects: objects.into(),
                 },
             };

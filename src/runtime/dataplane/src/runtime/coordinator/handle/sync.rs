@@ -4,7 +4,7 @@ use super::{
     Arc, AvailableObject, BlockSyncResolvePlan, BytePermit, CoordinatorCommand, CoordinatorHandle,
     ExecutedBlock, HostHandle, ImportedSyncObjects, ParentReplayResult, ParentState, PeerBlockPlan,
     Result, SPECULATIVE_CACHE_FULL, SyncObjectSelector, SyncResolvePlan, anyhow, bail, ensure,
-    materialize_block_sync_objects, peer_input_charge, prepare_peer_blocks,
+    peer_input_charge, prepare_peer_blocks,
 };
 use anyhow::Context;
 use types::Validate;
@@ -15,10 +15,8 @@ impl CoordinatorHandle {
         block_id: types::BlockId,
     ) -> Result<Option<Arc<[u8]>>> {
         let mut objects = self.materialize_block_sync(BlockSyncResolvePlan {
-            selector: SyncObjectSelector::Block { block_id },
-            captured_head_first: Vec::new(),
-            durable_head: Some(block_id),
-            durable_max_blocks: 1,
+            block_id,
+            captured: None,
         })?;
         Ok(objects
             .pop()
@@ -117,13 +115,6 @@ impl CoordinatorHandle {
         before_materialize: impl FnOnce(),
     ) -> Result<Vec<AvailableObject>> {
         selector.validate()?;
-        let archive_selector = match &selector {
-            SyncObjectSelector::ProtocolObject {
-                protocol_object_kind,
-                object_id,
-            } => Some((*protocol_object_kind, *object_id)),
-            _ => None,
-        };
         let plan = self.call(false, |reply| CoordinatorCommand::CaptureSync {
             lifecycle_generation,
             selector,
@@ -131,40 +122,7 @@ impl CoordinatorHandle {
         })?;
         before_materialize();
         match plan {
-            SyncResolvePlan::Immediate(objects) => {
-                if !objects.is_empty() {
-                    return Ok(objects);
-                }
-                if let Some((protocol_object_kind, object_id)) = archive_selector {
-                    let mut response = self
-                        .ledger
-                        .try_load_public_protocol_object(
-                            object_id,
-                            self.peer_max_object_bytes
-                                .min(self.peer_max_canonical_bytes),
-                        )?
-                        .wait()??;
-                    let Some(bytes) = response.take() else {
-                        return Ok(Vec::new());
-                    };
-                    let kind = self
-                        .protocol_bundle
-                        .codec()
-                        .identify_protocol_object(object_id, &bytes)?;
-                    ensure!(
-                        kind == protocol_object_kind,
-                        "archived protocol object kind differs from selector"
-                    );
-                    return Ok(vec![AvailableObject {
-                        object_ref: types::ActionObjectRef {
-                            object_kind: types::ActionObjectKind::ProtocolObject,
-                            object_id,
-                        },
-                        canonical_bytes: bytes,
-                    }]);
-                }
-                Ok(objects)
-            }
+            SyncResolvePlan::Immediate(objects) => Ok(objects),
             SyncResolvePlan::Blocks(plan) => self.materialize_block_sync(plan),
         }
     }
@@ -173,63 +131,49 @@ impl CoordinatorHandle {
         &self,
         plan: BlockSyncResolvePlan,
     ) -> Result<Vec<AvailableObject>> {
-        let BlockSyncResolvePlan {
-            selector,
-            captured_head_first,
-            durable_head,
-            durable_max_blocks,
-        } = plan;
-        let stop_block_id_exclusive = match &selector {
-            SyncObjectSelector::Block { .. } => None,
-            SyncObjectSelector::BlockAncestry {
-                stop_block_id_exclusive,
-                ..
-            } => *stop_block_id_exclusive,
-            _ => bail!("block sync plan has a non-block selector"),
-        };
-        let captured_bytes = captured_head_first
-            .iter()
-            .try_fold(0_usize, |total, block| {
-                total
-                    .checked_add(
-                        block
-                            .canonical_bytes
-                            .as_ref()
-                            .ok_or_else(|| "captured block sync body is not resident".to_owned())?
-                            .len(),
-                    )
-                    .ok_or_else(|| "captured block sync byte charge overflowed".to_owned())
-            })
-            .map_err(anyhow::Error::msg)?;
-        let durable_response_bytes = self
-            .peer_max_canonical_bytes
-            .checked_sub(captured_bytes)
-            .context("captured blocks exceed max_sync_session_bytes")?;
-        let stored = if let Some(head_block_id) = durable_head {
-            Some(
-                self.ledger
-                    .try_load_block_ancestry(
-                        head_block_id,
-                        stop_block_id_exclusive,
-                        durable_max_blocks,
-                        durable_response_bytes,
-                    )?
-                    .wait()??,
-            )
+        let BlockSyncResolvePlan { block_id, captured } = plan;
+        let canonical_bytes = if let Some(block) = captured {
+            ensure!(
+                block.value.block_id == block_id,
+                "captured block sync differs from its selector"
+            );
+            block
+                .canonical_bytes
+                .context("captured block sync body is not resident")?
+                .to_vec()
         } else {
-            None
+            let mut response = self
+                .ledger
+                .try_load_sync_block(block_id, self.peer_max_canonical_bytes)?
+                .wait()??;
+            let Some(stored) = response.take() else {
+                return Ok(Vec::new());
+            };
+            ensure!(
+                stored.block_id == block_id
+                    && stored.parent_block_id == stored.block.header.parent_block_id
+                    && stored.height == stored.block.header.height
+                    && stored.state_root == stored.block.header.state_root,
+                "stored block sync projection differs from its block"
+            );
+            ensure!(
+                crypto::block_id(&stored.block.header)? == block_id,
+                "block sync object ID differs from its block"
+            );
+            types::strict_encode(&stored.block)?
         };
-        let stored_head_first = stored
-            .as_ref()
-            .map_or(&[][..], |response| response.as_slice());
-        materialize_block_sync_objects(
-            &selector,
-            &captured_head_first,
-            stored_head_first,
-            self.peer_max_object_bytes,
-            self.peer_max_canonical_bytes,
-        )
-        .map_err(anyhow::Error::msg)
+        ensure!(
+            !canonical_bytes.is_empty() && canonical_bytes.len() <= self.peer_max_object_bytes,
+            "block sync object exceeds max_sync_object_bytes"
+        );
+        ensure!(
+            canonical_bytes.len() <= self.peer_max_canonical_bytes,
+            "block sync response exceeds max_sync_session_bytes"
+        );
+        Ok(vec![AvailableObject {
+            object_ref: super::super::regular_block_ref(block_id),
+            canonical_bytes,
+        }])
     }
 
     pub(in crate::runtime) async fn import_peer_sync(
@@ -239,24 +183,8 @@ impl CoordinatorHandle {
         selector: SyncObjectSelector,
         objects: Vec<AvailableObject>,
     ) -> Result<ImportedSyncObjects> {
-        if matches!(selector, SyncObjectSelector::BlockAncestry { .. }) {
-            return self
-                .import_block_content(lifecycle_generation, selector, objects)
-                .await
-                .map(|objects| ImportedSyncObjects {
-                    objects,
-                    execution: None,
-                });
-        }
         let this = self.clone();
-        ensure!(
-            !matches!(selector, SyncObjectSelector::ExecutionSnapshot { .. }),
-            "execution snapshots are unsupported"
-        );
-        if !matches!(
-            selector,
-            SyncObjectSelector::Block { .. } | SyncObjectSelector::BlockAncestry { .. }
-        ) {
+        if !matches!(selector, SyncObjectSelector::Block { .. }) {
             return tokio::task::spawn_blocking(move || {
                 if let SyncObjectSelector::ProtocolObject {
                     protocol_object_kind,
@@ -294,18 +222,14 @@ impl CoordinatorHandle {
         }
         let permit = self.peer_block_input_permit(&objects)?;
         tokio::task::spawn_blocking(move || {
-            let prepared = prepare_peer_blocks(this.genesis_block_id, selector, objects, permit)?;
-            let _replayed_parent = if let Some((_, first)) = prepared.decoded_head_first.last() {
-                match this.ensure_parent_blocking(
-                    host.as_ref(),
-                    lifecycle_generation,
-                    first.header.parent_block_id,
-                )? {
-                    ParentReplayResult::Ready(execution) => execution,
-                    ParentReplayResult::Retry | ParentReplayResult::Unavailable => None,
-                }
-            } else {
-                None
+            let prepared = prepare_peer_blocks(selector, objects, permit)?;
+            let _replayed_parent = match this.ensure_parent_blocking(
+                host.as_ref(),
+                lifecycle_generation,
+                prepared.block.header.parent_block_id,
+            )? {
+                ParentReplayResult::Ready(execution) => execution,
+                ParentReplayResult::Retry | ParentReplayResult::Unavailable => None,
             };
             let mut plan = this.call(false, |reply| CoordinatorCommand::CapturePeerBlocks {
                 lifecycle_generation,
@@ -373,16 +297,12 @@ impl CoordinatorHandle {
         let permit = self.peer_block_input_permit(&objects)?;
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            let page = prepare_peer_blocks(this.genesis_block_id, selector, objects, permit)?;
-            let prepared = page
-                .decoded_head_first
-                .into_iter()
-                .map(|(block_id, block)| {
-                    this.consensus_verifier
-                        .prepare_block_content(block_id, block)
-                        .map_err(|error| anyhow!(error.to_string()))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let page = prepare_peer_blocks(selector, objects, permit)?;
+            let prepared = vec![
+                this.consensus_verifier
+                    .prepare_block_content(page.block_id, page.block)
+                    .map_err(|error| anyhow!(error.to_string()))?,
+            ];
             this.call(false, |reply| CoordinatorCommand::CachePeerBlockContent {
                 lifecycle_generation,
                 prepared,

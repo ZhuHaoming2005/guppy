@@ -1653,240 +1653,43 @@ fn recent_chain_rejects_incomplete_or_mispositioned_transaction_index() {
 }
 
 #[test]
-fn block_ancestry_is_newest_first_bounded_exclusive_and_stops_at_missing_parent() {
+fn sync_block_is_byte_bounded_and_omits_the_certificate() {
     let mut store = initialized_memory_store();
     let genesis = store.load_head().expect("head").expect("initialized");
-    let first = commit_for(genesis, 64, 84, 100);
-    let first_id = first.block_id;
-    let first_head = commit_one(&mut store, first).head;
-    let second = commit_for(first_head, 65, 85, 200);
-    let second_id = second.block_id;
-    let second_head = commit_one(&mut store, second).head;
-    let third = commit_for(second_head, 66, 86, 300);
-    let third_id = third.block_id;
-    commit_one(&mut store, third);
+    let commit = wide_commit_for(genesis, 81, 256, 0, 0);
+    let block_id = commit.block_id;
+    let block_bytes = to_vec(commit.block.as_ref()).expect("block bytes").len();
+    commit_one(&mut store, commit);
 
-    let bounded = store
-        .load_block_ancestry(third_id, None, 2, usize::MAX)
-        .expect("load bounded ancestry");
+    let loaded = store
+        .load_sync_block(block_id, block_bytes)
+        .expect("exact byte budget")
+        .expect("block fits its budget");
+    assert_eq!(loaded.block_id, block_id);
+    assert!(loaded.certificate.is_none());
     assert_eq!(
-        bounded
-            .iter()
-            .map(|block| block.block_id)
-            .collect::<Vec<_>>(),
-        vec![third_id, second_id],
+        store
+            .load_sync_block(block_id, block_bytes - 1)
+            .expect("insufficient byte budget"),
+        None
     );
     assert_eq!(
         store
-            .load_block_ancestry(third_id, Some(second_id), 8, usize::MAX)
-            .expect("load stop-exclusive ancestry")
-            .iter()
-            .map(|block| block.block_id)
-            .collect::<Vec<_>>(),
-        vec![third_id],
-    );
-    assert_eq!(
-        store
-            .load_block_ancestry(third_id, Some(third_id), 8, usize::MAX)
-            .expect("head equals stop"),
-        [] as [StoredBlock; 0]
-    );
-    assert_eq!(
-        store
-            .load_block_ancestry(third_id, None, 0, usize::MAX)
-            .expect("zero bound"),
-        [] as [StoredBlock; 0]
-    );
-    assert_eq!(
-        store
-            .load_block_ancestry(BlockId::new([0xee; 32]), None, 8, usize::MAX)
-            .expect("missing head"),
-        [] as [StoredBlock; 0]
+            .load_sync_block(BlockId::new([0xee; 32]), usize::MAX)
+            .expect("missing block"),
+        None
     );
 
-    store
-        .connection
-        .execute("DELETE FROM tx_index WHERE block_height = 2", [])
-        .expect("remove retained parent transaction index");
     store
         .connection
         .execute(
-            "DELETE FROM finalized_blocks WHERE block_id = ?1",
-            [second_id.as_bytes().as_slice()],
+            "UPDATE finalized_blocks SET state_root = ?1 WHERE block_id = ?2",
+            params![[0x77_u8; 32].as_slice(), block_id.as_bytes().as_slice()],
         )
-        .expect("remove retained parent");
-    assert_eq!(
-        store
-            .load_block_ancestry(third_id, None, 8, usize::MAX)
-            .expect("ancestry stops at missing parent")
-            .iter()
-            .map(|block| block.block_id)
-            .collect::<Vec<_>>(),
-        vec![third_id],
-    );
-    assert!(store.load_block(first_id).expect("first block").is_some());
-}
-
-#[test]
-fn block_ancestry_stops_at_the_canonical_response_byte_budget() {
-    const TRANSACTIONS_PER_BLOCK: usize = 256;
-    let mut store = initialized_memory_store();
-    let genesis = store.load_head().expect("head").expect("initialized");
-    let first = wide_commit_for(genesis, 81, TRANSACTIONS_PER_BLOCK, 0, 0);
-    let first_id = first.block_id;
-    let first_head = commit_one(&mut store, first).head;
-    let second = wide_commit_for(
-        first_head,
-        82,
-        TRANSACTIONS_PER_BLOCK,
-        0,
-        u64::try_from(TRANSACTIONS_PER_BLOCK).expect("transaction count fits u64"),
-    );
-    let second_id = second.block_id;
-    let second_bytes = to_vec(second.block.as_ref())
-        .expect("second block bytes")
-        .len();
-    let second_head = commit_one(&mut store, second).head;
-    let third = wide_commit_for(
-        second_head,
-        83,
-        TRANSACTIONS_PER_BLOCK,
-        0,
-        u64::try_from(TRANSACTIONS_PER_BLOCK * 2).expect("transaction offset fits u64"),
-    );
-    let third_id = third.block_id;
-    let third_bytes = to_vec(third.block.as_ref())
-        .expect("third block bytes")
-        .len();
-    commit_one(&mut store, third);
-
-    let two_block_budget = third_bytes
-        .checked_add(second_bytes)
-        .expect("two-block ancestry budget");
-    let bounded = store
-        .load_block_ancestry(third_id, None, 3, two_block_budget)
-        .expect("byte-bounded ancestry");
-    assert_eq!(
-        bounded
-            .iter()
-            .map(|block| block.block_id)
-            .collect::<Vec<_>>(),
-        vec![third_id, second_id]
-    );
-    assert!(bounded.iter().all(|block| block.certificate.is_none()));
-
-    assert_eq!(
-        store
-            .load_block_ancestry(third_id, None, 3, third_bytes)
-            .expect("exact newest-block budget")
-            .iter()
-            .map(|block| block.block_id)
-            .collect::<Vec<_>>(),
-        vec![third_id]
-    );
-    assert_eq!(
-        store
-            .load_block_ancestry(third_id, None, 3, third_bytes - 1)
-            .expect("insufficient newest-block budget"),
-        [] as [StoredBlock; 0]
-    );
-    assert!(store.load_block(first_id).expect("oldest block").is_some());
-}
-
-#[test]
-fn block_ancestry_byte_budget_bounds_sql_work_before_sorting() {
-    const BLOCK_BYTES: usize = 4_096;
-    const BLOCK_COUNT: usize = 128;
-    let mut store = initialized_memory_store();
-    let mut head = store.load_head().expect("head").expect("initialized");
-    for marker in 20_u8..148 {
-        let mut batch = commit_for(head, marker, marker, 100);
-        let block = Arc::make_mut(&mut batch.block);
-        let fixed_bytes = batch.canonical_block_bytes.len() - block.body.0[0].unsigned.memo.len();
-        block.body.0[0]
-            .unsigned
-            .memo
-            .resize(BLOCK_BYTES - fixed_bytes, marker);
-        block.header.body_bytes =
-            u32::try_from(to_vec(&block.body).expect("body").len()).expect("body length fits u32");
-        refresh_canonical_block_bytes(&mut batch);
-        assert_eq!(batch.canonical_block_bytes.len(), BLOCK_BYTES);
-        head = commit_one(&mut store, batch).head;
-    }
-
-    let measure = |max_blocks, max_bytes| {
-        store
-            .connection
-            .prepare_cached(BLOCK_ANCESTRY_QUERY)
-            .expect("cached ancestry statement")
-            .reset_status(rusqlite::StatementStatus::VmStep);
-        let blocks = store
-            .load_block_ancestry(head.block_id, None, max_blocks, max_bytes)
-            .expect("ancestry query");
-        let steps = store
-            .connection
-            .prepare_cached(BLOCK_ANCESTRY_QUERY)
-            .expect("same ancestry statement")
-            .reset_status(rusqlite::StatementStatus::VmStep);
-        assert!(steps > 0, "the counter must observe the executed SQL");
-        (blocks, steps)
-    };
-
-    let (count_bounded, short_steps) = measure(2, BLOCK_BYTES * 2);
-    let (byte_bounded, bounded_steps) = measure(u32::MAX as usize, BLOCK_BYTES * 2);
-    assert_eq!(byte_bounded, count_bounded);
-    assert_eq!(byte_bounded.len(), 2);
-    assert!(
-        bounded_steps <= short_steps * 2,
-        "8 KiB must stop recursive SQL work, not only trim its result: \
-         short={short_steps}, byte-bounded={bounded_steps}"
-    );
-
-    let (all, full_steps) = measure(u32::MAX as usize, BLOCK_BYTES * BLOCK_COUNT);
-    assert_eq!(all.len(), BLOCK_COUNT);
-    assert!(full_steps > bounded_steps * 8);
-    assert_eq!(all.first().expect("newest").height, BLOCK_COUNT as u64);
-    assert_eq!(all.last().expect("oldest").height, 1);
-}
-
-#[test]
-fn block_ancestry_rejects_parent_height_discontinuity() {
-    let mut store = initialized_memory_store();
-    let genesis = store.load_head().expect("head").expect("initialized");
-    let first = commit_for(genesis, 67, 87, 100);
-    let first_id = first.block_id;
-    let first_head = commit_one(&mut store, first).head;
-    let second = commit_for(first_head, 68, 88, 200);
-    let second_head = commit_one(&mut store, second).head;
-    let third = commit_for(second_head, 69, 89, 300);
-    let third_id = third.block_id;
-    commit_one(&mut store, third);
-
-    let mut third_block = store
-        .load_block(third_id)
-        .expect("load third block")
-        .expect("third block exists")
-        .block;
-    third_block.header.parent_block_id = first_id;
-    store
-        .connection
-        .execute(
-            "UPDATE finalized_blocks
-             SET parent_block_id = ?1, block_bytes = ?2
-             WHERE block_id = ?3",
-            params![
-                first_id.as_bytes().as_slice(),
-                to_vec(&third_block).expect("encode discontinuous block"),
-                third_id.as_bytes().as_slice(),
-            ],
-        )
-        .expect("inject ancestry discontinuity");
-
+        .expect("inject projection mismatch");
     assert!(matches!(
-        store.load_block_ancestry(third_id, None, 3, usize::MAX),
-        Err(StoreError::Corrupt(
-            "block ancestry is not parent-and-height contiguous"
-        ))
+        store.load_sync_block(block_id, usize::MAX),
+        Err(StoreError::Corrupt(_))
     ));
 }
 
@@ -2215,7 +2018,6 @@ fn wide_commit_for(
         .expect("canonical block bytes")
         .into();
     CommitBatch {
-        protocol_objects: Box::default(),
         expected_parent: parent,
         block_id: BlockId::new([block_marker; 32]),
         block,
@@ -2287,7 +2089,6 @@ fn commit_for(parent: Head, block_marker: u8, tx_marker: u8, account_balance: u1
         .expect("canonical block bytes")
         .into();
     CommitBatch {
-        protocol_objects: Box::default(),
         expected_parent: parent,
         block_id: BlockId::new([block_marker; 32]),
         block,
@@ -2320,121 +2121,6 @@ fn signed_transfer(marker: u8) -> SignedTransfer {
             memo: vec![marker],
         },
         signature: Ed25519Signature::new([marker; 64]),
-    }
-}
-
-#[test]
-fn public_protocol_objects_commit_atomically_and_survive_reopen() {
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("archive.sqlite3");
-    let mut store = Store::open(StoreMode::default_at(&path)).unwrap();
-    store.initialize(&initial_state(7)).unwrap();
-    let expected = store.load_finalized_cursor().unwrap().unwrap();
-    let object = types::ContentAttachment {
-        object_kind: types::ActionObjectKind::ProtocolObject,
-        object_id: Hash32([2; 32]),
-        canonical_bytes: vec![7; 128],
-    };
-    let first =
-        commit_for(expected.head, 81, 101, 1_001).with_protocol_objects(vec![object.clone()]);
-    let cursor = store
-        .commit_finalized_batch(&FinalizedBatch {
-            expected,
-            delivered_slots: NonZeroU64::new(1).unwrap(),
-            blocks: vec![first],
-        })
-        .unwrap();
-    drop(store);
-    let mut store = Store::open(StoreMode::default_at(&path)).unwrap();
-    assert_eq!(
-        store
-            .load_public_protocol_object(object.object_id, 128)
-            .unwrap(),
-        Some(object.canonical_bytes.clone())
-    );
-    assert!(
-        store
-            .load_public_protocol_object(object.object_id, 127)
-            .is_err()
-    );
-    assert_eq!(
-        store
-            .load_public_protocol_object(Hash32([9; 32]), 128)
-            .unwrap(),
-        None
-    );
-    let new_object = types::ContentAttachment {
-        object_id: Hash32([1; 32]),
-        ..object.clone()
-    };
-    let mut collision = object.clone();
-    collision.canonical_bytes[0] ^= 1;
-    let second = commit_for(cursor.head, 82, 102, 1_002)
-        .with_protocol_objects(vec![new_object.clone(), collision]);
-    let second_id = second.block_id();
-    assert!(
-        store
-            .commit_finalized_batch(&FinalizedBatch {
-                expected: cursor,
-                delivered_slots: NonZeroU64::new(1).unwrap(),
-                blocks: vec![second],
-            })
-            .is_err()
-    );
-    assert_eq!(store.load_finalized_cursor().unwrap(), Some(cursor));
-    assert!(store.load_block(second_id).unwrap().is_none());
-    assert!(
-        store
-            .load_public_protocol_object(new_object.object_id, 128)
-            .unwrap()
-            .is_none()
-    );
-    let second =
-        commit_for(cursor.head, 82, 102, 1_002).with_protocol_objects(vec![object.clone()]);
-    store
-        .commit_finalized_batch(&FinalizedBatch {
-            expected: cursor,
-            delivered_slots: NonZeroU64::new(1).unwrap(),
-            blocks: vec![second],
-        })
-        .unwrap();
-    assert_eq!(
-        store
-            .load_public_protocol_object(object.object_id, 128)
-            .unwrap(),
-        Some(object.canonical_bytes)
-    );
-}
-
-#[test]
-fn unsupported_private_projection_is_rejected_without_mutating_the_ledger() {
-    for insert in [
-        "INSERT INTO protocol_state_meta VALUES(1, 1)",
-        "INSERT INTO protocol_state VALUES(x'01', x'02')",
-        "INSERT INTO protocol_blocks VALUES(zeroblob(32), 1, x'01')",
-    ] {
-        let store = initialized_memory_store();
-        let cursor = store.load_finalized_cursor().unwrap();
-        let accounts = store.load_accounts().unwrap();
-        store.reject_private_protocol_state().unwrap();
-        store.connection.execute(insert, []).unwrap();
-        assert!(matches!(
-            store.reject_private_protocol_state(),
-            Err(StoreError::Corrupt(_))
-        ));
-        assert_eq!(store.load_finalized_cursor().unwrap(), cursor);
-        assert_eq!(store.load_accounts().unwrap(), accounts);
-        let rows: i64 = store
-            .connection
-            .query_row(
-                "SELECT (SELECT count(*) FROM protocol_state_meta)
-                  + (SELECT count(*) FROM protocol_state)
-                  + (SELECT count(*) FROM protocol_blocks)",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(rows, 1);
     }
 }
 

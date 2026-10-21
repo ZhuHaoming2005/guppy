@@ -255,7 +255,7 @@ fn patricia_state_roots_have_frozen_golden_vectors() {
 }
 
 #[test]
-fn delivery_batch_hashes_match_materialized_bytes_and_preserve_validation() {
+fn delivery_batch_id_matches_materialized_bytes_and_preserves_validation() {
     for count in [1_u32, 2, 3, 4, 64] {
         let mut core = DeliveryBatchCore {
             deliveries: (0..count)
@@ -286,42 +286,12 @@ fn delivery_batch_hashes_match_materialized_bytes_and_preserve_validation() {
             batch_id,
             DeliveryBatchId(domain_hash("ledger/delivery-batch", &canonical).unwrap().0),
         );
-        let decision_evidence_id = DecisionEvidenceId([5; 32]);
-        let mut evidence = DeliveryBatchEvidence {
-            delivery_batch_id: batch_id,
-            decision_evidence_id,
-            evidence_bundles: core
-                .deliveries
-                .iter()
-                .enumerate()
-                .map(|(index, delivery)| FinalityEvidenceBundle {
-                    delivery_core: delivery.clone(),
-                    decision_evidence_id,
-                    delivery_ancestry_index: Some(u32::try_from(index).unwrap()),
-                })
-                .collect(),
-        };
-        let canonical = borsh::to_vec(&evidence).unwrap();
-        assert_eq!(
-            delivery_batch_evidence_id(&evidence).unwrap(),
-            domain_hash("ledger/delivery-batch-evidence", &canonical).unwrap(),
-        );
-
         core.deliveries.clear();
         assert!(matches!(
             delivery_batch_id(&core),
             Err(CryptoError::Validation(ValidationError::Required {
                 field: "DeliveryBatchCore.deliveries",
             })),
-        ));
-        evidence.evidence_bundles[0].decision_evidence_id = DecisionEvidenceId([6; 32]);
-        assert!(matches!(
-            delivery_batch_evidence_id(&evidence),
-            Err(CryptoError::Validation(
-                ValidationError::ProjectionMismatch {
-                    field: "DeliveryBatchEvidence.decision_evidence_id",
-                }
-            )),
         ));
     }
 }
@@ -369,7 +339,6 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
             }),
         },
         logical_ancestry_headers: vec![first.clone(), second],
-        native_proof_evidence: None,
     };
     validate_decision_evidence(&evidence).unwrap();
 
@@ -427,13 +396,11 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
         epoch: decision.epoch,
     };
     let finality_reference = FinalityReferenceCore {
-        reference_kind: FinalityReferenceKind::AdapterOnly,
         consensus_position: decision.consensus_position.clone(),
         decision_identity: decision_identity(decision).unwrap(),
         delivery_id: delivery_id(&delivery).unwrap(),
         decision_evidence_id: evidence_id,
         ancestry_path_digest: ancestry_path_digest(&[first_id, second_id]).unwrap(),
-        native_proof: None,
     };
     let match_digest = receipt_match_digest(&match_core).unwrap();
     let signature_digest = receipt_signature_digest(match_digest, &finality_reference).unwrap();
@@ -451,16 +418,10 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
     );
 
     let authoritative = ValidatedDecisionEvidence::new(&evidence).unwrap();
-    let structural = ValidatedDecisionEvidenceStructure::new(&evidence).unwrap();
     assert_eq!(authoritative.id(), evidence_id);
     assert_eq!(authoritative.ancestry_ids(), &[first_id, second_id]);
-    assert_eq!(structural.id(), evidence_id);
     assert_eq!(
         authoritative.validate_receipt(&receipt, &member).unwrap(),
-        match_digest
-    );
-    assert_eq!(
-        structural.validate_receipt(&receipt, &member).unwrap(),
         match_digest
     );
 
@@ -488,12 +449,8 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
             .unwrap(),
         head_digest
     );
-    assert_eq!(
-        structural.validate_receipt(&head_receipt, &member).unwrap(),
-        head_digest
-    );
 
-    let mutations: [fn(&mut ReplicaFinalizedReceipt); 11] = [
+    let mutations: [fn(&mut ReplicaFinalizedReceipt); 9] = [
         |receipt| receipt.match_core.tx_index = 1,
         |receipt| {
             receipt.finality_reference.decision_evidence_id.0[0] ^= 1;
@@ -507,13 +464,6 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
         |receipt| receipt.match_core.chain_id.0[0] ^= 1,
         |receipt| receipt.match_core.state_root.0[0] ^= 1,
         |receipt| receipt.match_core.block_id.0[0] ^= 1,
-        |receipt| receipt.finality_reference.reference_kind = FinalityReferenceKind::Direct,
-        |receipt| {
-            receipt.finality_reference.native_proof = Some(NativeProofRef {
-                native_proof_kind: 1,
-                native_proof_digest: Hash32([0x85; 32]),
-            });
-        },
     ];
     for (index, mutate) in mutations.into_iter().enumerate() {
         let mut tampered = receipt.clone();
@@ -529,20 +479,11 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
             authoritative.validate_receipt(&tampered, &member).is_err(),
             "mutation {index}"
         );
-        assert!(
-            structural.validate_receipt(&tampered, &member).is_err(),
-            "mutation {index}"
-        );
     }
     let mut invalid_signature = receipt.clone();
     invalid_signature.signature.0[0] ^= 1;
     assert!(
         authoritative
-            .validate_receipt(&invalid_signature, &member)
-            .is_err()
-    );
-    assert!(
-        structural
             .validate_receipt(&invalid_signature, &member)
             .is_err()
     );
@@ -553,15 +494,9 @@ fn decision_evidence_recomputes_every_ancestry_block_id() {
             .validate_receipt(&receipt, &wrong_member)
             .is_err()
     );
-    assert!(
-        structural
-            .validate_receipt(&receipt, &wrong_member)
-            .is_err()
-    );
 
     evidence.logical_ancestry_headers[0].state_root.0[0] ^= 1;
     assert!(evidence.validate().is_ok());
     assert!(validate_decision_evidence(&evidence).is_err());
     assert!(ValidatedDecisionEvidence::new(&evidence).is_err());
-    assert!(ValidatedDecisionEvidenceStructure::new(&evidence).is_err());
 }

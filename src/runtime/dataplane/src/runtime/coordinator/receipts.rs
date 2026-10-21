@@ -1,10 +1,9 @@
 //! On-demand receipts over finalized store projections.
 
 use super::{
-    BlockFinalityRecord, BlockValue, ClientNativeProofPolicy, DecisionEvidence, DecisionValue,
-    DeliveryBatchCore, DeliveryCore, FinalityEvidenceBundle, FinalityReferenceCore,
-    FinalityReferenceKind, FinalizedCursor, Head, NativeProofRef, NodeId, NonZeroU64,
-    ReceiptMatchCore, ReplicaFinalizedReceipt, Result,
+    BlockFinalityRecord, BlockValue, DecisionEvidence, DecisionValue, DeliveryBatchCore,
+    DeliveryCore, FinalityEvidenceBundle, FinalityReferenceCore, FinalizedCursor, Head, NodeId,
+    NonZeroU64, ReceiptMatchCore, ReplicaFinalizedReceipt, Result,
 };
 
 pub(in crate::runtime) fn delivered_slots(
@@ -37,12 +36,10 @@ pub(in crate::runtime) fn delivered_slots(
 pub(in crate::runtime) struct ReceiptSigningContext<'a> {
     pub(in crate::runtime) node_id: NodeId,
     pub(in crate::runtime) signing_key: &'a crypto::Ed25519KeyPair,
-    pub(in crate::runtime) native_proof_policy: ClientNativeProofPolicy,
 }
 
 pub(super) struct PreparedReceiptBlock {
     pub(super) block: store::StoredFinalizedBlock,
-    pub(super) native_proof_policy: ClientNativeProofPolicy,
     evidence: DecisionEvidence,
     bundle: FinalityEvidenceBundle,
     reference: FinalityReferenceCore,
@@ -51,10 +48,7 @@ pub(super) struct PreparedReceiptBlock {
 }
 
 impl PreparedReceiptBlock {
-    pub(super) fn new(
-        block: store::StoredFinalizedBlock,
-        native_proof_policy: ClientNativeProofPolicy,
-    ) -> Result<Self, String> {
+    pub(super) fn new(block: store::StoredFinalizedBlock) -> Result<Self, String> {
         let encoded_record = block
             .certificate
             .as_deref()
@@ -126,34 +120,18 @@ impl PreparedReceiptBlock {
             delivery_ancestry_index,
         };
         let delivery = &evidence_bundle.delivery_core;
-        let reference_kind = if native_proof_policy == ClientNativeProofPolicy::None {
-            FinalityReferenceKind::AdapterOnly
-        } else if suffix_ids.len() == 1 {
-            FinalityReferenceKind::Direct
-        } else {
-            FinalityReferenceKind::Prefix
-        };
         let decision_evidence_id = validated_evidence.id();
-        let finality_reference =
-            FinalityReferenceCore {
-                reference_kind,
-                consensus_position: delivery.consensus_position.clone(),
-                decision_identity: delivery.decision_identity,
-                delivery_id: crypto::delivery_id(delivery).map_err(|error| error.to_string())?,
-                decision_evidence_id,
-                ancestry_path_digest: crypto::ancestry_path_digest(suffix_ids)
-                    .map_err(|error| error.to_string())?,
-                native_proof: record.decision_evidence.native_proof_evidence.as_ref().map(
-                    |proof| NativeProofRef {
-                        native_proof_kind: proof.native_proof_kind,
-                        native_proof_digest: proof.native_proof_digest,
-                    },
-                ),
-            };
+        let finality_reference = FinalityReferenceCore {
+            consensus_position: delivery.consensus_position.clone(),
+            decision_identity: delivery.decision_identity,
+            delivery_id: crypto::delivery_id(delivery).map_err(|error| error.to_string())?,
+            decision_evidence_id,
+            ancestry_path_digest: crypto::ancestry_path_digest(suffix_ids)
+                .map_err(|error| error.to_string())?,
+        };
         let tx_count = ancestry_header.tx_count;
         Ok(Self {
             block,
-            native_proof_policy,
             evidence: record.decision_evidence,
             bundle: evidence_bundle,
             reference: finality_reference,
@@ -172,13 +150,6 @@ impl PreparedReceiptBlock {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<types::BlockHeader>()),
             )
-            .saturating_add(
-                self.evidence
-                    .native_proof_evidence
-                    .as_ref()
-                    .and_then(|proof| proof.canonical_proof_bytes.as_ref())
-                    .map_or(0, Vec::capacity),
-            )
     }
 
     pub(super) fn build(
@@ -191,7 +162,6 @@ impl PreparedReceiptBlock {
         if transaction.block_id != block.block_id
             || transaction.block_height != block.height
             || transaction.position >= self.tx_count
-            || context.native_proof_policy != self.native_proof_policy
         {
             return Err(
                 "stored transaction projection does not match its compact block".to_owned(),
@@ -271,7 +241,6 @@ mod tests {
         let evidence = DecisionEvidence {
             verified_decision_core: decision.clone(),
             logical_ancestry_headers: vec![first.clone(), head],
-            native_proof_evidence: None,
         };
         let delivery = DeliveryCore {
             chain_id: decision.chain_id,
@@ -300,8 +269,7 @@ mod tests {
             state_root: first.state_root,
             certificate: Some(record.encode().unwrap()),
         };
-        let prepared =
-            PreparedReceiptBlock::new(block.clone(), ClientNativeProofPolicy::None).unwrap();
+        let prepared = PreparedReceiptBlock::new(block.clone()).unwrap();
         let transaction = store::StoredTransaction {
             tx_id: types::TxId([7; 32]),
             block_id: first_id,
@@ -315,7 +283,6 @@ mod tests {
             let context = ReceiptSigningContext {
                 node_id: NodeId(u32::from(seed)),
                 signing_key: &key,
-                native_proof_policy: ClientNativeProofPolicy::None,
             };
             let (receipt, returned) = prepared.build(&context, &transaction, revision).unwrap();
             assert_eq!(receipt.signer, context.node_id);
@@ -354,13 +321,10 @@ mod tests {
             );
         }
         assert!(
-            PreparedReceiptBlock::new(
-                store::StoredFinalizedBlock {
-                    state_root: types::Hash32([0; 32]),
-                    ..block
-                },
-                ClientNativeProofPolicy::None
-            )
+            PreparedReceiptBlock::new(store::StoredFinalizedBlock {
+                state_root: types::Hash32([0; 32]),
+                ..block
+            },)
             .is_err()
         );
     }

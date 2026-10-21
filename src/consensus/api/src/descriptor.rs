@@ -1,7 +1,7 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use types::{AuthKind, ProtocolSemantics, Validate, ValidationError, ensure_strictly_sorted_by};
 
-pub use types::{CapabilityCore, NativeProofDescriptor, PayloadDescriptor};
+pub use types::{CapabilityCore, PayloadDescriptor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PayloadSpec {
@@ -27,59 +27,17 @@ impl PayloadSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NativeProofSpec {
-    pub kind: u16,
-    pub name: &'static str,
-    pub max_nesting: u16,
-}
-
-impl NativeProofSpec {
-    #[must_use]
-    pub const fn descriptor(self, max_proof_bytes: u32) -> NativeProofDescriptor {
-        NativeProofDescriptor {
-            native_proof_kind: self.kind,
-            max_proof_bytes,
-            max_nesting: self.max_nesting,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-#[borsh(use_discriminant = true)]
-#[repr(u8)]
-pub enum ProtocolStateRetention {
-    None = 0,
-    DurableOnly = 1,
-    OpenedRuntimeOnly = 2,
-    AllModes = 3,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct ProtocolDescriptor {
     pub semantics: ProtocolSemantics,
-    pub state_retention: ProtocolStateRetention,
-    /// Whether an empty admission pool may produce a regular empty block.
-    pub allow_empty_proposals: bool,
-    /// Whether `LedgerFinalized` must include the public ordered-delivery cursor.
-    pub report_finalized_cursor: bool,
-    /// Whether the host retains historical states and serves account snapshots.
-    pub execution_snapshots: bool,
     pub payload_catalog: Vec<PayloadDescriptor>,
-    pub native_proof_catalog: Vec<NativeProofDescriptor>,
 }
 
 impl Validate for ProtocolDescriptor {
     fn validate(&self) -> Result<(), ValidationError> {
         self.semantics.validate()?;
         ensure_strictly_sorted_by(&self.payload_catalog, "payload_catalog", |item| item.kind)?;
-        ensure_strictly_sorted_by(&self.native_proof_catalog, "native_proof_catalog", |item| {
-            item.native_proof_kind
-        })?;
         for descriptor in &self.payload_catalog {
-            descriptor.validate()?;
-        }
-        for descriptor in &self.native_proof_catalog {
             descriptor.validate()?;
         }
         Ok(())

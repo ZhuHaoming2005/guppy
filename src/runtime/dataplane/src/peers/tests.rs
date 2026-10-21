@@ -22,8 +22,8 @@ use types::{
     ActionObjectKind, ActionObjectRef, Address32, Amount, AuthKind, BlockId, Catalog, ChainId,
     Committee, ConsensusCriticalLimits, ConsensusManifest, ConsensusPosition,
     ConsensusPositionKind, Epoch, GenesisContext, GenesisCore, Hash32, InitialAccount, Member,
-    NativeProofDescriptor, Nonce, PayloadDescriptor, ProtocolConfig, ProtocolId,
-    SyncObjectSelector, UnsignedTransfer, WorkClass, WorkSubject,
+    Nonce, PayloadDescriptor, ProtocolConfig, ProtocolId, SyncObjectSelector, UnsignedTransfer,
+    WorkClass, WorkSubject,
 };
 
 use super::network::*;
@@ -146,10 +146,6 @@ impl ProtocolCodec for TestCodec {
         &[]
     }
 
-    fn native_proof_descriptors(&self) -> &[NativeProofDescriptor] {
-        &[]
-    }
-
     fn strict_decode_and_reencode_payload(
         &self,
         kind: u16,
@@ -163,22 +159,6 @@ impl ProtocolCodec for TestCodec {
         } else {
             Err(CodecError::UnknownPayload { kind })
         }
-    }
-
-    fn strict_decode_and_reencode_proof(
-        &self,
-        _kind: u16,
-        canonical_bytes: &[u8],
-    ) -> std::result::Result<Vec<u8>, CodecError> {
-        Ok(canonical_bytes.to_vec())
-    }
-
-    fn extract_native_proof_signers(
-        &self,
-        kind: u16,
-        _canonical_bytes: &[u8],
-    ) -> std::result::Result<Vec<NodeId>, CodecError> {
-        Err(CodecError::UnknownProof { kind })
     }
 
     fn extract_object_refs(
@@ -250,14 +230,8 @@ pub(crate) fn fixture() -> Fixture {
         quorum_countable: true,
         object_ref_extractor_kind: 1,
     }];
-    let proofs = vec![NativeProofDescriptor {
-        native_proof_kind: 1,
-        max_proof_bytes: 1_024,
-        max_nesting: 4,
-    }];
     let catalog = Catalog {
         payloads: payloads.clone(),
-        native_proofs: proofs.clone(),
     };
     catalog.validate().expect("catalog");
     let manifest = ConsensusManifest {
@@ -267,7 +241,6 @@ pub(crate) fn fixture() -> Fixture {
         fault_bound_f: 1,
         sleep_bound_s: 0,
         payload_catalog_hash: crypto::payload_catalog_hash(&payloads).expect("payload hash"),
-        native_proof_catalog_hash: crypto::native_proof_catalog_hash(&proofs).expect("proof hash"),
         protocol_config: ProtocolConfig::from_params(&0_u8).unwrap(),
     };
     let limits = ConsensusCriticalLimits {
@@ -524,134 +497,6 @@ fn sync_scope(fixture: &Fixture, session_byte: u8) -> SyncScope {
         sync_request_id: Hash32([51; 32]),
         sync_session_id: Hash32([session_byte; 32]),
     }
-}
-
-#[test]
-fn large_legal_sync_manifest_fits_the_frame_bound_and_overlimits_are_rejected() {
-    let mut fixture = fixture();
-    let genesis = Arc::make_mut(&mut fixture.genesis);
-    let limits = &mut genesis.genesis.consensus_critical_limits;
-    limits.max_tx_bytes = 512;
-    limits.max_transactions_per_block = 1;
-    limits.max_block_bytes = 1_024;
-    limits.max_protocol_payload_bytes = 65_536;
-    limits.max_sync_chunk_bytes = 1_024;
-    limits.max_sync_object_bytes = 65_536;
-    limits.max_sync_session_bytes = 8 * 1_024 * 1_024;
-    limits.max_recovery_manifest_entries = 4_096;
-    crypto::validate_genesis_context(&fixture.genesis).expect("legal large-manifest genesis");
-    let limits = &fixture.genesis.genesis.consensus_critical_limits;
-    let (batch_limits, max_frame_bytes) = peer_frame_limits(limits).expect("P2P frame bound");
-    assert_eq!(
-        max_frame_bytes,
-        sync_control_max_bytes(limits).unwrap() + FRAME_HEADROOM_BYTES
-    );
-
-    let manifest = types::SyncManifestCore {
-        scope: sync_scope(&fixture, 0x34),
-        selector: SyncObjectSelector::BlockAncestry {
-            head_block_id: BlockId([0x35; 32]),
-            stop_block_id_exclusive: None,
-            max_blocks: limits.max_recovery_manifest_entries,
-        },
-        entries: (0..limits.max_recovery_manifest_entries)
-            .map(|ordinal| {
-                let mut object_id = [1; 32];
-                object_id[..4].copy_from_slice(&ordinal.to_le_bytes());
-                types::SyncObjectManifestEntry {
-                    ordinal,
-                    object_kind: types::SyncManifestObjectKind::Block,
-                    object_id: Hash32(object_id),
-                    total_bytes: 1_024,
-                    chunk_size: 1_024,
-                    chunk_count: 1,
-                    full_hash: Hash32([0x36; 32]),
-                }
-            })
-            .collect(),
-    };
-    let canonical = types::strict_encode(&manifest).expect("canonical manifest");
-    let chunk_only_bound = 65_536 + FRAME_HEADROOM_BYTES;
-    assert!(canonical.len() > chunk_only_bound);
-    let outbound = runtime_transport::EstablishedHandshake {
-        local_node_id: NodeId(2),
-        remote_node_id: NodeId(1),
-        session_id: types::SessionId([0x37; 32]),
-    };
-    let authenticator =
-        runtime_transport::SyncAuthenticator::new(Arc::clone(&fixture.genesis), outbound)
-            .expect("manifest sender");
-    let body = authenticator
-        .outbound_body(&SyncEvent::Manifest(manifest.clone()))
-        .expect("encode the legal manifest");
-    let (too_small, _receiver) = runtime_transport::peer_outbound_queue(
-        outbound,
-        runtime_transport::FrameLimits::from_genesis(&fixture.genesis, chunk_only_bound),
-        4,
-    )
-    .expect("bounded queue");
-    assert!(matches!(
-        too_small.try_send(body.clone()),
-        Err(TransportError::Limit("connection frame bytes"))
-    ));
-    let mut receiver = runtime_transport::EstablishedSession::new(
-        Arc::clone(&fixture.genesis),
-        runtime_transport::EstablishedHandshake {
-            local_node_id: NodeId(1),
-            remote_node_id: NodeId(2),
-            ..outbound
-        },
-        SessionAuthenticator::new(
-            Arc::clone(&fixture.genesis),
-            NodeId(1),
-            NodeId(2),
-            Arc::clone(&fixture.signing_a),
-            fixture.agreement_a.as_ref(),
-        )
-        .expect("manifest receiver authenticator"),
-        batch_limits,
-        max_frame_bytes,
-    )
-    .expect("manifest receiver");
-    let (sender, mut frames) =
-        runtime_transport::peer_outbound_queue(outbound, receiver.frame_limits(), 4)
-            .expect("P2P-sized queue");
-    sender
-        .try_send(body)
-        .expect("queue the complete manifest frame");
-    let event = loop {
-        let frame = frames
-            .try_recv()
-            .expect("frame dequeue")
-            .expect("manifest fragment");
-        if let Some(event) = receiver
-            .accept_inbound(frame, &TEST_CODEC)
-            .expect("authenticate manifest fragment")
-        {
-            break event;
-        }
-    };
-    let InboundEvent::Sync(SyncEvent::Manifest(decoded)) = event else {
-        panic!("expected manifest frame")
-    };
-    assert_eq!(decoded, manifest);
-
-    let mut oversized = manifest;
-    let mut extra = oversized.entries[0].clone();
-    extra.ordinal = limits.max_recovery_manifest_entries;
-    oversized.entries.push(extra);
-    assert!(matches!(
-        authenticator.outbound_body(&SyncEvent::Manifest(oversized)),
-        Err(TransportError::Validation(
-            types::ValidationError::LimitExceeded {
-                field: "SyncManifestCore.entries",
-                ..
-            }
-        ))
-    ));
-    let mut unrepresentable = limits.clone();
-    unrepresentable.max_recovery_manifest_entries = u32::MAX;
-    assert!(peer_frame_limits(&unrepresentable).is_err());
 }
 
 #[tokio::test]
@@ -2624,16 +2469,7 @@ async fn two_node_mtls_bridge_routes_protocol_and_complete_sync_round_trip() {
 
     let canonical_bytes = vec![0x5a; 9_000];
     let protocol_object_kind = 9;
-    let object_id = Hash32(
-        crypto::protocol_object_id(
-            fixture.genesis.manifest.protocol_id,
-            fixture.genesis.manifest.epoch,
-            protocol_object_kind,
-            &canonical_bytes,
-        )
-        .expect("protocol object ID")
-        .0,
-    );
+    let object_id = Hash32([0x5b; 32]);
     let available = AvailableObject {
         object_ref: ActionObjectRef {
             object_kind: ActionObjectKind::ProtocolObject,

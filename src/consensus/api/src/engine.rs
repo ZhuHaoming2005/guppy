@@ -4,19 +4,12 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use thiserror::Error;
 use types::{
     ActionId, ActionObjectKind, ActionObjectRef, AuthorityOperationId, BlockValue, BootId,
-    CanonicalActionBody, DeliveryBatchId, DeliveryIntent, FinalizedDeliveryCursor,
-    FinalizedExecutionAnchor, GenesisContext, Hash32, MAX_STABLE_KEY_BYTES, MessageId, NodeId,
-    ProtocolMessageCore, RecoverySessionId, SyncObjectSelector, TimerToken, TxId, Validate,
-    ValidationError, WorkClass, WorkRequestId, WorkSubject, ensure_limit, ensure_non_empty,
-    ensure_strictly_sorted_by,
+    CanonicalActionBody, DeliveryBatchId, DeliveryIntent, FinalizedExecutionAnchor, GenesisContext,
+    Hash32, MessageId, NodeId, ProtocolMessageCore, SyncObjectSelector, TimerToken, TxId, Validate,
+    ValidationError, WorkClass, WorkRequestId, WorkSubject, ensure_strictly_sorted_by,
 };
 
-pub const SNAPSHOT_EXPORT_READY: u8 = 1;
-pub const SNAPSHOT_EXPORT_SOURCE_UNAVAILABLE: u8 = 2;
-pub const SNAPSHOT_EXPORT_OVERLOADED: u8 = 3;
-pub const SNAPSHOT_INSTALL_VALID: u8 = 1;
-pub const SNAPSHOT_INSTALL_INVALID: u8 = 2;
-pub use types::ContentAttachment;
+pub use types::{AvailableObject, ContentAttachment};
 
 /// An attachment converted to shared storage exactly once at the host
 /// publication boundary. All sibling action workers and the content cache
@@ -103,10 +96,9 @@ impl Validate for AbsoluteScheduleObservation {
 pub struct EngineRuntimeContext {
     /// The host has file-backed runtime storage; does not alter protocol rules.
     pub durable_storage: bool,
-    /// Enables complete private-state inspection and extra safety-evidence
-    /// diagnostics in Debug and tests. Default and Performance leave this
-    /// false. Native validation and safety checks do not depend on this flag;
-    /// construction and restore always validate independently.
+    /// Enables complete private-state inspection and extra diagnostics in
+    /// Debug and tests. Default and Performance leave this false. Validation
+    /// and safety checks do not depend on this flag.
     pub inspect_full_state: bool,
     /// Optional host pacing before building proposals, in milliseconds. This
     /// is independent of diagnostics and never refreshes a view deadline.
@@ -150,58 +142,13 @@ impl Validate for EngineRuntimeContext {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct StableStateEntry {
-    pub key: Vec<u8>,
-    pub value: Vec<u8>,
-}
-
-impl Validate for StableStateEntry {
-    fn validate(&self) -> Result<(), ValidationError> {
-        ensure_non_empty(&self.key, "StableStateEntry.key")?;
-        ensure_limit(self.key.len(), MAX_STABLE_KEY_BYTES, "StableStateEntry.key")
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+/// Process-start projection. Engines start only from the trusted genesis
+/// context and its finalized execution anchor; there is no private restart state.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineBootstrap {
     pub lifecycle_generation: u64,
-    pub genesis_context: Option<GenesisContext>,
-    pub finalized_execution_anchor: Option<FinalizedExecutionAnchor>,
-    pub finalized_delivery_cursor: Option<FinalizedDeliveryCursor>,
-    pub protocol_state_entries: Vec<StableStateEntry>,
-}
-
-impl Validate for EngineBootstrap {
-    fn validate(&self) -> Result<(), ValidationError> {
-        ensure_strictly_sorted_by(
-            &self.protocol_state_entries,
-            "EngineBootstrap.protocol_state_entries",
-            |entry| entry.key.clone(),
-        )?;
-        for entry in &self.protocol_state_entries {
-            entry.validate()?;
-        }
-        if let Some(cursor) = &self.finalized_delivery_cursor {
-            let Some(anchor) = &self.finalized_execution_anchor else {
-                return Err(ValidationError::Required {
-                    field: "finalized_execution_anchor with delivery cursor",
-                });
-            };
-            if &cursor.anchor != anchor {
-                return Err(ValidationError::ProjectionMismatch {
-                    field: "FinalizedDeliveryCursor.anchor",
-                });
-            }
-            if cursor.last_contiguous_slot < anchor.height {
-                return Err(ValidationError::Invalid {
-                    field: "FinalizedDeliveryCursor.last_contiguous_slot",
-                    reason: "must be at least the finalized block height",
-                });
-            }
-        }
-        Ok(())
-    }
+    pub genesis_context: GenesisContext,
+    pub finalized_execution_anchor: FinalizedExecutionAnchor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -245,7 +192,6 @@ pub enum EngineEventBody {
         source_action_id: ActionId,
         selector: SyncObjectSelector,
         source_kind: u8,
-        recovery_session_id: Option<RecoverySessionId>,
         // Completion retries share the canonical object allocations.
         objects: Arc<[AvailableObject]>,
     } = 6,
@@ -254,7 +200,6 @@ pub enum EngineEventBody {
         delivery_batch_id: DeliveryBatchId,
         ledger_revision: u64,
         anchor: FinalizedExecutionAnchor,
-        delivery_cursor: Option<FinalizedDeliveryCursor>,
     } = 7,
     TransportFeedback {
         source_action_id: ActionId,
@@ -264,29 +209,7 @@ pub enum EngineEventBody {
     } = 8,
     Lifecycle {
         lifecycle_kind: u8,
-        recovery_session_id: Option<RecoverySessionId>,
     } = 9,
-    SnapshotExported {
-        work_request_id: WorkRequestId,
-        source_action_id: ActionId,
-        requester: NodeId,
-        operation_id: Hash32,
-        request_digest: Hash32,
-        outcome: u8,
-        snapshot_ref: Option<ActionObjectRef>,
-    } = 10,
-    SnapshotInstalled {
-        work_request_id: WorkRequestId,
-        source_action_id: ActionId,
-        source: NodeId,
-        operation_id: Hash32,
-        request_digest: Hash32,
-        snapshot_ref: ActionObjectRef,
-        class: WorkClass,
-        subject: WorkSubject,
-        authorization_digest: Hash32,
-        outcome: u8,
-    } = 11,
     ProposalUnavailable {
         work_request_id: WorkRequestId,
         source_action_id: ActionId,
@@ -325,7 +248,7 @@ impl Validate for EngineEvent {
                     value: u64::from(*outcome),
                 });
             }
-            EngineEventBody::DataAvailable { source_kind, .. } if !matches!(source_kind, 1..=3) => {
+            EngineEventBody::DataAvailable { source_kind, .. } if !matches!(source_kind, 2..=3) => {
                 return Err(ValidationError::UnknownDiscriminant {
                     field: "DataAvailable.source_kind",
                     value: u64::from(*source_kind),
@@ -345,162 +268,7 @@ impl Validate for EngineEvent {
                     value: u64::from(*lifecycle_kind),
                 });
             }
-            EngineEventBody::SnapshotExported {
-                requester,
-                operation_id,
-                request_digest,
-                outcome,
-                snapshot_ref,
-                ..
-            } => {
-                if requester.get() == 0 || operation_id.is_zero() || request_digest.is_zero() {
-                    return Err(ValidationError::Zero {
-                        field: "SnapshotExported identity",
-                    });
-                }
-                if !matches!(
-                    *outcome,
-                    SNAPSHOT_EXPORT_READY
-                        | SNAPSHOT_EXPORT_SOURCE_UNAVAILABLE
-                        | SNAPSHOT_EXPORT_OVERLOADED
-                ) {
-                    return Err(ValidationError::UnknownDiscriminant {
-                        field: "SnapshotExported.outcome",
-                        value: u64::from(*outcome),
-                    });
-                }
-                match (*outcome, snapshot_ref) {
-                    (SNAPSHOT_EXPORT_READY, Some(snapshot_ref)) => {
-                        validate_snapshot_ref(snapshot_ref)?;
-                    }
-                    (SNAPSHOT_EXPORT_READY, None) => {
-                        return Err(ValidationError::Required {
-                            field: "SnapshotExported.snapshot_ref",
-                        });
-                    }
-                    (_, None) => {}
-                    (_, Some(_)) => {
-                        return Err(ValidationError::Invalid {
-                            field: "SnapshotExported.snapshot_ref",
-                            reason: "only READY carries a snapshot reference",
-                        });
-                    }
-                }
-            }
-            EngineEventBody::SnapshotInstalled {
-                source,
-                operation_id,
-                request_digest,
-                snapshot_ref,
-                class,
-                subject,
-                authorization_digest,
-                outcome,
-                ..
-            } => {
-                if source.get() == 0
-                    || operation_id.is_zero()
-                    || request_digest.is_zero()
-                    || authorization_digest.is_zero()
-                {
-                    return Err(ValidationError::Zero {
-                        field: "SnapshotInstalled identity",
-                    });
-                }
-                if !matches!(*outcome, SNAPSHOT_INSTALL_VALID | SNAPSHOT_INSTALL_INVALID) {
-                    return Err(ValidationError::UnknownDiscriminant {
-                        field: "SnapshotInstalled.outcome",
-                        value: u64::from(*outcome),
-                    });
-                }
-                validate_snapshot_ref(snapshot_ref)?;
-                if *class != WorkClass::StateTransfer {
-                    return Err(ValidationError::Invalid {
-                        field: "SnapshotInstalled.class",
-                        reason: "must be STATE_TRANSFER",
-                    });
-                }
-                subject.validate()?;
-                let WorkSubject::Snapshot { snapshot_id, .. } = subject else {
-                    return Err(ValidationError::Invalid {
-                        field: "SnapshotInstalled.subject",
-                        reason: "must be a SNAPSHOT subject",
-                    });
-                };
-                if *snapshot_id != snapshot_ref.object_id {
-                    return Err(ValidationError::ProjectionMismatch {
-                        field: "SnapshotInstalled subject/snapshot",
-                    });
-                }
-            }
             _ => {}
-        }
-        Ok(())
-    }
-}
-
-fn validate_snapshot_ref(snapshot_ref: &ActionObjectRef) -> Result<(), ValidationError> {
-    snapshot_ref.validate()?;
-    if snapshot_ref.object_kind != ActionObjectKind::ExecutionSnapshot
-        || snapshot_ref.object_id.is_zero()
-    {
-        return Err(ValidationError::Invalid {
-            field: "snapshot_ref",
-            reason: "must name a canonical ExecutionSnapshotManifest",
-        });
-    }
-    Ok(())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct AvailableObject {
-    pub object_ref: ActionObjectRef,
-    pub canonical_bytes: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-#[borsh(use_discriminant = true)]
-#[repr(u8)]
-pub enum StableKvOp {
-    Put { key: Vec<u8>, value: Vec<u8> } = 1,
-    Delete { key: Vec<u8> } = 2,
-}
-
-impl StableKvOp {
-    #[must_use]
-    pub fn key(&self) -> &[u8] {
-        match self {
-            Self::Put { key, .. } | Self::Delete { key } => key,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct StableDelta {
-    pub operations: Vec<StableKvOp>,
-}
-
-impl StableDelta {
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self {
-            operations: Vec::new(),
-        }
-    }
-}
-
-impl Validate for StableDelta {
-    fn validate(&self) -> Result<(), ValidationError> {
-        ensure_strictly_sorted_by(&self.operations, "StableDelta.operations", |op| {
-            op.key().to_vec()
-        })?;
-        for operation in &self.operations {
-            ensure_non_empty(operation.key(), "StableKvOp.key")?;
-            ensure_limit(
-                operation.key().len(),
-                MAX_STABLE_KEY_BYTES,
-                "StableKvOp.key",
-            )?;
         }
         Ok(())
     }
@@ -548,7 +316,6 @@ impl EngineActionIntent {
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct EngineTransition {
-    pub stable_delta: StableDelta,
     pub content_attachments: Vec<ContentAttachment>,
     pub action_intents: Vec<EngineActionIntent>,
 }
@@ -577,7 +344,6 @@ impl EngineTransition {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            stable_delta: StableDelta::empty(),
             content_attachments: Vec::new(),
             action_intents: Vec::new(),
         }
@@ -586,7 +352,6 @@ impl EngineTransition {
 
 impl Validate for EngineTransition {
     fn validate(&self) -> Result<(), ValidationError> {
-        self.stable_delta.validate()?;
         ensure_strictly_sorted_by(
             &self.content_attachments,
             "EngineTransition.content_attachments",
@@ -618,15 +383,6 @@ pub enum EngineError {
     IngressBackpressured,
     #[error("protocol safety invariant failed: {0}")]
     SafetyInvariant(String),
-    /// Optional diagnostic evidence, not a prerequisite for safety rejection.
-    #[error("protocol produced independently verifiable safety evidence")]
-    ProtocolSafetyEvidence {
-        evidence: Box<crate::ProtocolSafetyEvidence>,
-        /// An untrusted engine projection. A consumer reporting verified
-        /// evidence must independently run the genesis-bound verifier and
-        /// require exact equality with this summary.
-        claimed_summary: Box<crate::ProtocolSafetyEvidenceSummary>,
-    },
     #[error("canonical encoding failed: {0}")]
     Encoding(String),
     #[error("arithmetic overflow: {0}")]
@@ -755,24 +511,6 @@ pub trait ConsensusEngine: Send {
         Ok(None)
     }
 
-    /// Returns the protocol-owned recovery session for one exact remote SYNC
-    /// action. The host binds this process-local metadata to dispatch and its
-    /// completion; it is not added to the canonical action ABI or treated as
-    /// restart evidence.
-    ///
-    /// Engines which do not issue protocol-owned recovery transfers retain
-    /// the default. Callers must reject dispatch when a class which requires
-    /// an engine-owned session returns `None`.
-    fn action_recovery_session(
-        &self,
-        _recipient: NodeId,
-        _class: WorkClass,
-        _subject: &WorkSubject,
-        _authorization_digest: Hash32,
-    ) -> Option<RecoverySessionId> {
-        None
-    }
-
     /// Rebinds process-local runtime evidence while public inputs and action
     /// dispatch remain closed. Implementations may cache this evidence only;
     /// durable state changes and canonical actions must still be produced by
@@ -794,22 +532,13 @@ pub trait ConsensusEngine: Send {
         Ok(())
     }
 
-    /// Reports whether protocol-required recovery has reached the point at
-    /// which ordinary voting and public transaction input may be published.
-    /// This common ABI deliberately exposes no protocol-private payload or
-    /// state. Protocols which restore directly into an operational state use
-    /// the default; recovery-driven protocols override it.
-    fn recovery_complete(&self) -> bool {
-        true
-    }
-
     /// Returns the common live status projection used by `/node`.
     /// Protocol implementations with a view coordinate must override this
     /// method; the default is intentionally `None`, never a fabricated zero.
     fn status(&self) -> EngineStatus {
         EngineStatus {
             current_view: None,
-            recovery_complete: self.recovery_complete(),
+            recovery_complete: true,
         }
     }
 }

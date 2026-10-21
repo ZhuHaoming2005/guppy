@@ -5,7 +5,6 @@ use super::{
     SyncObjectSelector, SyncResolvePlan,
 };
 use anyhow::{Context, ensure};
-use types::Validate;
 
 #[derive(Default)]
 pub(in crate::runtime::coordinator) struct PreparedBlockCache {
@@ -201,100 +200,52 @@ impl CoordinatorHandle {
         lifecycle_generation: u64,
         selector: SyncObjectSelector,
     ) -> Result<Vec<AvailableObject>> {
-        selector.validate()?;
+        let SyncObjectSelector::Block { block_id } = selector else {
+            return Ok(Vec::new());
+        };
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            let (mut block_id, stop, limit) = match &selector {
-                SyncObjectSelector::Block { block_id } => (*block_id, None, 1),
-                SyncObjectSelector::BlockAncestry {
-                    head_block_id,
-                    stop_block_id_exclusive,
-                    max_blocks,
-                } => (
-                    *head_block_id,
-                    *stop_block_id_exclusive,
-                    *max_blocks as usize,
-                ),
-                _ => return Ok(Vec::new()),
-            };
-            // Capture executed ancestry once; its immutable metadata already
-            // binds the canonical bytes. Opaque cached bodies still need decoding.
-            let mut capture_selector = selector;
-            if let SyncObjectSelector::BlockAncestry { max_blocks, .. } = &mut capture_selector {
-                // Bound Arc handles even for an arbitrarily large requested count.
-                // One extra minimum-sized block detects an over-budget response;
-                // the ordinary loop still checks the full original request.
-                let minimum = usize::try_from(types::CANONICAL_BLOCK_HEADER_BYTES)? + 4;
-                *max_blocks = (*max_blocks).min(
-                    u32::try_from(this.peer_max_canonical_bytes / minimum + 1).unwrap_or(u32::MAX),
-                );
-            }
+            // An executed block's immutable metadata already binds its bytes;
+            // opaque cached bodies are decoded once by peer import.
             let SyncResolvePlan::Blocks(plan) =
                 this.call(true, |reply| CoordinatorCommand::CaptureSync {
                     lifecycle_generation,
-                    selector: capture_selector,
+                    selector,
                     reply,
                 })?
             else {
                 return Ok(Vec::new());
             };
-            let mut retained = plan.captured_head_first.into_iter();
-            let mut objects = Vec::new();
-            let mut total_bytes = 0_usize;
-            for _ in 0..limit {
-                if Some(block_id) == stop {
-                    break;
-                }
-                let (bytes, parent) = if let Some(block) = retained.next() {
-                    (
-                        block
-                            .canonical_bytes
-                            .context("captured block sync body is not resident")?,
-                        Some(block.value.parent_block_id),
-                    )
-                } else {
-                    let cached =
-                        this.call(true, |reply| CoordinatorCommand::CachedBlockContent {
-                            lifecycle_generation,
-                            block_id,
-                            reply,
-                        })?;
-                    let bytes = match cached {
-                        Some(bytes) => Some(bytes),
-                        None => this.load_committed_block(block_id)?,
-                    };
-                    let Some(bytes) = bytes else {
-                        return Ok(Vec::new());
-                    };
-                    (bytes, None)
+            let bytes = if let Some(block) = plan.captured {
+                block
+                    .canonical_bytes
+                    .context("captured block sync body is not resident")?
+            } else {
+                let cached = this.call(true, |reply| CoordinatorCommand::CachedBlockContent {
+                    lifecycle_generation,
+                    block_id,
+                    reply,
+                })?;
+                let bytes = match cached {
+                    Some(bytes) => Some(bytes),
+                    None => this.load_committed_block(block_id)?,
                 };
-                total_bytes = total_bytes
-                    .checked_add(bytes.len())
-                    .context("cached SYNC byte overflow")?;
-                if total_bytes > this.peer_max_canonical_bytes {
+                let Some(bytes) = bytes else {
                     return Ok(Vec::new());
-                }
-                ensure!(
-                    bytes.len() <= this.peer_max_object_bytes,
-                    "cached block exceeds max_sync_object_bytes"
-                );
-                let parent = if let Some(parent) = parent {
-                    parent
-                } else {
-                    let block: types::FullBlock =
-                        types::strict_decode(&bytes, this.peer_max_object_bytes)?;
-                    block.header.parent_block_id
                 };
-                objects.push(AvailableObject {
-                    object_ref: super::super::regular_block_ref(block_id),
-                    canonical_bytes: bytes.as_ref().to_vec(),
-                });
-                block_id = parent;
-                if Some(block_id) == stop || block_id == this.genesis_block_id {
-                    break;
-                }
+                bytes
+            };
+            if bytes.len() > this.peer_max_canonical_bytes {
+                return Ok(Vec::new());
             }
-            Ok(objects)
+            ensure!(
+                bytes.len() <= this.peer_max_object_bytes,
+                "cached block exceeds max_sync_object_bytes"
+            );
+            Ok(vec![AvailableObject {
+                object_ref: super::super::regular_block_ref(block_id),
+                canonical_bytes: bytes.as_ref().to_vec(),
+            }])
         })
         .await?
     }

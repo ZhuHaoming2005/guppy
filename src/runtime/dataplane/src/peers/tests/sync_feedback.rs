@@ -346,16 +346,7 @@ async fn delayed_sync_response_keeps_its_original_sender_across_session_replacem
     fixture.genesis = Arc::clone(&old_peer.genesis);
     assert_eq!(old_peer.genesis, new_peer.genesis);
     let canonical_bytes = vec![0x68; 17];
-    let object_id = Hash32(
-        crypto::protocol_object_id(
-            fixture.genesis.manifest.protocol_id,
-            fixture.genesis.manifest.epoch,
-            9,
-            &canonical_bytes,
-        )
-        .unwrap()
-        .0,
-    );
+    let object_id = Hash32([0x67; 32]);
     let (protocols, _protocol_rx) = mpsc::channel(1);
     let (sync_requests, _sync_request_rx) = mpsc::channel(2);
     let (resolution_started, mut resolution_started_rx) = mpsc::channel(1);

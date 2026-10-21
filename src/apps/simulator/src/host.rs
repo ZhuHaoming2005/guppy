@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use consensus_api::{
     ConsensusEngine, ContentAttachment, EngineActionIntent, EngineError, EngineEvent,
-    EngineEventTiming, EngineTransition, StableDelta,
+    EngineEventTiming, EngineTransition,
 };
 use types::{CanonicalActionPayload, Validate};
 
@@ -26,11 +26,6 @@ fn validate_actions(actions: &[EngineActionIntent]) -> Result<(), EngineError> {
 /// authenticated transport, timer scheduling, deterministic work, public SYNC
 /// objects and ledger completions. No protocol-private decoder is needed here.
 pub trait SimulationPorts {
-    /// Apply the declared projection before dispatching any dependent action.
-    /// # Errors
-    /// Returns the injected storage failure; the host becomes unusable.
-    fn persist(&mut self, generation: u64, delta: &StableDelta) -> Result<(), EngineError>;
-
     /// Publish this turn's bounded attachments before their consuming actions.
     /// # Errors
     /// Returns a content validation/capacity failure; the host becomes unusable.
@@ -151,7 +146,6 @@ impl SimulationHost {
                 })
                 .inspect_err(|_| self.failed = true)?;
             let Some(EngineTransition {
-                stable_delta,
                 content_attachments,
                 action_intents,
             }) = transition
@@ -162,7 +156,6 @@ impl SimulationHost {
                 }));
             };
             let outcome: Result<(), EngineError> = (|| {
-                ports.persist(self.generation, &stable_delta)?;
                 ports.publish_content(self.generation, content_attachments)?;
                 for action in action_intents {
                     for (completion, timing) in ports.dispatch(self.generation, action)? {

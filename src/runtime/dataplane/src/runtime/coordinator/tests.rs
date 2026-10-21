@@ -152,35 +152,6 @@ async fn runtime_failure_wait_cannot_miss_preexisting_or_concurrent_trip() {
 }
 
 #[test]
-fn sync_source_cannot_count_local_objects_as_peer_recovery() {
-    assert!(matches!(
-        sync_completion_source(NodeId(1), NodeId(1), None).expect("local stable source"),
-        DataSource::DeclaredLocalStable
-    ));
-    assert!(
-        sync_completion_source(
-            NodeId(1),
-            NodeId(1),
-            Some(types::RecoverySessionId([0x31; 32])),
-        )
-        .is_err()
-    );
-    assert!(matches!(
-        sync_completion_source(NodeId(2), NodeId(1), None).expect("public peer source"),
-        DataSource::PublicLedger
-    ));
-    assert_eq!(
-        sync_completion_source(
-            NodeId(2),
-            NodeId(1),
-            Some(types::RecoverySessionId([0x32; 32])),
-        )
-        .expect("fresh peer recovery source"),
-        DataSource::FreshPeerRecovery(types::RecoverySessionId([0x32; 32]))
-    );
-}
-
-#[test]
 fn healthy_fresh_sync_starts_within_two_turns_while_retry_remains_ready() {
     let mut prefer_fresh = false;
     let mut dispatched = Vec::new();
@@ -228,8 +199,11 @@ impl ConsensusEngine for RecoveryFlagEngine {
         Vec::new()
     }
 
-    fn recovery_complete(&self) -> bool {
-        self.complete.load(Ordering::Acquire)
+    fn status(&self) -> consensus_api::EngineStatus {
+        consensus_api::EngineStatus {
+            current_view: None,
+            recovery_complete: self.complete.load(Ordering::Acquire),
+        }
     }
 }
 

@@ -23,7 +23,7 @@ use client_sdk::{
         Nonce, ReceiptMatchCore, ReplicaFinalizedReceipt, SignedTransfer, TxId, UnsignedTransfer,
         strict_decode,
     },
-    validate_decision_evidence_structure,
+    validate_decision_evidence,
 };
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
@@ -171,14 +171,7 @@ pub(crate) async fn wait_for_transaction(
         );
         let query = tokio::time::timeout_at(
             deadline,
-            query_transaction_with_policy(
-                client,
-                trust,
-                mode,
-                &options.query,
-                verifier.as_ref(),
-                &policy,
-            ),
+            query_transaction_with_policy(client, trust, mode, &options.query, &policy),
         )
         .await;
         let poll_error = match query {
@@ -405,7 +398,7 @@ pub(crate) async fn query_transaction(
 ) -> Result<Value> {
     let verifier = verifier_bundle_for_trust(trust)?;
     let policy = TrustedReceiptPolicy::new(trust.as_ref().clone(), mode, verifier.as_ref())?;
-    query_transaction_with_policy(client, trust, mode, query, verifier.as_ref(), &policy).await
+    query_transaction_with_policy(client, trust, mode, query, &policy).await
 }
 
 async fn query_transaction_with_policy(
@@ -413,7 +406,6 @@ async fn query_transaction_with_policy(
     trust: &Arc<TrustedGenesis>,
     mode: ClientSafetyMode,
     query: &TransactionQuery,
-    verifier: &dyn ProtocolVerifierBundle,
     policy: &TrustedReceiptPolicy,
 ) -> Result<Value> {
     let requested_tx = TxId(parse_fixed::<32>(&query.tx_id, "transaction ID")?);
@@ -465,7 +457,7 @@ async fn query_transaction_with_policy(
                 tracing::debug!(node, tx_id = %query.tx_id, "transaction snapshot accepted");
 
                 let candidate =
-                    evaluate_collected_receipts(policy, verifier, &mut receipt_map, &evidence_map)?;
+                    evaluate_collected_receipts(policy, &mut receipt_map, &evidence_map)?;
                 accepted = matches!(&candidate.result, ClientAcceptanceResult::Accepted { .. });
                 report = Some(candidate);
             }
@@ -516,11 +508,6 @@ async fn query_transaction_with_policy(
         "valid_receipts": report.valid_receipts,
         "invalid_receipts": report.invalid_receipts,
         "strongest_match_digest": report.strongest_match_digest.map(|digest| hex::encode(digest.0)),
-        "native_proofs": report.native_proofs.iter().map(|diagnostic| json!({
-            "decision_evidence_id": hex::encode(diagnostic.decision_evidence_id.0),
-            "status": diagnostic.status.diagnostic_label(),
-            "reason": diagnostic.reason,
-        })).collect::<Vec<_>>(),
         "node_snapshots": node_snapshots,
         "node_errors": node_errors,
     }))
@@ -569,7 +556,6 @@ async fn query_node_transaction(
 
 fn evaluate_collected_receipts(
     policy: &TrustedReceiptPolicy,
-    verifier: &dyn ProtocolVerifierBundle,
     receipt_map: &mut BTreeMap<(Hash32, NodeId), Vec<ReplicaFinalizedReceipt>>,
     evidence_map: &BTreeMap<DecisionEvidenceId, DecisionEvidence>,
 ) -> Result<ReceiptAcceptanceReport> {
@@ -577,10 +563,9 @@ fn evaluate_collected_receipts(
         candidates.sort_by_cached_key(|candidate| to_vec(candidate).unwrap_or_default());
     }
     policy
-        .evaluate_candidate_groups_with_verifier(
+        .evaluate_candidate_groups(
             receipt_map.values().map(Vec::as_slice),
             evidence_map.values(),
-            Some(verifier),
         )
         .map_err(Into::into)
 }
@@ -598,8 +583,8 @@ fn decode_resolved(value: ResolvedReceiptJson) -> Result<DecodedReceiptSet> {
             &object.decision_evidence_id,
             "decision evidence ID",
         )?);
-        // Isolate common projection failures per node, not optional proof failures.
-        let computed = validate_decision_evidence_structure(&decoded)?;
+        // Isolate common projection failures per node.
+        let computed = validate_decision_evidence(&decoded)?;
         if computed != advertised {
             bail!("decision evidence ID mismatch");
         }

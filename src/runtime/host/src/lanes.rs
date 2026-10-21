@@ -7,8 +7,7 @@ use consensus_api::SharedContentAttachment;
 use tokio::sync::mpsc;
 use types::{
     ActionId, ActionObjectRef, AuthorityOperationId, DeliveryIntent, Hash32, LocalWorkBody, NodeId,
-    RecoverySessionId, SyncObjectSelector, TimerOperation, TimerToken, WorkClass, WorkRequestId,
-    WorkSubject,
+    SyncObjectSelector, TimerOperation, TimerToken, WorkClass, WorkRequestId, WorkSubject,
 };
 
 /// Drains an atomic-turn action lane into its bounded worker FIFO.
@@ -222,7 +221,6 @@ pub struct SyncTask {
     pub class: WorkClass,
     pub subject: WorkSubject,
     pub authorization_digest: Hash32,
-    pub recovery_session_id: Option<RecoverySessionId>,
 }
 
 #[derive(Clone, Debug)]

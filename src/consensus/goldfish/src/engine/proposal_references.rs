@@ -435,7 +435,7 @@ mod tests {
                     .identify_protocol_object(Hash32([99; 32]), &bytes)
                     .is_err()
             );
-            assert_eq!(engine.fetches[&id].selector, selector);
+            assert_eq!(engine.fetches.get(&id).unwrap().selector, selector);
             let object = AvailableObject {
                 object_ref: ActionObjectRef {
                     object_kind: ActionObjectKind::ProtocolObject,
@@ -811,7 +811,6 @@ mod tests {
                 source_action_id: types::ActionId([1; 32]),
                 work_request_id: types::WorkRequestId([2; 32]),
                 source_kind: 1,
-                recovery_session_id: None,
                 objects: vec![AvailableObject {
                     object_ref: ActionObjectRef {
                         object_kind: ActionObjectKind::ProtocolObject,

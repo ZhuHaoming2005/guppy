@@ -1,15 +1,15 @@
 use super::{
-    Address32, BLOCK_ANCESTRY_QUERY, BTreeSet, BlockId, Connection, Duration, FinalityRecord,
-    FinalizedBatch, FinalizedCursor, Hash32, InitialState, MAX_SQL_PARAMETERS, OptionalExtension,
+    Address32, BTreeSet, BlockId, Connection, Duration, FinalityRecord, FinalizedBatch,
+    FinalizedCursor, Hash32, InitialState, MAX_SQL_PARAMETERS, OptionalExtension,
     PreparedFinalizedBatch, RECENT_CHAIN_BLOCK_BYTES, RECENT_CHAIN_PAGE_SIZE, RecentChainBlock,
-    RecentChainPage, SCHEMA, Store, StoreDomain, StoreError, StoreMode, StoredAccount, StoredBlock,
-    StoredFinalizedBlock, StoredFinalizedTransaction, StoredTransaction, TransactionBehavior, TxId,
-    configure_connection, decode_account, decode_account_row, decode_block_ancestry_row,
-    decode_finality_record, decode_recent_chain_row, ensure_account_order, fixed_bytes,
-    insert_finalized_blocks, insert_transaction_index, nonnegative_u32, nonnegative_u64, params,
-    params_from_iter, project_recent_chain_block, query_finalized_cursor, query_head,
-    recent_chain_block_charge, sql_i64, upsert_accounts, upsert_prepared_accounts,
-    validate_block_chain, validate_finalized_transaction_projection,
+    RecentChainPage, SCHEMA, SYNC_BLOCK_QUERY, Store, StoreDomain, StoreError, StoreMode,
+    StoredAccount, StoredBlock, StoredFinalizedBlock, StoredFinalizedTransaction,
+    StoredTransaction, TransactionBehavior, TxId, configure_connection, decode_account,
+    decode_account_row, decode_finality_record, decode_recent_chain_row, decode_sync_block_row,
+    ensure_account_order, fixed_bytes, insert_finalized_blocks, insert_transaction_index,
+    nonnegative_u32, nonnegative_u64, params, params_from_iter, project_recent_chain_block,
+    query_finalized_cursor, query_head, recent_chain_block_charge, sql_i64, upsert_accounts,
+    upsert_prepared_accounts, validate_block_chain, validate_finalized_transaction_projection,
     validate_inline_finality_record, validate_stored_block_projection,
 };
 
@@ -203,61 +203,6 @@ impl Store {
             .ok_or(StoreError::LedgerRevisionOverflow)?;
 
         insert_finalized_blocks(&transaction, &batch.blocks, &prepared.blocks)?;
-        if batch
-            .blocks
-            .iter()
-            .any(|block| !block.protocol_objects.is_empty())
-        {
-            let mut select_object = transaction.prepare_cached(
-                "SELECT canonical_bytes = ?2 FROM public_protocol_objects WHERE object_id = ?1",
-            )?;
-            let mut insert_object = transaction
-                .prepare_cached("INSERT INTO public_protocol_objects VALUES (?1, ?2)")?;
-            for block in &batch.blocks {
-                if !block.protocol_objects.is_empty()
-                    && !matches!(block.certificate, Some(FinalityRecord::Inline(_)))
-                {
-                    return Err(StoreError::Corrupt(
-                        "public protocol objects require inline finality",
-                    ));
-                }
-                let mut previous = None;
-                for object in &block.protocol_objects {
-                    if object.object_kind != types::ActionObjectKind::ProtocolObject
-                        || object.object_id.is_zero()
-                        || object.canonical_bytes.is_empty()
-                        || previous.is_some_and(|id| id >= object.object_id)
-                    {
-                        return Err(StoreError::Corrupt(
-                            "invalid public protocol object projection",
-                        ));
-                    }
-                    previous = Some(object.object_id);
-                    // Equality is checked inside SQLite without loading an old BLOB.
-                    let same: Option<bool> = select_object
-                        .query_row(
-                            params![
-                                object.object_id.as_bytes().as_slice(),
-                                &object.canonical_bytes
-                            ],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    match same {
-                        Some(false) => {
-                            return Err(StoreError::Corrupt("public protocol object collision"));
-                        }
-                        Some(true) => {}
-                        None => {
-                            insert_object.execute(params![
-                                object.object_id.as_bytes().as_slice(),
-                                &object.canonical_bytes
-                            ])?;
-                        }
-                    }
-                }
-            }
-        }
         upsert_prepared_accounts(&transaction, &prepared.account_updates)?;
         insert_transaction_index(&transaction, &batch.blocks, &prepared.blocks)?;
 
@@ -290,37 +235,6 @@ impl Store {
             ledger_revision,
             last_contiguous_slot,
         })
-    }
-
-    /// Loads one finalized-proof object without allocating an oversized BLOB.
-    /// # Errors
-    /// Returns a database error or corruption if the retained bytes exceed the bound.
-    pub fn load_public_protocol_object(
-        &self,
-        object_id: Hash32,
-        max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.connection
-            .query_row(
-                "SELECT length(canonical_bytes),
-                    CASE WHEN length(canonical_bytes) <= ?2 THEN canonical_bytes ELSE NULL END
-             FROM public_protocol_objects WHERE object_id = ?1",
-                params![
-                    object_id.as_bytes().as_slice(),
-                    i64::try_from(max_bytes).unwrap_or(i64::MAX)
-                ],
-                |row| Ok((row.get::<_, usize>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
-            )
-            .optional()?
-            .map(|(length, bytes)| {
-                if length == 0 || length > max_bytes {
-                    return Err(StoreError::Corrupt(
-                        "public protocol object exceeds read bound",
-                    ));
-                }
-                bytes.ok_or(StoreError::Corrupt("missing public protocol object bytes"))
-            })
-            .transpose()
     }
 
     /// Loads the current finalized head, ledger revision, and delivery slot.
@@ -463,69 +377,31 @@ impl Store {
         }
     }
 
-    /// Loads a bounded finalized ancestry starting at `head_block_id`.
-    ///
-    /// Results are ordered newest-first. `stop_block_id_exclusive`, when
-    /// present, is not included. A missing head or parent terminates the
-    /// available prefix, while a corrupt stored projection or a parent/height
-    /// discontinuity is rejected. Rows are charged by their canonical block
-    /// BLOB length before SQL sorting and decoding; the first row that would exceed
-    /// `max_response_bytes` and all of its ancestors are omitted.
+    /// Loads one finalized block for SYNC when its canonical BLOB fits
+    /// `max_response_bytes`. The length is checked before the BLOB is decoded.
     ///
     /// # Errors
     /// Returns [`StoreError`] when the bound is outside the `SQLite` range or
-    /// a stored ancestry projection is corrupt.
-    pub fn load_block_ancestry(
+    /// the stored projection is corrupt.
+    pub fn load_sync_block(
         &self,
-        head_block_id: BlockId,
-        stop_block_id_exclusive: Option<BlockId>,
-        max_blocks: usize,
+        block_id: BlockId,
         max_response_bytes: usize,
-    ) -> Result<Vec<StoredBlock>, StoreError> {
-        if max_blocks == 0
-            || max_response_bytes == 0
-            || stop_block_id_exclusive == Some(head_block_id)
-        {
-            return Ok(Vec::new());
-        }
-        let sql_max_blocks = i64::try_from(max_blocks)
-            .map_err(|_| StoreError::IntegerRange("block ancestry maximum"))?;
+    ) -> Result<Option<StoredBlock>, StoreError> {
         let sql_max_response_bytes = i64::try_from(max_response_bytes).unwrap_or(i64::MAX);
-        let stop_bytes = stop_block_id_exclusive
-            .as_ref()
-            .map(|block_id| block_id.as_bytes().as_slice());
-        let mut statement = self.connection.prepare_cached(BLOCK_ANCESTRY_QUERY)?;
+        let mut statement = self.connection.prepare_cached(SYNC_BLOCK_QUERY)?;
         let mut rows = statement.query(params![
-            head_block_id.as_bytes().as_slice(),
-            stop_bytes,
-            sql_max_blocks,
+            block_id.as_bytes().as_slice(),
             sql_max_response_bytes,
         ])?;
-        let mut blocks: Vec<StoredBlock> = Vec::new();
-        let mut charged_bytes = 0_usize;
-        while let Some(row) = rows.next()? {
-            let blob_bytes = usize::try_from(row.get::<_, i64>(0)?)
-                .map_err(|_| StoreError::Corrupt("block ancestry BLOB length"))?;
-            let next_charge = charged_bytes
-                .checked_add(blob_bytes)
-                .ok_or(StoreError::IntegerRange("block ancestry response bytes"))?;
-            if next_charge > max_response_bytes {
-                break;
-            }
-            let block = decode_block_ancestry_row(row, blob_bytes)?;
-            validate_stored_block_projection(&block)?;
-            if let Some(newer) = blocks.last()
-                && (newer.parent_block_id != block.block_id
-                    || block.height.checked_add(1) != Some(newer.height))
-            {
-                return Err(StoreError::Corrupt(
-                    "block ancestry is not parent-and-height contiguous",
-                ));
-            }
-            charged_bytes = next_charge;
-            blocks.push(block);
-        }
-        Ok(blocks)
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let blob_bytes = usize::try_from(row.get::<_, i64>(0)?)
+            .map_err(|_| StoreError::Corrupt("sync block BLOB length"))?;
+        let block = decode_sync_block_row(row, blob_bytes)?;
+        validate_stored_block_projection(&block)?;
+        Ok(Some(block))
     }
 
     /// Loads compact finalized transaction metadata, its containing-block
@@ -805,23 +681,5 @@ impl Store {
             blocks,
             charged_bytes,
         })
-    }
-
-    /// Rejects unsupported private restart projections without altering stored data.
-    ///
-    /// # Errors
-    /// Returns a database error or an unsupported-projection error.
-    pub fn reject_private_protocol_state(&self) -> Result<(), StoreError> {
-        let present: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM protocol_state_meta)
-                 OR EXISTS(SELECT 1 FROM protocol_state)
-                 OR EXISTS(SELECT 1 FROM protocol_blocks)",
-            [],
-            |row| row.get(0),
-        )?;
-        if present {
-            return Err(StoreError::Corrupt("private restart state is unsupported"));
-        }
-        Ok(())
     }
 }

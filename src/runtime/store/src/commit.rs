@@ -21,7 +21,6 @@ pub struct CommitBatch {
     pub(super) block: Arc<FullBlock>,
     pub(super) canonical_block_bytes: Arc<[u8]>,
     pub(super) certificate: Option<FinalityRecord>,
-    pub(super) protocol_objects: Box<[types::ContentAttachment]>,
     pub(super) account_updates: Arc<[ChangedAccount]>,
     pub(super) transaction_metadata: Arc<[ExecutedTransaction]>,
 }
@@ -46,22 +45,9 @@ impl CommitBatch {
             block,
             canonical_block_bytes,
             certificate,
-            protocol_objects: Box::default(),
             account_updates,
             transaction_metadata: transactions,
         }
-    }
-
-    /// Attaches the codec-validated public objects embedded in this block's proof.
-    #[must_use]
-    pub fn with_protocol_objects(mut self, objects: Vec<types::ContentAttachment>) -> Self {
-        self.protocol_objects = objects.into_boxed_slice();
-        self
-    }
-
-    #[must_use]
-    pub fn protocol_objects(&self) -> &[types::ContentAttachment] {
-        &self.protocol_objects
     }
 
     #[must_use]

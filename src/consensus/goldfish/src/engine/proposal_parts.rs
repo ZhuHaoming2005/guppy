@@ -312,7 +312,7 @@ fn encode_part(
     end: usize,
 ) -> Result<Vec<u8>, EngineError> {
     // The enum tag and borrowed slice retain the exact ProposalPart Vec encoding.
-    crate::codec::encode(&(
+    consensus_api::canonical_encode(&(
         u8::try_from(crate::PROPOSAL_PART).expect("wire payload tag"),
         &proposal.block,
         proposal.signature,

@@ -130,9 +130,8 @@ fn setup(
         .genesis
         .consensus_critical_limits
         .max_protocol_payload_bytes = maximum;
-    let (payload, proof) = VerifierBundle::derive_manifest_catalog_hashes(&context).unwrap();
+    let payload = VerifierBundle::derive_manifest_catalog_hash(&context).unwrap();
     context.manifest.payload_catalog_hash = payload;
-    context.manifest.native_proof_catalog_hash = proof;
     context.genesis.protocol_manifest_hash =
         crypto::protocol_manifest_hash(&context.manifest).unwrap();
     let bundle = VerifierBundle::new(context.clone()).unwrap();
@@ -162,10 +161,7 @@ fn tick(engine: &mut dyn ConsensusEngine, now: u64) -> EngineTransition {
 fn wake(engine: &mut dyn ConsensusEngine) {
     apply(
         engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 2,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 2 },
         800,
     );
 }
@@ -273,7 +269,7 @@ fn payload_floor_requires_one_complete_partition() {
             .genesis
             .consensus_critical_limits
             .max_protocol_payload_bytes = maximum;
-        let error = VerifierBundle::derive_manifest_catalog_hashes(&context).unwrap_err();
+        let error = VerifierBundle::derive_manifest_catalog_hash(&context).unwrap_err();
         assert!(
             error.to_string().contains("requires at least 589 bytes"),
             "{error}"
@@ -432,7 +428,6 @@ fn delayed_fetch_response_keeps_authorization_and_resumes_waiting_vote() {
                     object_id: target,
                 },
                 source_kind: 1,
-                recovery_session_id: None,
                 objects: vec![AvailableObject {
                     object_ref: ActionObjectRef {
                         object_kind: ActionObjectKind::ProtocolObject,

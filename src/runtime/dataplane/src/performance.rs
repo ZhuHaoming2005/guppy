@@ -872,7 +872,7 @@ mod tests {
                 object_id: Hash32([7; 32]),
             },
             ActionObjectRef {
-                object_kind: ActionObjectKind::DecisionEvidence,
+                object_kind: ActionObjectKind::ProtocolObject,
                 object_id: Hash32([8; 32]),
             },
         ];

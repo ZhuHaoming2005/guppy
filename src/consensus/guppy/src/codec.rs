@@ -1,36 +1,15 @@
 use crate::{
     Authentication, Block, Params, Proposal, ProposalPart, Vote, WirePayload, authentication::bad,
 };
-use borsh::{BorshDeserialize, BorshSerialize};
 use consensus_api::{
-    CodecError, MessageVerificationCache, NativeProofDescriptor, PayloadDescriptor,
-    PayloadVerificationCache, ProtocolCodec,
+    CodecError, MessageVerificationCache, PayloadDescriptor, PayloadVerificationCache,
+    ProtocolCodec, ProtocolDomain,
 };
 use std::sync::Arc;
 use types::{
     ActionObjectKind, ActionObjectRef, AuthKind, BlockId, GenesisContext, Hash32, NodeId,
     ProtocolMessage, ProtocolMessageCore, Validate,
 };
-
-pub(crate) fn encode<T: BorshSerialize>(value: &T) -> Result<Vec<u8>, CodecError> {
-    borsh::to_vec(value).map_err(bad)
-}
-pub(crate) fn decode<T: BorshDeserialize + BorshSerialize>(
-    bytes: &[u8],
-    limit: usize,
-) -> Result<T, CodecError> {
-    if bytes.len() > limit {
-        return Err(CodecError::TooLarge {
-            actual: bytes.len(),
-            maximum: limit,
-        });
-    }
-    let value = T::try_from_slice(bytes).map_err(bad)?;
-    if !types::is_canonical_encoding(&value, bytes).map_err(bad)? {
-        return Err(CodecError::NonCanonical);
-    }
-    Ok(value)
-}
 
 fn proposal_sizes() -> Result<(usize, usize, usize), CodecError> {
     // Measure complete proposals and partitions from the fixed-size wire types,
@@ -74,15 +53,6 @@ fn proposal_sizes() -> Result<(usize, usize, usize), CodecError> {
 }
 
 #[derive(Clone, Debug)]
-pub struct CodecDomain {
-    pub chain_id: types::ChainId,
-    pub genesis_hash: Hash32,
-    pub epoch: types::Epoch,
-    pub membership_hash: Hash32,
-    pub members: Vec<NodeId>,
-}
-
-#[derive(Clone, Debug)]
 pub struct Codec {
     pub(crate) context: Arc<GenesisContext>,
     #[cfg(feature = "engine")]
@@ -94,7 +64,7 @@ pub struct Codec {
     pub(crate) authentication: Arc<Authentication>,
     authenticated_messages: MessageVerificationCache<Arc<WirePayload>>,
     decoded_payloads: PayloadVerificationCache<Arc<WirePayload>>,
-    domain: CodecDomain,
+    domain: ProtocolDomain,
     payloads: Vec<PayloadDescriptor>,
     pub(crate) proposal_vote_capacity: usize,
     pub(crate) part_vote_capacity: usize,
@@ -143,7 +113,7 @@ impl Codec {
                 "Guppy payload bound {maximum} cannot fit a proposal partition; requires at least {minimum} bytes"
             )));
         }
-        let domain = CodecDomain {
+        let domain = ProtocolDomain {
             chain_id: context.genesis.chain_id,
             genesis_hash,
             epoch: context.manifest.epoch,
@@ -179,7 +149,7 @@ impl Codec {
     }
 
     #[must_use]
-    pub const fn domain(&self) -> &CodecDomain {
+    pub const fn domain(&self) -> &ProtocolDomain {
         &self.domain
     }
     #[must_use]
@@ -245,7 +215,7 @@ impl Codec {
         let bytes = hashed.bytes();
         self.check_payload_bounds(kind, bytes)?;
         self.decoded_payloads.get_or_verify(kind, hashed, || {
-            let payload: WirePayload = decode(
+            let payload: WirePayload = consensus_api::canonical_decode(
                 bytes,
                 self.context
                     .genesis
@@ -408,9 +378,6 @@ impl ProtocolCodec for Codec {
     fn payload_descriptors(&self) -> &[PayloadDescriptor] {
         &self.payloads
     }
-    fn native_proof_descriptors(&self) -> &[NativeProofDescriptor] {
-        &[]
-    }
     fn is_priority_payload(&self, kind: u16) -> bool {
         matches!(kind, crate::VOTE | crate::READY)
     }
@@ -430,21 +397,7 @@ impl ProtocolCodec for Codec {
         kind: u16,
         bytes: &[u8],
     ) -> Result<Vec<u8>, CodecError> {
-        encode(self.decode_shared_payload(kind, bytes)?.as_ref())
-    }
-    fn strict_decode_and_reencode_proof(
-        &self,
-        kind: u16,
-        _bytes: &[u8],
-    ) -> Result<Vec<u8>, CodecError> {
-        Err(CodecError::UnknownProof { kind })
-    }
-    fn extract_native_proof_signers(
-        &self,
-        kind: u16,
-        _bytes: &[u8],
-    ) -> Result<Vec<NodeId>, CodecError> {
-        Err(CodecError::UnknownProof { kind })
+        consensus_api::canonical_encode(self.decode_shared_payload(kind, bytes)?.as_ref())
     }
     fn extract_object_refs(
         &self,
@@ -497,7 +450,7 @@ impl ProtocolCodec for Codec {
         })
     }
     fn identify_protocol_object(&self, id: Hash32, bytes: &[u8]) -> Result<u16, CodecError> {
-        let block: Block = decode(
+        let block: Block = consensus_api::canonical_decode(
             bytes,
             self.context
                 .genesis

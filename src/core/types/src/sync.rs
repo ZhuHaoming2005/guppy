@@ -1,7 +1,7 @@
 use crate::{
-    ActionObjectRef, Address32, Balance, BlockId, ChainId, FinalizedExecutionAnchor, Hash32,
-    NodeId, Nonce, ProtocolId, ValidationError, WorkClass, WorkSubject,
-    strict::{Validate, ensure_non_empty, ensure_strictly_sorted_by},
+    ActionObjectRef, Address32, Balance, BlockId, ChainId, Hash32, NodeId, Nonce, ProtocolId,
+    ValidationError, WorkClass, WorkSubject,
+    strict::{Validate, ensure_non_empty},
 };
 use borsh::{BorshDeserialize, BorshSerialize};
 
@@ -48,57 +48,22 @@ pub enum SyncObjectSelector {
     Block {
         block_id: BlockId,
     } = 1,
-    BlockAncestry {
-        head_block_id: BlockId,
-        stop_block_id_exclusive: Option<BlockId>,
-        max_blocks: u32,
-    } = 2,
-    ExecutionSnapshot {
-        anchor_block_id: BlockId,
-        height: u64,
-        state_root: Hash32,
-    } = 3,
     ProtocolObject {
         protocol_object_kind: u16,
         object_id: Hash32,
     } = 4,
-    ContentObject {
-        content_object_kind: u8,
-        object_id: Hash32,
-    } = 5,
 }
 
 impl Validate for SyncObjectSelector {
     fn validate(&self) -> Result<(), ValidationError> {
         match self {
-            Self::BlockAncestry { max_blocks, .. } if *max_blocks == 0 => {
-                Err(ValidationError::Zero {
-                    field: "SyncObjectSelector.max_blocks",
-                })
-            }
             Self::ProtocolObject {
                 protocol_object_kind,
                 ..
             } if *protocol_object_kind == 0 => Err(ValidationError::Zero {
                 field: "protocol object kind",
             }),
-            Self::ContentObject {
-                content_object_kind,
-                ..
-            } => {
-                if matches!(*content_object_kind, 3 | 4 | 7 | 8 | 9) {
-                    Ok(())
-                } else {
-                    Err(ValidationError::Invalid {
-                        field: "content object kind",
-                        reason: "CONTENT_OBJECT permits decision/finality/batch objects and snapshot pages",
-                    })
-                }
-            }
-            Self::Block { .. }
-            | Self::BlockAncestry { .. }
-            | Self::ExecutionSnapshot { .. }
-            | Self::ProtocolObject { .. } => Ok(()),
+            Self::Block { .. } | Self::ProtocolObject { .. } => Ok(()),
         }
     }
 }
@@ -133,9 +98,7 @@ impl Validate for SyncRequestCore {
 #[repr(u8)]
 pub enum SyncManifestObjectKind {
     Block = 1,
-    ExecutionSnapshot = 2,
     ProtocolObject = 3,
-    ContentObject = 4,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -196,12 +159,10 @@ impl Validate for SyncManifestCore {
                 });
             }
         }
-        if !matches!(self.selector, SyncObjectSelector::BlockAncestry { .. })
-            && self.entries.len() != 1
-        {
+        if self.entries.len() != 1 {
             return Err(ValidationError::Invalid {
                 field: "SyncManifestCore.entries",
-                reason: "non-ancestry selectors return exactly one object",
+                reason: "every selector returns exactly one object",
             });
         }
         Ok(())
@@ -348,145 +309,6 @@ pub struct StateSnapshotAccount {
 
 impl Validate for StateSnapshotAccount {
     fn validate(&self) -> Result<(), ValidationError> {
-        Ok(())
-    }
-}
-
-/// Maximum number of accounts carried by one canonical snapshot page.
-pub const SNAPSHOT_PAGE_ACCOUNTS: usize = 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct ExecutionSnapshotManifest {
-    pub chain_id: ChainId,
-    pub genesis_hash: Hash32,
-    pub anchor_block_id: BlockId,
-    pub height: u64,
-    pub state_root: Hash32,
-    pub account_count: u64,
-    pub page_accounts: u16,
-    pub first_page: Option<Hash32>,
-}
-
-impl Validate for ExecutionSnapshotManifest {
-    fn validate(&self) -> Result<(), ValidationError> {
-        if self.page_accounts == 0 || usize::from(self.page_accounts) > SNAPSHOT_PAGE_ACCOUNTS {
-            return Err(ValidationError::Invalid {
-                field: "ExecutionSnapshotManifest.page_accounts",
-                reason: "invalid page capacity",
-            });
-        }
-        if (self.account_count == 0) != self.first_page.is_none()
-            || self.first_page.is_some_and(|id| id.is_zero())
-        {
-            return Err(ValidationError::Invalid {
-                field: "snapshot manifest",
-                reason: "account count and first page disagree",
-            });
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct ExecutionSnapshotPage {
-    pub next_page: Option<Hash32>,
-    pub accounts: Vec<StateSnapshotAccount>,
-}
-
-impl Validate for ExecutionSnapshotPage {
-    fn validate(&self) -> Result<(), ValidationError> {
-        if self.accounts.is_empty()
-            || self.accounts.len() > SNAPSHOT_PAGE_ACCOUNTS
-            || self.next_page.is_some_and(|id| id.is_zero())
-        {
-            return Err(ValidationError::Invalid {
-                field: "snapshot page",
-                reason: "invalid page size or successor",
-            });
-        }
-        ensure_strictly_sorted_by(&self.accounts, "snapshot page accounts", |account| {
-            account.address
-        })
-    }
-}
-
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, BorshSerialize, BorshDeserialize,
-)]
-#[borsh(use_discriminant = true)]
-#[repr(u8)]
-pub enum HistoricalOrderKind {
-    Slot = 1,
-    BlockHeight = 2,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct HistoricalLedgerRange {
-    pub order_kind: HistoricalOrderKind,
-    pub start_exclusive: u64,
-    pub end_inclusive: u64,
-    pub start_anchor: FinalizedExecutionAnchor,
-    pub end_anchor: FinalizedExecutionAnchor,
-}
-
-/// Compact SLOT cursor projection used by the final checkpoint-install gate.
-///
-/// The corresponding recovery-request digest binds the full
-/// [`HistoricalLedgerRange`], while the snapshot reference binds the end
-/// execution anchor. Keeping only the cursors here avoids duplicating both
-/// anchors in every durable completion action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct HistoricalSlotRange {
-    pub start_exclusive: u64,
-    pub end_inclusive: u64,
-}
-
-impl Validate for HistoricalSlotRange {
-    fn validate(&self) -> Result<(), ValidationError> {
-        if self.start_exclusive >= self.end_inclusive {
-            return Err(ValidationError::Invalid {
-                field: "HistoricalSlotRange range",
-                reason: "checkpoint install requires a non-empty SLOT suffix",
-            });
-        }
-        Ok(())
-    }
-}
-
-impl Validate for HistoricalLedgerRange {
-    fn validate(&self) -> Result<(), ValidationError> {
-        if self.end_inclusive < self.start_exclusive {
-            return Err(ValidationError::Invalid {
-                field: "HistoricalLedgerRange range",
-                reason: "end cannot precede start",
-            });
-        }
-        if self.start_anchor.genesis_hash != self.end_anchor.genesis_hash {
-            return Err(ValidationError::ProjectionMismatch {
-                field: "HistoricalLedgerRange anchor genesis",
-            });
-        }
-        match self.order_kind {
-            HistoricalOrderKind::Slot => {
-                if self.start_anchor.height > self.start_exclusive
-                    || self.end_anchor.height > self.end_inclusive
-                {
-                    return Err(ValidationError::Invalid {
-                        field: "HistoricalLedgerRange SLOT anchors",
-                        reason: "anchor height cannot exceed its slot cursor",
-                    });
-                }
-            }
-            HistoricalOrderKind::BlockHeight => {
-                if self.start_anchor.height != self.start_exclusive
-                    || self.end_anchor.height != self.end_inclusive
-                {
-                    return Err(ValidationError::ProjectionMismatch {
-                        field: "HistoricalLedgerRange HEIGHT anchors",
-                    });
-                }
-            }
-        }
         Ok(())
     }
 }

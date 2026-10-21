@@ -1,16 +1,16 @@
 use crate::{
     CryptoError, ancestry_path_digest, block_id, decision_evidence_id, decision_identity,
-    delivery_id, handshake_step_digest, membership_hash, native_proof_digest, p2p_session_id,
-    protocol_manifest_hash, receipt_match_digest, receipt_signature_digest, state_root,
-    validate_x25519_public_key, verify_ed25519,
+    delivery_id, handshake_step_digest, membership_hash, p2p_session_id, protocol_manifest_hash,
+    receipt_match_digest, receipt_signature_digest, state_root, validate_x25519_public_key,
+    verify_ed25519,
 };
 use std::collections::BTreeMap;
 use types::{
     AcceptHelloCore, AuthKind, BlockId, Committee, DecisionEvidence, DecisionEvidenceId,
     DecisionValue, DeliveryCore, DeliveryId, DialHelloCore, Ed25519PublicKey, Ed25519Signature,
-    FinalityEvidenceBundle, FinalityReferenceKind, FinishCore, GenesisContext, HandshakeCore,
-    Hash32, Member, MessageId, ReplicaFinalizedReceipt, ResolvedReceiptSet, SessionAckCore,
-    SessionId, Validate, VerifiedDecisionCore,
+    FinalityEvidenceBundle, FinishCore, GenesisContext, HandshakeCore, Hash32, Member, MessageId,
+    ReplicaFinalizedReceipt, ResolvedReceiptSet, SessionAckCore, SessionId, Validate,
+    VerifiedDecisionCore,
 };
 
 pub fn validate_genesis_context(context: &GenesisContext) -> Result<Hash32, CryptoError> {
@@ -30,7 +30,7 @@ pub fn validate_genesis_context(context: &GenesisContext) -> Result<Hash32, Cryp
 pub fn validate_decision_evidence(
     evidence: &DecisionEvidence,
 ) -> Result<DecisionEvidenceId, CryptoError> {
-    validate_decision_evidence_inner(evidence, true, |_| {})
+    validate_decision_evidence_inner(evidence, |_| {})
 }
 
 /// Immutable capability proving that one decision-evidence object has already
@@ -47,7 +47,7 @@ impl<'a> ValidatedDecisionEvidence<'a> {
     /// borrowed immutable object.
     pub fn new(evidence: &'a DecisionEvidence) -> Result<Self, CryptoError> {
         let mut ancestry_ids = Vec::with_capacity(evidence.logical_ancestry_headers.len());
-        let id = validate_decision_evidence_inner(evidence, true, |id| ancestry_ids.push(id))?;
+        let id = validate_decision_evidence_inner(evidence, |id| ancestry_ids.push(id))?;
         Ok(Self {
             evidence,
             id,
@@ -100,74 +100,8 @@ impl<'a> ValidatedDecisionEvidence<'a> {
     }
 }
 
-/// Immutable evidence whose common structure and content ID have been checked.
-///
-/// This is not authoritative native-proof validation. Receipt clients must
-/// still apply their native-proof policy; ledger and recovery code must use
-/// [`ValidatedDecisionEvidence`] instead.
-#[derive(Clone)]
-pub struct ValidatedDecisionEvidenceStructure<'a> {
-    evidence: &'a DecisionEvidence,
-    id: DecisionEvidenceId,
-    ancestry_ids: Vec<BlockId>,
-}
-
-impl<'a> ValidatedDecisionEvidenceStructure<'a> {
-    pub fn new(evidence: &'a DecisionEvidence) -> Result<Self, CryptoError> {
-        let mut ancestry_ids = Vec::with_capacity(evidence.logical_ancestry_headers.len());
-        let id = validate_decision_evidence_inner(evidence, false, |id| ancestry_ids.push(id))?;
-        Ok(Self {
-            evidence,
-            id,
-            ancestry_ids,
-        })
-    }
-
-    #[must_use]
-    pub const fn id(&self) -> DecisionEvidenceId {
-        self.id
-    }
-
-    #[must_use]
-    pub const fn evidence(&self) -> &'a DecisionEvidence {
-        self.evidence
-    }
-
-    /// Verifies the signature and every per-receipt binding, including native
-    /// proof references, against the already checked common evidence.
-    pub fn validate_receipt(
-        &self,
-        receipt: &ReplicaFinalizedReceipt,
-        signer: &Member,
-    ) -> Result<Hash32, CryptoError> {
-        validate_replica_receipt_projection(
-            receipt,
-            self.evidence,
-            self.id,
-            &self.ancestry_ids,
-            signer,
-        )
-    }
-}
-
-/// Validates the common decision/evidence projection without treating native
-/// proof bytes as authoritative.
-///
-/// This is the client-side structural layer for protocols whose native proof
-/// policy is `OPTIONAL_VERIFY`. It still content-addresses the complete
-/// evidence object, including the claimed proof kind, digest, and bytes. The
-/// caller must evaluate those proof fields independently and apply the active
-/// client proof policy. Authoritative ledger and recovery paths must continue
-/// to use [`validate_decision_evidence`].
-pub fn validate_decision_evidence_structure(
-    evidence: &DecisionEvidence,
-) -> Result<DecisionEvidenceId, CryptoError> {
-    validate_decision_evidence_inner(evidence, false, |_| {})
-}
-
 fn validate_decision_evidence_inner(
     evidence: &DecisionEvidence,
-    verify_native_proof_digest: bool,
     mut record_block: impl FnMut(BlockId),
 ) -> Result<DecisionEvidenceId, CryptoError> {
     evidence.validate()?;
@@ -195,20 +129,6 @@ fn validate_decision_evidence_inner(
             if previous_id != Some(head.block_id) {
                 return Err(CryptoError::ProjectionMismatch);
             }
-        }
-    }
-    if verify_native_proof_digest
-        && let Some(proof) = &evidence.native_proof_evidence
-        && let Some(bytes) = &proof.canonical_proof_bytes
-    {
-        let computed = native_proof_digest(
-            decision.protocol_id,
-            decision.epoch,
-            proof.native_proof_kind,
-            bytes,
-        )?;
-        if computed != proof.native_proof_digest {
-            return Err(CryptoError::ProjectionMismatch);
         }
     }
     decision_evidence_id(evidence)
@@ -287,21 +207,6 @@ pub fn validate_replica_receipt(
     ValidatedDecisionEvidence::new(evidence)?.validate_receipt(receipt, signer)
 }
 
-/// Validates a post-finalization receipt's common evidence projection and
-/// replica signature without making native proof bytes acceptance-critical.
-///
-/// Proof references must still be absent on both sides or match exactly. The
-/// proof bytes, digest, canonical encoding, and protocol certificate are left
-/// to the caller's independent native-proof diagnostic. Authoritative ledger
-/// and recovery paths must use [`validate_replica_receipt`].
-pub fn validate_replica_receipt_structure(
-    receipt: &ReplicaFinalizedReceipt,
-    evidence: &DecisionEvidence,
-    signer: &Member,
-) -> Result<Hash32, CryptoError> {
-    ValidatedDecisionEvidenceStructure::new(evidence)?.validate_receipt(receipt, signer)
-}
-
 fn validate_replica_receipt_projection(
     receipt: &ReplicaFinalizedReceipt,
     evidence: &DecisionEvidence,
@@ -338,31 +243,6 @@ fn validate_replica_receipt_projection(
         .ok_or(CryptoError::ProjectionMismatch)?;
     if suffix_ids.is_empty()
         || ancestry_path_digest(suffix_ids)? != receipt.finality_reference.ancestry_path_digest
-    {
-        return Err(CryptoError::ProjectionMismatch);
-    }
-    match receipt.finality_reference.reference_kind {
-        FinalityReferenceKind::Direct if suffix_ids.len() != 1 => {
-            return Err(CryptoError::ProjectionMismatch);
-        }
-        FinalityReferenceKind::Prefix if suffix_ids.is_empty() => {
-            return Err(CryptoError::ProjectionMismatch);
-        }
-        _ => {}
-    }
-    let proof_ref = receipt.finality_reference.native_proof.as_ref();
-    let proof_evidence = evidence.native_proof_evidence.as_ref();
-    match (proof_ref, proof_evidence) {
-        (None, None) => {}
-        (Some(reference), Some(proof))
-            if reference.native_proof_kind == proof.native_proof_kind
-                && reference.native_proof_digest == proof.native_proof_digest => {}
-        _ => return Err(CryptoError::ProjectionMismatch),
-    }
-    if matches!(
-        receipt.finality_reference.reference_kind,
-        FinalityReferenceKind::AdapterOnly
-    ) && proof_ref.is_some()
     {
         return Err(CryptoError::ProjectionMismatch);
     }

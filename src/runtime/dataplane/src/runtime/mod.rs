@@ -9,7 +9,7 @@ use std::{
     mem::size_of,
     num::NonZeroU64,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     thread,
@@ -28,7 +28,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use borsh::{BorshDeserialize, BorshSerialize};
 use consensus_api::{
     AvailableObject, EngineBootstrap, EngineEvent, EngineEventBody, EngineRuntimeContext,
-    FactoryError, ProtocolFactory, ProtocolStateRetention, SharedContentAttachment,
+    FactoryError, ProtocolFactory, SharedContentAttachment,
 };
 use execution::StateSnapshot;
 use execution::{
@@ -49,11 +49,10 @@ use store::{
 use tokio::task::JoinHandle;
 use types::{
     ActionId, ActionObjectKind, ActionObjectRef, Address32, BlockId, BlockValue, ChangedAccount,
-    ClientNativeProofPolicy, DecisionEvidence, DecisionValue, DeliveryBatchCore, DeliveryCore,
-    DeliveryIntent, FinalityEvidenceBundle, FinalityReferenceCore, FinalityReferenceKind,
-    FinalizedDeliveryCursor, FinalizedExecutionAnchor, FullBlock, GenesisBlockCore, GenesisContext,
-    Hash32, LocalWorkBody, MessageId, NativeProofRef, NodeId, Nonce, ProtocolMessage,
-    ReceiptMatchCore, ReplicaFinalizedReceipt, ResolvedReceiptSet, SchedulerKind,
+    DecisionEvidence, DecisionValue, DeliveryBatchCore, DeliveryCore, DeliveryIntent,
+    FinalityEvidenceBundle, FinalityReferenceCore, FinalizedExecutionAnchor, FullBlock,
+    GenesisBlockCore, GenesisContext, Hash32, LocalWorkBody, MessageId, NodeId, Nonce,
+    ProtocolMessage, ReceiptMatchCore, ReplicaFinalizedReceipt, ResolvedReceiptSet, SchedulerKind,
     SyncObjectSelector, SyncRequestCore, SyncScope, TxId, Validate, ValidationError,
 };
 
@@ -316,7 +315,6 @@ impl runtime_transport::RegisteredProtocolIngress for RegisteredConsensusIngress
 struct RuntimeFailure {
     tripped: AtomicBool,
     notify: tokio::sync::Notify,
-    safety_fault: OnceLock<Arc<runtime_host::ProtocolSafetyFault>>,
 }
 
 struct FatalOnDrop(Arc<RuntimeFailure>);
@@ -387,7 +385,6 @@ impl RuntimeFailure {
         Self {
             tripped: AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
-            safety_fault: OnceLock::new(),
         }
     }
 
@@ -416,7 +413,6 @@ impl RuntimeFailure {
 
 #[derive(Clone)]
 struct ConsensusFailureContext {
-    preserves_engine_on_sleep: bool,
     lifecycle_active: Arc<Mutex<bool>>,
     failed: Arc<AtomicBool>,
     fatal: Arc<RuntimeFailure>,
@@ -432,13 +428,7 @@ impl ConsensusFailureContext {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let lifecycle = self.coordinator.lifecycle();
-            if *active && let Some(fault) = self.host.protocol_safety_fault() {
-                let _ = self.fatal.safety_fault.set(fault);
-            }
-            if !*active
-                || lifecycle == Lifecycle::ShuttingDown
-                || (lifecycle == Lifecycle::Asleep && !self.preserves_engine_on_sleep)
-            {
+            if !*active || lifecycle == Lifecycle::ShuttingDown {
                 tracing::debug!(target: "dataplane::runtime", lane, %error, "consensus worker stopped with its lifecycle");
                 return;
             }
@@ -668,11 +658,6 @@ impl ValidatorRuntime {
             .into());
         }
         let boot_id = crypto::generate_boot_id()?;
-        ensure!(
-            verifier.descriptor().state_retention == ProtocolStateRetention::None
-                && !verifier.descriptor().execution_snapshots,
-            "private restart state and execution snapshots are unsupported"
-        );
         let fatal = Arc::new(RuntimeFailure::new());
         let coordinator = spawn_coordinator_with_fatal(
             node_id,
@@ -790,8 +775,7 @@ impl ValidatorRuntime {
             && self.p2p.is_ready()
             && self.consensus().is_some_and(|consensus| {
                 !consensus.failed.load(Ordering::Acquire)
-                    && (!self.assembly.protocol.factory.preserves_engine_on_sleep()
-                        || consensus.host.engine_recovery_complete())
+                    && consensus.host.engine_recovery_complete()
             });
         (lifecycle, ready)
     }
@@ -799,16 +783,6 @@ impl ValidatorRuntime {
     #[must_use]
     pub fn has_failed(&self) -> bool {
         self.fatal.is_tripped() || !self.p2p.supervisor_alive()
-    }
-
-    /// The first diagnostic from a failed engine, retained across host teardown.
-    /// It is not a verified safety claim or protocol restart state.
-    #[must_use]
-    pub fn protocol_safety_fault(&self) -> Option<Arc<runtime_host::ProtocolSafetyFault>> {
-        self.fatal.safety_fault.get().cloned().or_else(|| {
-            self.consensus()
-                .and_then(|c| c.host.protocol_safety_fault())
-        })
     }
 
     pub async fn wait_for_failure(&self) {
@@ -830,9 +804,6 @@ impl ValidatorRuntime {
     /// Stops the active engine and every action lane after an operational
     /// assumption fails. The process composition root then terminates its API.
     pub fn fail_stop(&self) {
-        if let Some(fault) = self.protocol_safety_fault() {
-            let _ = self.fatal.safety_fault.set(fault);
-        }
         self.coordinator.ledger.stop_storage_retries();
         let consensus = {
             let consensus = self
@@ -950,8 +921,7 @@ impl ValidatorRuntime {
     pub(crate) async fn register_protocol_ingress(&self) -> Result<RegisteredConsensusIngress> {
         ensure!(
             accepts_protocol_ingress(self.coordinator.lifecycle())
-                || (self.coordinator.lifecycle() == Lifecycle::Asleep
-                    && self.assembly.protocol.factory.preserves_engine_on_sleep()),
+                || self.coordinator.lifecycle() == Lifecycle::Asleep,
             "validator consensus input is fail-stopped"
         );
         let consensus = if let Some(consensus) = self.consensus() {
@@ -1047,14 +1017,6 @@ impl ValidatorRuntime {
                 tx_id,
                 self.assembly.node_id,
                 Arc::clone(&self.assembly.signing_key),
-                self.assembly
-                    .protocol
-                    .factory
-                    .verifier_bundle()
-                    .descriptor()
-                    .semantics
-                    .capability
-                    .client_native_proof_policy,
             )
         };
         if let Some(finalized) = finalized_receipt().await? {
@@ -1131,8 +1093,6 @@ impl ValidatorRuntime {
         self.assembly.absolute_timing.is_some()
             && self.coordinator.lifecycle() == Lifecycle::Recovering
             && !self.fatal.is_tripped()
-            && (self.consensus().is_none()
-                || self.assembly.protocol.factory.preserves_engine_on_sleep())
     }
 
     /// Pauses on an unavailable timing report, or resumes at a complete scheduler
@@ -1155,9 +1115,7 @@ impl ValidatorRuntime {
         if self.assembly.absolute_timing.is_none() {
             return Ok(());
         }
-        if self.assembly.protocol.factory.preserves_engine_on_sleep()
-            && let Some(consensus) = self.consensus()
-        {
+        if let Some(consensus) = self.consensus() {
             let lifecycle = self.coordinator.lifecycle();
             if self.fatal.is_tripped()
                 || matches!(lifecycle, Lifecycle::Asleep | Lifecycle::ShuttingDown)
@@ -1175,7 +1133,6 @@ impl ValidatorRuntime {
                             consensus.lifecycle_generation,
                             EngineEventBody::Lifecycle {
                                 lifecycle_kind: if available { 2 } else { 1 },
-                                recovery_session_id: None,
                             },
                         ),
                     )
@@ -1212,8 +1169,9 @@ impl ValidatorRuntime {
             }
             return Ok(());
         }
-        let previous = {
-            let mut current = self
+        {
+            // Serialize with consensus publication; a running host was handled above.
+            let _current = self
                 .consensus
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1226,15 +1184,8 @@ impl ValidatorRuntime {
                 return Ok(());
             }
             self.coordinator.set_lifecycle(Lifecycle::Recovering);
-            current.take()
-        };
-        self.consensus_changed.notify_waiters();
-        if let Some(previous) = previous {
-            previous.stop().await;
-            // Accepted ledger writes own their completion even after the old
-            // host stops. Advance only after their cursor update completes.
-            self.coordinator.advance_generation().await?;
         }
+        self.consensus_changed.notify_waiters();
         Ok(())
     }
 
@@ -1261,10 +1212,9 @@ impl ValidatorRuntime {
                 || target == Lifecycle::ShuttingDown,
             "validator runtime is shutting down"
         );
-        // Some synchronous sleepy protocols suspend one live process and keep
-        // delivered messages. Their sleep contract must not become amnesia.
-        if self.assembly.protocol.factory.preserves_engine_on_sleep()
-            && let Some(consensus) = self.consensus()
+        // Sleep suspends the live engine and keeps delivered messages; it must
+        // never become amnesia.
+        if let Some(consensus) = self.consensus()
             && matches!(target, Lifecycle::Asleep | Lifecycle::Awake)
         {
             ensure!(
@@ -1285,7 +1235,6 @@ impl ValidatorRuntime {
                         consensus.lifecycle_generation,
                         EngineEventBody::Lifecycle {
                             lifecycle_kind: if target == Lifecycle::Asleep { 1 } else { 2 },
-                            recovery_session_id: None,
                         },
                     ),
                 )
@@ -1304,10 +1253,6 @@ impl ValidatorRuntime {
                     self.coordinator.set_lifecycle(Lifecycle::Asleep),
                     "validator runtime is shutting down"
                 );
-                if let Some(consensus) = self.replace_consensus(None) {
-                    notify_lifecycle_before_stop(&consensus, 1).await;
-                    consensus.stop().await;
-                }
                 self.coordinator.advance_generation().await?;
             }
             Lifecycle::Awake => {
@@ -1339,7 +1284,7 @@ impl ValidatorRuntime {
                     Err(error) => {
                         if matches!(
                             error.downcast_ref::<FactoryError>(),
-                            Some(FactoryError::InvalidBootstrap(_) | FactoryError::Restore(_))
+                            Some(FactoryError::InvalidBootstrap(_))
                         ) {
                             // The engine has proved its local safety projection
                             // invalid. Retrying cannot make that state safe.
@@ -1422,10 +1367,7 @@ fn try_publish_consensus_slot<T>(
 async fn notify_lifecycle_before_stop(consensus: &ConsensusRuntime, lifecycle_kind: u8) {
     let event = external_event(
         consensus.lifecycle_generation,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind },
     );
     match tokio::time::timeout(
         Duration::from_secs(1),
@@ -1484,20 +1426,11 @@ async fn start_consensus(
     let descriptor = verifier.descriptor().clone();
     let startup = coordinator.startup_snapshot().await?;
     let anchor = finalized_anchor(genesis_hash, startup.cursor.head);
-    let restore = descriptor.semantics.capability.restore_projection_bits;
     let bootstrap = EngineBootstrap {
         lifecycle_generation: startup.lifecycle_generation,
-        genesis_context: (restore & 0x0001 != 0).then(|| genesis.as_ref().clone()),
-        finalized_execution_anchor: (restore & 0x0002 != 0).then(|| anchor.clone()),
-        finalized_delivery_cursor: (restore & 0x0010 != 0).then(|| FinalizedDeliveryCursor {
-            last_contiguous_slot: startup.cursor.last_contiguous_slot,
-            anchor: anchor.clone(),
-        }),
-        protocol_state_entries: Vec::new(),
+        genesis_context: genesis.as_ref().clone(),
+        finalized_execution_anchor: anchor.clone(),
     };
-    bootstrap
-        .validate()
-        .map_err(|error| FactoryError::InvalidBootstrap(error.to_string()))?;
     let local_auth = Arc::new(LocalProtocolAuthenticator::new(
         Arc::clone(&genesis),
         node_id,
@@ -1517,11 +1450,10 @@ async fn start_consensus(
     let fanout_burst = factory.host_action_burst_hint().unwrap_or(burst).max(burst);
     let committee_len = genesis.committee.members.len();
     let codec = verifier.codec();
-    let priority_sends = factory.uses_control_send_position()
-        || codec
-            .payload_descriptors()
-            .iter()
-            .any(|payload| codec.is_priority_payload(payload.kind));
+    let priority_sends = codec
+        .payload_descriptors()
+        .iter()
+        .any(|payload| codec.is_priority_payload(payload.kind));
     let control_send_reserve = if priority_sends && committee_len > 1 {
         committee_len
             .min((resources.max_pending_protocol_sends_per_peer as usize).saturating_sub(1))
@@ -1607,7 +1539,6 @@ async fn start_consensus(
     let lifecycle_active = Arc::new(Mutex::new(true));
     let failed = Arc::new(AtomicBool::new(false));
     let failure = ConsensusFailureContext {
-        preserves_engine_on_sleep: protocol.factory.preserves_engine_on_sleep(),
         lifecycle_active: Arc::clone(&lifecycle_active),
         failed: Arc::clone(&failed),
         fatal,
@@ -1685,10 +1616,7 @@ async fn start_consensus(
                 &host,
                 external_event(
                     startup.lifecycle_generation,
-                    EngineEventBody::Lifecycle {
-                        lifecycle_kind: 2,
-                        recovery_session_id: None,
-                    },
+                    EngineEventBody::Lifecycle { lifecycle_kind: 2 },
                 ),
             )
             .await?,

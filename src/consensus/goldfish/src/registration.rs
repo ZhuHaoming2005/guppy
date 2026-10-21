@@ -1,10 +1,7 @@
 use consensus_api::{
     FactoryError, GenesisContext, PayloadSpec, ProtocolRegistration, ProtocolVerifierBundle,
 };
-use types::{
-    AuthKind, CapabilityCore, ClientAcceptanceKind, ClientNativeProofPolicy, DecisionModel,
-    ProtocolSemantics, RecoveryEvidencePolicy, SchedulerKind,
-};
+use types::{AuthKind, CapabilityCore, ClientAcceptanceKind, ProtocolSemantics, SchedulerKind};
 
 pub(crate) const PAYLOADS: [PayloadSpec; 4] = [
     PayloadSpec {
@@ -43,18 +40,12 @@ pub(crate) const PAYLOADS: [PayloadSpec; 4] = [
 pub const SEMANTICS: ProtocolSemantics = ProtocolSemantics {
     protocol_id: crate::PROTOCOL_ID,
     capability: CapabilityCore {
-        decision_model: DecisionModel::SequentialSlotBlock,
         protocol_message_auth_bits: 1,
         lifecycle_mode_bits: 3,
-        restore_projection_bits: 3,
         scheduler_kind: SchedulerKind::Absolute,
         sync_mode_bits: 22,
         client_acceptance_kind: ClientAcceptanceKind::FPlusOneMatchReceipts,
-        client_native_proof_policy: ClientNativeProofPolicy::None,
-        recovery_evidence_policy: RecoveryEvidencePolicy::None,
     },
-    decision_evidence_uses_prefix: true,
-    adapter_only_finality: true,
 };
 fn verifier(context: GenesisContext) -> Result<Box<dyn ProtocolVerifierBundle>, FactoryError> {
     Ok(Box::new(crate::VerifierBundle::new(context)?))
@@ -77,7 +68,6 @@ pub const REGISTRATION: ProtocolRegistration = ProtocolRegistration {
         None
     },
     payload_specs: &PAYLOADS,
-    native_proof_specs: &[],
     create_factory: {
         #[cfg(feature = "engine")]
         {
@@ -89,7 +79,7 @@ pub const REGISTRATION: ProtocolRegistration = ProtocolRegistration {
         }
     },
     create_verifier: verifier,
-    derive_catalog_hashes: crate::VerifierBundle::derive_manifest_catalog_hashes,
+    derive_catalog_hash: crate::VerifierBundle::derive_manifest_catalog_hash,
     parse_human_config: {
         #[cfg(feature = "human-config")]
         {

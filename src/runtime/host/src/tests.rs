@@ -6,7 +6,7 @@ use std::sync::{
 
 use consensus_api::{
     ConsensusEngine, EngineActionIntent, EngineError, EngineEvent, EngineEventBody,
-    EngineRuntimeContext, EngineTransition, StableDelta, StableKvOp, WorkAuthorization,
+    EngineRuntimeContext, EngineTransition, WorkAuthorization,
 };
 use types::{
     ActionObjectKind, AuthKind, BlockId, BootId, CanonicalActionBody, ChainId, ConsensusPosition,
@@ -22,7 +22,6 @@ use crate::{
     spawn_host_with_bindings,
 };
 
-mod safety;
 mod sync_rotation;
 mod timing;
 
@@ -67,7 +66,6 @@ impl ConsensusEngine for RecordingEngine {
         self.events.lock().expect("event recorder").push(event.body);
         Ok(if emit_actions {
             EngineTransition {
-                stable_delta: StableDelta::empty(),
                 content_attachments: Vec::new(),
                 action_intents: all_action_intents(),
             }
@@ -104,7 +102,6 @@ impl ConsensusEngine for ReplacingProposalEngine {
         let emit_proposal = matches!(&event.body, EngineEventBody::TransactionAvailable { .. });
         self.events.lock().expect("event recorder").push(event.body);
         Ok(EngineTransition {
-            stable_delta: StableDelta::empty(),
             content_attachments: Vec::new(),
             action_intents: if emit_proposal {
                 vec![proposal_action_intent()]
@@ -178,7 +175,6 @@ impl ConsensusEngine for BurstEngine {
                 .next()
                 .expect("send fixture");
             Ok(EngineTransition {
-                stable_delta: StableDelta::empty(),
                 content_attachments: Vec::new(),
                 action_intents: vec![send; self.send_count],
             })
@@ -218,7 +214,6 @@ impl ConsensusEngine for AttachmentBurstEngine {
             .next()
             .expect("send fixture");
         Ok(EngineTransition {
-            stable_delta: StableDelta::empty(),
             content_attachments: vec![self.attachment.clone()],
             action_intents: vec![send; self.send_count],
         })
@@ -262,7 +257,6 @@ impl ConsensusEngine for CountingBurstEngine {
                 .next()
                 .expect("send fixture");
             Ok(EngineTransition {
-                stable_delta: StableDelta::empty(),
                 content_attachments: Vec::new(),
                 action_intents: vec![send; self.send_count],
             })
@@ -300,54 +294,8 @@ impl ConsensusEngine for ChainedLaneBurstEngine {
             .next()
             .expect("send fixture");
         Ok(EngineTransition {
-            stable_delta: StableDelta::empty(),
             content_attachments: Vec::new(),
             action_intents: vec![send; send_count],
-        })
-    }
-
-    fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
-        Vec::new()
-    }
-}
-
-#[derive(Default)]
-struct StatefulSendEngine;
-
-impl ConsensusEngine for StatefulSendEngine {
-    fn on_event_with_admission(
-        &mut self,
-        event: EngineEvent,
-        admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
-    ) -> Result<Option<EngineTransition>, EngineError> {
-        let transition = self.on_event(event)?;
-        if admit(&transition, &self.active_work_authorizations()) {
-            Ok(Some(transition))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn on_event(&mut self, event: EngineEvent) -> Result<EngineTransition, EngineError> {
-        let actions = if matches!(event.body, EngineEventBody::TransactionAvailable { .. }) {
-            vec![
-                all_action_intents()
-                    .into_iter()
-                    .next()
-                    .expect("send fixture"),
-            ]
-        } else {
-            Vec::new()
-        };
-        Ok(EngineTransition {
-            stable_delta: StableDelta {
-                operations: vec![StableKvOp::Put {
-                    key: b"state".to_vec(),
-                    value: vec![1],
-                }],
-            },
-            content_attachments: Vec::new(),
-            action_intents: actions,
         })
     }
 
@@ -411,7 +359,6 @@ impl ConsensusEngine for OverflowingCompletionEngine {
             });
         }
         Ok(EngineTransition {
-            stable_delta: StableDelta::empty(),
             content_attachments: Vec::new(),
             action_intents: actions,
         })
@@ -451,7 +398,6 @@ impl ConsensusEngine for PriorityEngine {
                 .next()
                 .expect("send fixture");
             Ok(EngineTransition {
-                stable_delta: StableDelta::empty(),
                 content_attachments: Vec::new(),
                 action_intents: vec![send],
             })
@@ -686,43 +632,6 @@ fn proposal_action_intent() -> EngineActionIntent {
     }
 }
 
-fn snapshot_active_authorization() -> WorkAuthorization {
-    WorkAuthorization {
-        class: WorkClass::StateTransfer,
-        subject: WorkSubject::Snapshot {
-            anchor_block_id: BlockId([0xc1; 32]),
-            snapshot_id: Hash32([0xc2; 32]),
-        },
-        authorization_digest: Hash32([0xc3; 32]),
-    }
-}
-
-fn snapshot_install_action_intent() -> EngineActionIntent {
-    let authorization = snapshot_active_authorization();
-    let WorkSubject::Snapshot { snapshot_id, .. } = authorization.subject.clone() else {
-        unreachable!("snapshot authorization fixture")
-    };
-    let snapshot_ref = types::ActionObjectRef {
-        object_kind: ActionObjectKind::ExecutionSnapshot,
-        object_id: snapshot_id,
-    };
-    EngineActionIntent::Direct {
-        declared_object_refs: vec![snapshot_ref.clone()],
-        body: CanonicalActionBody::LocalWork {
-            work: LocalWorkBody::InstallSnapshot {
-                source: NodeId(2),
-                operation_id: Hash32([0xc4; 32]),
-                request_digest: Hash32([0xc5; 32]),
-                snapshot_ref,
-                last_contiguous_slot: 1,
-                class: authorization.class,
-                subject: authorization.subject,
-                authorization_digest: authorization.authorization_digest,
-            },
-        },
-    }
-}
-
 fn noop_delivery_intent() -> DeliveryIntent {
     let position = ConsensusPosition {
         position_kind: ConsensusPositionKind::Slot,
@@ -735,7 +644,6 @@ fn noop_delivery_intent() -> DeliveryIntent {
     let decision_identity = Hash32([7; 32]);
     let noop = Noop { slot: 1 };
     DeliveryIntent {
-        protocol_objects: Vec::new(),
         decision_evidence: DecisionEvidence {
             verified_decision_core: VerifiedDecisionCore {
                 chain_id,
@@ -747,7 +655,6 @@ fn noop_delivery_intent() -> DeliveryIntent {
                 decision_value: DecisionValue::Noop(noop.clone()),
             },
             logical_ancestry_headers: Vec::new(),
-            native_proof_evidence: None,
         },
         logical_deliveries: vec![DeliveryCore {
             chain_id,
@@ -835,7 +742,6 @@ async fn routes_all_lanes_and_closes_the_completion_loop() {
                     height: 1,
                     state_root: Hash32([0x33; 32]),
                 },
-                delivery_cursor: None,
             })
             .await,
         Err(HostError::CompletionMismatch(_))
@@ -852,7 +758,6 @@ async fn routes_all_lanes_and_closes_the_completion_loop() {
                 height: 1,
                 state_root: Hash32([0x33; 32]),
             },
-            delivery_cursor: None,
         })
         .await
         .expect("delivery completion");
@@ -982,7 +887,6 @@ async fn delivery_claim_allows_unrelated_completions_during_commit() {
                     height: 1,
                     state_root: Hash32([0xd3; 32]),
                 },
-                delivery_cursor: None,
             })
             .await
             .expect("complete claimed delivery"),
@@ -1156,10 +1060,7 @@ async fn validation_ticket_liveness_requires_exact_authorization_and_retires_rev
         assert_eq!(handle.status().await.unwrap().pending_actions, 2);
 
         let mut revoke = transaction_event(7);
-        revoke.body = EngineEventBody::Lifecycle {
-            lifecycle_kind: 1,
-            recovery_session_id: None,
-        };
+        revoke.body = EngineEventBody::Lifecycle { lifecycle_kind: 1 };
         handle.submit_external(revoke).await.unwrap();
         assert!(!handle.validation_is_live(ticket).await.unwrap());
         assert!(!handle.validation_is_live(ticket).await.unwrap());
@@ -1231,10 +1132,7 @@ async fn later_durable_worker_retries_behind_the_earlier_action() {
         handle
             .submit_external(EngineEvent {
                 lifecycle_generation: 7,
-                body: EngineEventBody::Lifecycle {
-                    lifecycle_kind: 1,
-                    recovery_session_id: None
-                },
+                body: EngineEventBody::Lifecycle { lifecycle_kind: 1 },
             })
             .await,
         Err(HostError::Backpressured {
@@ -1255,7 +1153,6 @@ async fn later_durable_worker_retries_behind_the_earlier_action() {
                     height: 1,
                     state_root: Hash32([0xd3; 32]),
                 },
-                delivery_cursor: None,
             })
             .await
             .expect("complete earlier delivery"),
@@ -1281,7 +1178,6 @@ async fn later_durable_worker_retries_behind_the_earlier_action() {
                     height: 1,
                     state_root: Hash32([0xe3; 32]),
                 },
-                delivery_cursor: None,
             })
             .await
             .expect("complete later delivery"),
@@ -1452,7 +1348,6 @@ async fn send_lane_retains_engine_allocations_and_owned_action_identity() {
 
         fn on_event(&mut self, event: EngineEvent) -> Result<EngineTransition, EngineError> {
             Ok(EngineTransition {
-                stable_delta: StableDelta::empty(),
                 content_attachments: Vec::new(),
                 action_intents: if matches!(
                     event.body,
@@ -1964,10 +1859,7 @@ async fn pending_action_headroom_bounds_drained_but_uncompleted_work() {
     handle
         .submit_local_shared(Arc::new(EngineEvent {
             lifecycle_generation: 7,
-            body: EngineEventBody::Lifecycle {
-                lifecycle_kind: 2,
-                recovery_session_id: None,
-            },
+            body: EngineEventBody::Lifecycle { lifecycle_kind: 2 },
         }))
         .await
         .expect("local progress does not need external ingress headroom");
@@ -2233,7 +2125,6 @@ async fn peer_retries_share_payload_through_actual_output_admission() {
                 _ => None,
             };
             let transition = EngineTransition {
-                stable_delta: StableDelta::empty(),
                 content_attachments: Vec::new(),
                 action_intents: all_action_intents().into_iter().take(1).collect(),
             };
@@ -2326,7 +2217,6 @@ async fn sync_completion_retries_share_payload_through_actual_output_admission()
                 _ => None,
             };
             let transition = EngineTransition {
-                stable_delta: StableDelta::empty(),
                 content_attachments: Vec::new(),
                 action_intents: all_action_intents()
                     .into_iter()
@@ -2752,7 +2642,6 @@ async fn over_capacity_candidate_rolls_back_without_stopping_later_input_or_comp
             let applied = self.applied + 1;
             let send = all_action_intents().into_iter().next().unwrap();
             let transition = EngineTransition {
-                stable_delta: StableDelta::empty(),
                 content_attachments: Vec::new(),
                 action_intents: vec![send; send_count],
             };
@@ -3085,29 +2974,6 @@ fn transport_outcome_is_bounded_by_the_consensus_abi() {
     assert_eq!(TransportOutcome::new(5), Err(5));
 }
 
-#[tokio::test]
-async fn private_state_transition_is_rejected_before_publication() {
-    let running = spawn_host(
-        host_config(RunMode::Debug),
-        Box::<StatefulSendEngine>::default(),
-    )
-    .unwrap();
-    let crate::RunningHost {
-        handle,
-        mut lanes,
-        task,
-    } = running;
-    assert!(matches!(
-        handle.submit_external(transaction_event(7)).await,
-        Err(HostError::InvalidTransition(_))
-    ));
-    assert!(lanes.send.try_recv().is_err());
-    assert!(matches!(
-        task.await.unwrap(),
-        Err(HostError::InvalidTransition(_))
-    ));
-}
-
 #[test]
 fn host_config_rejects_invalid_identity_and_resource_bounds() {
     let mut zero_generation = host_config(RunMode::Debug);
@@ -3144,86 +3010,4 @@ fn host_config_rejects_invalid_identity_and_resource_bounds() {
     insufficient_attachment_progress.max_inflight_attachment_bytes =
         insufficient_attachment_progress.ingress_attachment_byte_reserve * 2 - 1;
     assert!(insufficient_attachment_progress.validate().is_err());
-}
-
-#[tokio::test]
-async fn snapshot_work_is_rejected_before_any_action_is_published() {
-    struct SnapshotEngine(EngineActionIntent, Arc<AtomicUsize>);
-    impl ConsensusEngine for SnapshotEngine {
-        fn on_event_with_admission(
-            &mut self,
-            event: EngineEvent,
-            admit: &mut dyn FnMut(&EngineTransition, &[WorkAuthorization]) -> bool,
-        ) -> Result<Option<EngineTransition>, EngineError> {
-            let transition = self.on_event(event)?;
-            if !admit(&transition, &self.active_work_authorizations()) {
-                return Ok(None);
-            }
-            self.1.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(transition))
-        }
-
-        fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
-            Vec::new()
-        }
-
-        fn on_event(&mut self, _: EngineEvent) -> Result<EngineTransition, EngineError> {
-            let mut action_intents = all_action_intents();
-            action_intents.push(self.0.clone());
-            Ok(EngineTransition {
-                action_intents,
-                ..EngineTransition::empty()
-            })
-        }
-    }
-    let export = EngineActionIntent::Direct {
-        declared_object_refs: Vec::new(),
-        body: CanonicalActionBody::LocalWork {
-            work: LocalWorkBody::ExportSnapshot {
-                requester: NodeId(2),
-                operation_id: Hash32([1; 32]),
-                request_digest: Hash32([2; 32]),
-                range: types::HistoricalLedgerRange {
-                    order_kind: types::HistoricalOrderKind::Slot,
-                    start_exclusive: 0,
-                    end_inclusive: 1,
-                    start_anchor: FinalizedExecutionAnchor {
-                        genesis_hash: Hash32([2; 32]),
-                        block_id: BlockId([3; 32]),
-                        height: 0,
-                        state_root: Hash32([4; 32]),
-                    },
-                    end_anchor: FinalizedExecutionAnchor {
-                        genesis_hash: Hash32([2; 32]),
-                        block_id: BlockId([5; 32]),
-                        height: 1,
-                        state_root: Hash32([6; 32]),
-                    },
-                },
-                expected_snapshot_id: None,
-            },
-        },
-    };
-    for intent in [export, snapshot_install_action_intent()] {
-        let committed = Arc::new(AtomicUsize::new(0));
-        let crate::RunningHost {
-            handle,
-            mut lanes,
-            task,
-        } = spawn_host(
-            host_config(RunMode::Debug),
-            Box::new(SnapshotEngine(intent, Arc::clone(&committed))),
-        )
-        .unwrap();
-        assert!(matches!(handle.submit_external(transaction_event(7)).await,
-            Err(HostError::InvalidTransition(message)) if message == "execution snapshots are unsupported"));
-        assert_eq!(committed.load(Ordering::SeqCst), 0);
-        assert!(lanes.send.try_recv().is_err());
-        assert!(lanes.local_work.try_recv().is_err());
-        assert!(lanes.delivery.try_recv().is_err());
-        assert!(matches!(
-            task.await.unwrap(),
-            Err(HostError::InvalidTransition(_))
-        ));
-    }
 }

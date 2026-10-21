@@ -9,22 +9,6 @@ use super::{
 };
 use super::{SYNC_INITIAL_RETRY_DELAY, SYNC_MAX_RETRY_DELAY, SyncWorkerContext};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LocalWorkClass {
-    Proposal,
-    Validation,
-}
-
-pub(super) fn local_work_class(work: &LocalWorkBody) -> Result<LocalWorkClass> {
-    match work {
-        LocalWorkBody::BuildProposal { .. } => Ok(LocalWorkClass::Proposal),
-        LocalWorkBody::ValidateBlock { .. } => Ok(LocalWorkClass::Validation),
-        LocalWorkBody::ExportSnapshot { .. } | LocalWorkBody::InstallSnapshot { .. } => {
-            Err(anyhow!("execution snapshots are unsupported"))
-        }
-    }
-}
-
 pub(super) fn spawn_local_work_workers(
     receiver: tokio::sync::mpsc::Receiver<LocalWorkTask>,
     context: &SyncWorkerContext,
@@ -111,10 +95,10 @@ pub(super) async fn local_work_dispatch_loop(
             }
             task = receiver.recv(), if !source_closed && pending < max_pending => {
                 match task {
-                    Some(task) => match local_work_class(&task.work)? {
-                        LocalWorkClass::Proposal => proposal_pending.push_back(task),
-                        LocalWorkClass::Validation => validation_pending.push_back(task),
-                    },
+                    Some(task) if matches!(task.work, LocalWorkBody::BuildProposal { .. }) => {
+                        proposal_pending.push_back(task);
+                    }
+                    Some(task) => validation_pending.push_back(task),
                     None => source_closed = true,
                 }
             }
@@ -349,9 +333,6 @@ pub(super) async fn local_work_loop(
                     completion,
                 }
             }
-            LocalWorkBody::ExportSnapshot { .. } | LocalWorkBody::InstallSnapshot { .. } => {
-                return Err(anyhow!("execution snapshots are unsupported"));
-            }
         };
         let completion_disposition = host.complete_with_backpressure(completion).await?;
         drop(held_execution);
@@ -367,39 +348,5 @@ pub(super) async fn local_work_loop(
         {
             transaction_wakeup.request(tx_id);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use types::{ActionObjectKind, Hash32, WorkClass, WorkSubject};
-
-    #[test]
-    fn snapshot_work_is_rejected_before_dispatch() {
-        let subject = WorkSubject::Snapshot {
-            anchor_block_id: types::BlockId([1; 32]),
-            snapshot_id: Hash32([2; 32]),
-        };
-        let work = LocalWorkBody::InstallSnapshot {
-            snapshot_ref: types::ActionObjectRef {
-                object_kind: ActionObjectKind::ExecutionSnapshot,
-                object_id: Hash32([2; 32]),
-            },
-            last_contiguous_slot: 1,
-            subject: subject.clone(),
-            source: types::NodeId(1),
-            operation_id: Hash32([3; 32]),
-            request_digest: Hash32([4; 32]),
-            class: WorkClass::StateTransfer,
-            authorization_digest: Hash32([5; 32]),
-        };
-        types::Validate::validate(&work).unwrap();
-        assert!(
-            local_work_class(&work)
-                .unwrap_err()
-                .to_string()
-                .contains("unsupported")
-        );
     }
 }

@@ -12,14 +12,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 #[repr(u8)]
 pub enum ActionObjectKind {
     RegularBlock = 1,
-    ExecutionSnapshot = 2,
-    DecisionEvidence = 3,
-    FinalityEvidence = 4,
     ProtocolObject = 5,
-    GenesisBlock = 6,
-    DeliveryBatchCore = 7,
-    DeliveryBatchEvidence = 8,
-    ExecutionSnapshotPage = 9,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, BorshSerialize, BorshDeserialize)]
@@ -54,9 +47,6 @@ impl Validate for ContentAttachment {
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct DeliveryIntent {
-    /// Public protocol nodes on the delivered ancestry, oldest first. The owning
-    /// codec verifies their linkage before the ledger archives them atomically.
-    pub protocol_objects: Vec<ContentAttachment>,
     pub decision_evidence: DecisionEvidence,
     pub logical_deliveries: Vec<DeliveryCore>,
 }
@@ -64,26 +54,6 @@ pub struct DeliveryIntent {
 impl Validate for DeliveryIntent {
     fn validate(&self) -> Result<(), ValidationError> {
         self.decision_evidence.validate()?;
-        for object in &self.protocol_objects {
-            object.validate()?;
-            if object.object_kind != ActionObjectKind::ProtocolObject {
-                return Err(ValidationError::Invalid {
-                    field: "DeliveryIntent.protocol_objects",
-                    reason: "only public protocol objects can be archived",
-                });
-            }
-        }
-        if !self.protocol_objects.is_empty()
-            && matches!(
-                self.decision_evidence.verified_decision_core.decision_value,
-                DecisionValue::Noop(_)
-            )
-        {
-            return Err(ValidationError::Invalid {
-                field: "DeliveryIntent.protocol_objects",
-                reason: "Noop delivery has no public block ancestry",
-            });
-        }
         if self.logical_deliveries.is_empty() {
             return Err(ValidationError::Required {
                 field: "DeliveryIntent.logical_deliveries",

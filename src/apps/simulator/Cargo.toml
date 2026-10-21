@@ -9,7 +9,6 @@ publish = false
 [dependencies]
 consensus-api = { path = "../../consensus/api" }
 types = { path = "../../core/types" }
-thiserror.workspace = true
 
 [lints]
 workspace = true

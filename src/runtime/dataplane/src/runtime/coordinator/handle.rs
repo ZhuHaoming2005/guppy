@@ -11,8 +11,8 @@ use super::{
     Nonce, Ordering, P2pHandle, ParentStamp, ParentState, PeerBlockPlan, PreparedFinalization,
     ProposalFollowup, ProposalPlan, ProposalResult, Reply, Result, RuntimeSnapshot,
     SPECULATIVE_CACHE_FULL, SharedContentAttachment, SyncObjectSelector, SyncResolvePlan, TxId,
-    VecDeque, admission_input_charge, anyhow, bail, ensure, materialize_block_sync_objects,
-    peer_input_charge, prepare_finalization, prepare_peer_blocks,
+    VecDeque, admission_input_charge, anyhow, bail, ensure, peer_input_charge,
+    prepare_finalization, prepare_peer_blocks,
 };
 #[cfg(feature = "benchmark")]
 use super::{CommittedBlockMeasurement, Instant};

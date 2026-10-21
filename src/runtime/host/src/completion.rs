@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 use consensus_api::AvailableObject;
 use types::{
-    ActionObjectRef, AuthorityOperationId, BlockValue, DeliveryBatchId, FinalizedDeliveryCursor,
-    FinalizedExecutionAnchor, RecoverySessionId,
+    ActionObjectRef, AuthorityOperationId, BlockValue, DeliveryBatchId, FinalizedExecutionAnchor,
 };
 
 use crate::{ActionTicket, CompletionDisposition, HostError, HostHandle};
@@ -111,17 +110,15 @@ pub enum ValidationCompletion {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataSource {
-    FreshPeerRecovery(RecoverySessionId),
     DeclaredLocalStable,
     PublicLedger,
 }
 
 impl DataSource {
-    pub(crate) const fn event_fields(self) -> (u8, Option<RecoverySessionId>) {
+    pub(crate) const fn source_kind(self) -> u8 {
         match self {
-            Self::FreshPeerRecovery(session) => (1, Some(session)),
-            Self::DeclaredLocalStable => (2, None),
-            Self::PublicLedger => (3, None),
+            Self::DeclaredLocalStable => 2,
+            Self::PublicLedger => 3,
         }
     }
 }
@@ -158,7 +155,6 @@ pub enum ActionCompletion {
         delivery_batch_id: DeliveryBatchId,
         ledger_revision: u64,
         anchor: FinalizedExecutionAnchor,
-        delivery_cursor: Option<FinalizedDeliveryCursor>,
     },
 }
 

@@ -2,7 +2,6 @@ use borsh::{BorshDeserialize, BorshSerialize, from_slice, to_vec};
 use std::io;
 use thiserror::Error;
 
-pub const MAX_STABLE_KEY_BYTES: usize = 256;
 pub const MAX_TIMER_SCOPE_BYTES: usize = 4 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

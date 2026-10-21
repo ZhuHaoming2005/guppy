@@ -7,7 +7,6 @@ mod genesis;
 mod logging;
 #[cfg(feature = "benchmark")]
 mod performance;
-mod safety;
 mod service;
 mod threshold_setup;
 mod timing;
@@ -414,8 +413,8 @@ fn build_genesis(input: &Path, output: &Path) -> Result<()> {
     };
     let document = fs::read(input)?;
     let projection = parse_human_genesis(&document, format)?;
-    let (payload, proofs) = consensus_registry::derive_genesis_catalog_hashes(&projection.context)?;
-    let bundle = finalize_human_genesis(projection, payload, proofs)?;
+    let payload = consensus_registry::derive_genesis_catalog_hash(&projection.context)?;
+    let bundle = finalize_human_genesis(projection, payload)?;
     let _ = consensus_registry::create_verifier_bundle(bundle.context.clone())?;
     let mut file = OpenOptions::new()
         .write(true)
@@ -441,14 +440,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-
-    #[test]
-    fn unsupported_recovery_startup_is_rejected() {
-        assert!(
-            Args::try_parse_from(["guppy-node", "--config", "node.toml", "--start-in-recovery"])
-                .is_err()
-        );
-    }
 
     struct DropFlag(Arc<AtomicBool>);
 

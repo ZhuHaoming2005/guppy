@@ -166,10 +166,7 @@ fn console_reports_only_admitted_messages_and_completed_wake_entry() {
 
     apply(
         &mut *engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 1,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 1 },
         1320,
     );
     assert!(capture.text().contains("sleeping (view=-, slot=2)"));
@@ -188,10 +185,7 @@ fn console_reports_only_admitted_messages_and_completed_wake_entry() {
     capture.clear();
     apply(
         &mut *engine,
-        EngineEventBody::Lifecycle {
-            lifecycle_kind: 2,
-            recovery_session_id: None,
-        },
+        EngineEventBody::Lifecycle { lifecycle_kind: 2 },
         1330,
     );
     assert!(

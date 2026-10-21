@@ -50,10 +50,7 @@ async fn cached_readiness_follows_admitted_engine_transitions_only() {
         .handle
         .submit_local_shared(Arc::new(EngineEvent {
             lifecycle_generation: 7,
-            body: EngineEventBody::Lifecycle {
-                lifecycle_kind: 1,
-                recovery_session_id: None,
-            },
+            body: EngineEventBody::Lifecycle { lifecycle_kind: 1 },
         }))
         .await
         .unwrap();
@@ -284,10 +281,7 @@ async fn backpressure_retry_registration_holds_prefix_until_admission() {
     let message = Arc::new(peer_event_with_payload(vec![1].into()));
     let lifecycle = EngineEvent {
         lifecycle_generation: 7,
-        body: EngineEventBody::Lifecycle {
-            lifecycle_kind: 1,
-            recovery_session_id: None,
-        },
+        body: EngineEventBody::Lifecycle { lifecycle_kind: 1 },
     };
     for _ in 0..2 {
         assert!(matches!(
@@ -437,10 +431,7 @@ async fn queued_sync_completion_retains_receipt_time_and_open_prefix() {
             handle
                 .submit_local_shared(Arc::new(EngineEvent {
                     lifecycle_generation: 7,
-                    body: EngineEventBody::Lifecycle {
-                        lifecycle_kind: 1,
-                        recovery_session_id: None,
-                    },
+                    body: EngineEventBody::Lifecycle { lifecycle_kind: 1 },
                 }))
                 .await
         }

@@ -35,6 +35,7 @@ types = { path = "../../../core/types" }
 
 [dev-dependencies]
 borsh.workspace = true
+client-sdk = { path = "../../client-sdk" }
 reqwest.workspace = true
 runtime-transport = { path = "../../../runtime/transport", features = ["test-support"] }
 rustls.workspace = true

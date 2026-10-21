@@ -11,7 +11,6 @@ mod payload;
 #[cfg(feature = "engine")]
 mod protocol;
 mod registration;
-mod verifier;
 mod wire_payload;
 
 pub use authentication::*;
@@ -24,7 +23,6 @@ pub use payload::*;
 #[cfg(feature = "engine")]
 pub use protocol::*;
 pub use registration::{REGISTRATION, SEMANTICS};
-pub use verifier::Finality;
 pub use wire_payload::*;
 
 pub const PROTOCOL_ID: types::ProtocolId = types::ProtocolId(8);

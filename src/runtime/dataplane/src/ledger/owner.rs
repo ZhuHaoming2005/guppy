@@ -129,40 +129,17 @@ fn execute_read(weighted: WeightedCommand<ReadCommand>, store: &Store) {
     } = weighted;
     match command {
         ReadCommand::Shutdown => {}
-        ReadCommand::PublicProtocolObject {
-            object_id,
-            max_response_bytes,
-            reply,
-        } => {
-            send_budgeted_read_response(
-                reply,
-                store.read_snapshot(|store| {
-                    store.load_public_protocol_object(object_id, max_response_bytes)
-                }),
-                permit,
-            );
-            return;
-        }
         ReadCommand::Account { address, reply } => {
             let _send_result = reply.send(store.read_snapshot(|store| store.load_account(address)));
         }
-        ReadCommand::BlockAncestry {
-            head_block_id,
-            stop_block_id_exclusive,
-            max_blocks,
+        ReadCommand::SyncBlock {
+            block_id,
             max_response_bytes,
             reply,
         } => {
             send_budgeted_read_response(
                 reply,
-                store.read_snapshot(|store| {
-                    store.load_block_ancestry(
-                        head_block_id,
-                        stop_block_id_exclusive,
-                        max_blocks,
-                        max_response_bytes,
-                    )
-                }),
+                store.read_snapshot(|store| store.load_sync_block(block_id, max_response_bytes)),
                 permit,
             );
             return;

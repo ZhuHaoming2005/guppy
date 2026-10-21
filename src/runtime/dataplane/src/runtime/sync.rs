@@ -175,7 +175,6 @@ async fn fetch_validation_from_peer(
         class: *class,
         subject: subject.clone(),
         authorization_digest: *authorization_digest,
-        recovery_session_id: None,
     };
     let genesis_hash = crypto::genesis_hash(&context.genesis.genesis)?;
     let request = peer_sync_request(&sync_task, context, genesis_hash, attempt)?;
@@ -535,7 +534,6 @@ pub(super) fn sync_fanout_key(task: &SyncTask) -> Result<Hash32> {
             task.class,
             &task.subject,
             task.authorization_digest,
-            task.recovery_session_id,
         ),
     )?)
 }
@@ -735,11 +733,7 @@ pub(super) async fn handle_sync_attempt(
         ));
     }
     if task.recipient == context.local_node_id {
-        let source = sync_completion_source(
-            task.recipient,
-            context.local_node_id,
-            task.recovery_session_id,
-        )?;
+        let source = sync_completion_source(task.recipient, context.local_node_id);
         let resolved = async {
             let objects = context
                 .coordinator
@@ -787,16 +781,15 @@ pub(super) async fn handle_sync_attempt(
         return Ok(SyncAttemptOutcome::Completed(completion_disposition));
     }
 
-    // A sidecar is public block data, never fresh peer-recovery evidence.
-    // Ancestry pages are content-checked here and executed by ValidateBlock.
-    if task.recovery_session_id.is_none()
-        && let Ok(objects) = context
-            .coordinator
-            .cached_sync_blocks(
-                task.context.ticket.lifecycle_generation,
-                task.selector.clone(),
-            )
-            .await
+    // A sidecar is public block data. Ancestry pages are content-checked here
+    // and executed by ValidateBlock.
+    if let Ok(objects) = context
+        .coordinator
+        .cached_sync_blocks(
+            task.context.ticket.lifecycle_generation,
+            task.selector.clone(),
+        )
+        .await
         && !objects.is_empty()
         && let Ok(imported) = context
             .coordinator
@@ -863,11 +856,7 @@ pub(super) async fn handle_sync_attempt(
                 .await
             {
                 Ok(imported) => {
-                    let source = sync_completion_source(
-                        task.recipient,
-                        context.local_node_id,
-                        task.recovery_session_id,
-                    )?;
+                    let source = sync_completion_source(task.recipient, context.local_node_id);
                     let completion_disposition = context
                         .host
                         .complete_with_backpressure(ActionCompletion::Sync {
@@ -950,18 +939,10 @@ async fn retry_sync_attempt(mut pending: PendingSyncAttempt) -> Result<SyncAttem
     Ok(SyncAttemptOutcome::Retry(Box::new(pending)))
 }
 
-pub(super) fn sync_completion_source(
-    recipient: NodeId,
-    local_node_id: NodeId,
-    recovery_session_id: Option<types::RecoverySessionId>,
-) -> Result<DataSource> {
+pub(super) fn sync_completion_source(recipient: NodeId, local_node_id: NodeId) -> DataSource {
     if recipient == local_node_id {
-        ensure!(
-            recovery_session_id.is_none(),
-            "self SYNC cannot satisfy peer-recovery evidence"
-        );
-        Ok(DataSource::DeclaredLocalStable)
+        DataSource::DeclaredLocalStable
     } else {
-        Ok(recovery_session_id.map_or(DataSource::PublicLedger, DataSource::FreshPeerRecovery))
+        DataSource::PublicLedger
     }
 }

@@ -8,7 +8,7 @@ use std::{
 
 use consensus_api::{
     ConsensusEngine, EngineActionIntent, EngineError, EngineEvent, EngineEventBody,
-    EngineTransition, StableDelta, WorkAuthorization,
+    EngineTransition, WorkAuthorization,
 };
 use types::{BootId, CanonicalActionBody, NodeId, TxId};
 
@@ -66,7 +66,6 @@ impl ConsensusEngine for ReschedulingTimerEngine {
             _ => Vec::new(),
         };
         Ok(EngineTransition {
-            stable_delta: StableDelta::empty(),
             content_attachments: Vec::new(),
             action_intents,
         })

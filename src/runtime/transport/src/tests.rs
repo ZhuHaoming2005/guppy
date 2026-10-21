@@ -13,9 +13,9 @@ use crypto::{
 use types::{
     ActionObjectKind, ActionObjectRef, AuthKind, BootId, Catalog, ChainId, Committee,
     ConsensusCriticalLimits, ConsensusManifest, ConsensusPosition, ConsensusPositionKind, Epoch,
-    GenesisContext, GenesisCore, Hash32, InitialAccount, Member, MessageAck, NativeProofDescriptor,
-    NodeId, PayloadDescriptor, ProtocolConfig, ProtocolId, ProtocolMessageCore, SessionId,
-    SyncCancel, SyncScope, TxId,
+    GenesisContext, GenesisCore, Hash32, InitialAccount, Member, MessageAck, NodeId,
+    PayloadDescriptor, ProtocolConfig, ProtocolId, ProtocolMessageCore, SessionId, SyncCancel,
+    SyncScope, TxId,
 };
 use wire::{ConnectionBody, SessionBody, TransactionFrame};
 
@@ -44,9 +44,6 @@ impl ProtocolCodec for RelayCodec {
     fn payload_descriptors(&self) -> &[PayloadDescriptor] {
         TestCodec.payload_descriptors()
     }
-    fn native_proof_descriptors(&self) -> &[NativeProofDescriptor] {
-        TestCodec.native_proof_descriptors()
-    }
     fn is_relay_payload(&self, kind: u16) -> bool {
         kind == 1
     }
@@ -56,20 +53,6 @@ impl ProtocolCodec for RelayCodec {
         bytes: &[u8],
     ) -> Result<Vec<u8>, CodecError> {
         TestCodec.strict_decode_and_reencode_payload(kind, bytes)
-    }
-    fn strict_decode_and_reencode_proof(
-        &self,
-        kind: u16,
-        bytes: &[u8],
-    ) -> Result<Vec<u8>, CodecError> {
-        TestCodec.strict_decode_and_reencode_proof(kind, bytes)
-    }
-    fn extract_native_proof_signers(
-        &self,
-        kind: u16,
-        bytes: &[u8],
-    ) -> Result<Vec<NodeId>, CodecError> {
-        TestCodec.extract_native_proof_signers(kind, bytes)
     }
 }
 
@@ -547,10 +530,6 @@ impl ProtocolCodec for TestCodec {
         &[]
     }
 
-    fn native_proof_descriptors(&self) -> &[NativeProofDescriptor] {
-        &[]
-    }
-
     fn strict_decode_and_reencode_payload(
         &self,
         kind: u16,
@@ -571,22 +550,6 @@ impl ProtocolCodec for TestCodec {
         } else {
             Err(CodecError::UnknownPayload { kind })
         }
-    }
-
-    fn strict_decode_and_reencode_proof(
-        &self,
-        _kind: u16,
-        canonical_bytes: &[u8],
-    ) -> Result<Vec<u8>, CodecError> {
-        Ok(canonical_bytes.to_vec())
-    }
-
-    fn extract_native_proof_signers(
-        &self,
-        kind: u16,
-        _canonical_bytes: &[u8],
-    ) -> Result<Vec<NodeId>, CodecError> {
-        Err(CodecError::UnknownProof { kind })
     }
 
     fn extract_object_refs(
@@ -668,14 +631,8 @@ fn fixture() -> Fixture {
         quorum_countable: true,
         object_ref_extractor_kind: 1,
     }];
-    let proofs = vec![NativeProofDescriptor {
-        native_proof_kind: 1,
-        max_proof_bytes: 1_024,
-        max_nesting: 4,
-    }];
     let catalog = Catalog {
         payloads: payloads.clone(),
-        native_proofs: proofs.clone(),
     };
     types::Validate::validate(&catalog).expect("catalog");
     let manifest = ConsensusManifest {
@@ -685,7 +642,6 @@ fn fixture() -> Fixture {
         fault_bound_f: 1,
         sleep_bound_s: 0,
         payload_catalog_hash: crypto::payload_catalog_hash(&payloads).expect("payload hash"),
-        native_proof_catalog_hash: crypto::native_proof_catalog_hash(&proofs).expect("proof hash"),
         protocol_config: ProtocolConfig::from_params(&0_u8).unwrap(),
     };
     let limits = ConsensusCriticalLimits {
@@ -2248,7 +2204,7 @@ fn foreign_sidecar_metadata_skips_payload_ref_extraction() {
         .unwrap()
         .with_sidecar(ProtocolContentSidecar {
             object_ref: ActionObjectRef {
-                object_kind: ActionObjectKind::ExecutionSnapshot,
+                object_kind: ActionObjectKind::ProtocolObject,
                 object_id: Hash32([0x11; 32]),
             },
             canonical_bytes: Arc::from([1_u8, 2, 3].as_slice()),

@@ -57,7 +57,7 @@ All 19 Cargo packages and their ownership boundaries:
    └─ apps/
       ├─ logging/        [app-logging]   executable diagnostic output setup
       ├─ client-sdk/     [client-sdk]    trusted genesis + receipt acceptance
-      ├─ simulator/      [simulator]     deterministic schedules/safety oracle
+      ├─ simulator/      [simulator]     deterministic single-engine test host
       ├─ bin/node/       [guppy-node]    composition, config, HTTP, timing
       └─ bin/client/     [guppy-client]  account/tx/admin CLI
 ```
@@ -79,20 +79,18 @@ match arms, payload decoders, or generic config parsers. See
   protocol IDs or parameters.
 - Engines are deterministic event-to-action machines. They request `SEND`,
   `TIMER`, `SYNC`, `LOCAL_WORK`, or `DELIVERY` and wait for the exact completion.
-- Bind async work to action ID, lifecycle generation, recovery session, request
-  digest, and `WorkAuthorization { class, subject, authorization_digest }` as
-  applicable. Stale completions are no-ops; errors leave no partial transition.
-- Snapshot work uses generic Export/Install names and exposes no private
-  certificate or view-change fields.
+- Bind async work to action ID, lifecycle generation and
+  `WorkAuthorization { class, subject, authorization_digest }` as applicable.
+  Stale completions are no-ops; errors leave no partial transition.
 - Concrete engines stay host-neutral: no Tokio, Axum, Tonic, SQLite, transport,
   or graph logic.
 - Pipelines may contain bounded concurrent slots; application delivery remains
   a contiguous ordered prefix.
 - State transfer installs verified public data and never synthesizes votes,
   locks, or certificates.
-- `ProtocolCodec` owns live payload/proof behavior; human configuration is separately
-  compiled. The runtime rejects private restart state and execution snapshots;
-  adding either requires implementation and validation across the owning layers.
+- `ProtocolCodec` owns live payload behavior; human configuration is separately
+  compiled. The ABI has no private restart state, execution snapshots or native
+  proofs; adding any requires implementation and validation across the owning layers.
 
 ## Protocol changes
 

@@ -388,7 +388,13 @@ async fn retained_sleep_cluster(protocol: u16, n: usize, f: usize, paused_consol
     );
     let context: types::GenesisContext =
         strict_decode(&fs::read(canonical).unwrap(), 1 << 20).unwrap();
-    let verifier = consensus_registry::create_verifier_bundle(context).unwrap();
+    let verifier = consensus_registry::create_verifier_bundle(context.clone()).unwrap();
+    let acceptance = client_sdk::TrustedReceiptPolicy::new(
+        client_sdk::TrustedGenesis::new(context).unwrap(),
+        client_sdk::ClientSafetyMode::Verified,
+        verifier.as_ref(),
+    )
+    .unwrap();
     let reservations = (0..n).map(|_| ReservedPorts::reserve()).collect::<Vec<_>>();
     let addresses = reservations
         .iter()
@@ -557,17 +563,9 @@ async fn retained_sleep_cluster(protocol: u16, n: usize, f: usize, paused_consol
         let receipts = aggregate_receipts(&statuses, tx_id);
         validate_resolved_receipt_set(&receipts, &committee).unwrap();
         assert!(matches!(
-            verifier
-                .client_acceptance_policy()
-                .evaluate(&committee, &receipts),
-            consensus_api::ClientAcceptanceResult::Accepted { .. }
+            acceptance.evaluate_detailed(&receipts).unwrap().result,
+            client_sdk::ClientAcceptanceResult::Accepted { .. }
         ));
-        assert!(
-            receipts
-                .decision_evidence_objects
-                .iter()
-                .all(|e| e.native_proof_evidence.is_none())
-        );
         if paused_console && nonce == 1 {
             // Two transfers were accepted with blocked output; the third must
             // also finalize after readers resume and buffered logs drain.

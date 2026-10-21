@@ -8,8 +8,7 @@
     "protocol_id",
     "diagnostic_name",
     "capability",
-    "payload_catalog",
-    "native_proof_catalog"
+    "payload_catalog"
   ],
   "properties": {
     "protocol_id": { "type": "integer", "minimum": 1, "maximum": 65535 },
@@ -21,26 +20,18 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "decision_model",
         "protocol_message_auth_bits",
         "lifecycle_mode_bits",
-        "restore_projection_bits",
         "scheduler_kind",
         "sync_mode_bits",
-        "client_acceptance_kind",
-        "client_native_proof_policy",
-        "recovery_evidence_policy"
+        "client_acceptance_kind"
       ],
       "properties": {
-        "decision_model": { "type": "integer", "minimum": 1, "maximum": 3 },
         "protocol_message_auth_bits": { "type": "integer", "minimum": 1, "maximum": 7 },
         "lifecycle_mode_bits": { "type": "integer", "minimum": 0, "maximum": 7 },
-        "restore_projection_bits": { "type": "integer", "minimum": 0, "maximum": 23 },
         "scheduler_kind": { "type": "integer", "minimum": 1, "maximum": 2 },
         "sync_mode_bits": { "type": "integer", "minimum": 0, "maximum": 31 },
-        "client_acceptance_kind": { "const": 1 },
-        "client_native_proof_policy": { "type": "integer", "minimum": 0, "maximum": 2 },
-        "recovery_evidence_policy": { "type": "integer", "minimum": 0, "maximum": 1 }
+        "client_acceptance_kind": { "const": 1 }
       }
     },
     "payload_catalog": {
@@ -57,20 +48,6 @@
           "name": { "type": "string", "pattern": "^[A-Z][A-Z0-9_-]*$" },
           "auth_kind": { "enum": ["ED25519", "PAIRWISE_HMAC_SHA256", "AUTHENTICATED_CHANNEL"] },
           "quorum_countable": { "type": "boolean" }
-        }
-      }
-    },
-    "native_proof_catalog": {
-      "type": "array",
-      "maxItems": 65535,
-      "uniqueItems": true,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["kind", "name"],
-        "properties": {
-          "kind": { "type": "integer", "minimum": 1, "maximum": 65535 },
-          "name": { "type": "string", "minLength": 1 }
         }
       }
     }

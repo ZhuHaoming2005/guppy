@@ -146,29 +146,12 @@ impl DataPlaneService {
         };
         let fatal_monitor = {
             let runtime = Arc::clone(&runtime);
-            let evidence_directory = data_dir.to_path_buf();
             let shutdown = shutdown.clone();
             let mut service_shutdown = shutdown.subscribe();
             tokio::spawn(async move {
                 tokio::select! {
                     () = runtime.wait_for_failure() => {
                         runtime.fail_stop();
-                        if let Some(fault) = runtime.protocol_safety_fault() {
-                            let exported = tokio::task::spawn_blocking(move || {
-                                match fault.verify(verifier.as_ref()) {
-                                    Ok(summary) => tracing::error!(
-                                        evidence_digest = %hex::encode(summary.evidence_digest.as_bytes()),
-                                        "protocol safety evidence independently verified"
-                                    ),
-                                    Err(error) => tracing::error!(%error, "protocol safety evidence remains unverified"),
-                                }
-                                crate::safety::write_evidence(&evidence_directory, &fault.evidence)
-                            }).await;
-                            match exported {
-                                Ok(Ok(path)) => tracing::error!(path = %path.display(), "protocol safety evidence saved"),
-                                other => tracing::error!(error = ?other, "could not save protocol safety evidence"),
-                            }
-                        }
                         shutdown.send_replace(true);
                         tracing::error!("validator runtime supervisor failed closed");
                     }

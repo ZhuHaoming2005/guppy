@@ -46,31 +46,10 @@ const BLOCK_ROWS_PER_STATEMENT: usize = MAX_SQL_PARAMETERS / BLOCK_PARAMETERS_PE
 const BLOCK_STATEMENT_BYTES: usize = 1024 * 1024;
 
 // Bound the recursive input before ORDER BY can retain block BLOBs in its sorter.
-const BLOCK_ANCESTRY_QUERY: &str = "WITH RECURSIVE ancestry(
-    block_id, height, parent_block_id, state_root, depth, total_bytes
-) AS (
-    SELECT block_id, height, parent_block_id, state_root, 0, length(block_bytes)
-    FROM finalized_blocks
-    WHERE block_id = ?1
-      AND (?2 IS NULL OR block_id != ?2)
-      AND length(block_bytes) <= ?4
-    UNION ALL
-    SELECT parent.block_id, parent.height, parent.parent_block_id,
-           parent.state_root, ancestry.depth + 1,
-           ancestry.total_bytes + length(parent.block_bytes)
-    FROM ancestry
-    JOIN finalized_blocks AS parent
-      ON parent.block_id = ancestry.parent_block_id
-    WHERE ancestry.depth + 1 < ?3
-      AND (?2 IS NULL OR ancestry.parent_block_id != ?2)
-      AND length(parent.block_bytes) <= ?4 - ancestry.total_bytes
-)
-SELECT length(finalized_blocks.block_bytes),
-       ancestry.block_id, ancestry.height, ancestry.parent_block_id,
-       ancestry.state_root, finalized_blocks.block_bytes
-FROM ancestry
-JOIN finalized_blocks ON finalized_blocks.block_id = ancestry.block_id
-ORDER BY depth ASC";
+const SYNC_BLOCK_QUERY: &str = "SELECT length(block_bytes), block_id, height, parent_block_id,
+       state_root, block_bytes
+FROM finalized_blocks
+WHERE block_id = ?1 AND length(block_bytes) <= ?2";
 
 /// Storage policy selected by the node run mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -765,16 +744,16 @@ fn decode_block(raw: RawBlock) -> Result<StoredBlock, StoreError> {
     })
 }
 
-fn decode_block_ancestry_row(
+fn decode_sync_block_row(
     row: &rusqlite::Row<'_>,
     expected_blob_bytes: usize,
 ) -> Result<StoredBlock, StoreError> {
     let block_bytes = row
         .get_ref(5)?
         .as_blob()
-        .map_err(|_| StoreError::Corrupt("block ancestry bytes are not a BLOB"))?;
+        .map_err(|_| StoreError::Corrupt("sync block bytes are not a BLOB"))?;
     if block_bytes.len() != expected_blob_bytes {
-        return Err(StoreError::Corrupt("block ancestry BLOB length projection"));
+        return Err(StoreError::Corrupt("sync block BLOB length projection"));
     }
     Ok(StoredBlock {
         block_id: BlockId::new(fixed_bytes::<32>(row.get(1)?, "block ID")?),
@@ -783,9 +762,9 @@ fn decode_block_ancestry_row(
         state_root: Hash32::new(fixed_bytes::<32>(row.get(4)?, "block state root")?),
         block: from_slice(block_bytes)
             .map_err(|_| StoreError::Corrupt("block bytes are not canonical Borsh"))?,
-        // Block ancestry is a synchronization data-plane projection. Its
-        // certificate is neither serialized into the sync object nor consumed
-        // by the caller, so do not retain that unrelated BLOB in the response.
+        // A sync block is a data-plane projection. Its certificate is neither
+        // serialized into the sync object nor consumed by the caller, so do
+        // not retain that unrelated BLOB in the response.
         certificate: None,
     })
 }

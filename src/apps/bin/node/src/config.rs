@@ -187,23 +187,21 @@ impl LoadedConfig {
     pub(crate) fn finalize_catalogs(&mut self) -> Result<()> {
         let protocol = self.genesis.manifest.protocol_id.0;
         consensus_registry::require_verifier_compiled(protocol)?;
-        let (payload, proofs) = consensus_registry::derive_genesis_catalog_hashes(&self.genesis)?;
+        let payload = consensus_registry::derive_genesis_catalog_hash(&self.genesis)?;
         if self.input_kind == GenesisInputKind::Human {
             let bundle = finalize_human_genesis(
                 HumanGenesisProjection {
                     context: self.genesis.as_ref().clone(),
                 },
                 payload,
-                proofs,
             )?;
             self.genesis = Arc::new(bundle.context);
             self.genesis_hash = bundle.genesis_hash;
             self.input_kind = GenesisInputKind::Canonical;
         } else {
             ensure!(
-                self.genesis.manifest.payload_catalog_hash == payload
-                    && self.genesis.manifest.native_proof_catalog_hash == proofs,
-                "canonical genesis catalog hashes do not match the selected protocol"
+                self.genesis.manifest.payload_catalog_hash == payload,
+                "canonical genesis catalog hash does not match the selected protocol"
             );
         }
         Ok(())

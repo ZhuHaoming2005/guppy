@@ -121,7 +121,7 @@ pub(crate) async fn run_coordinator(
             } => {
                 let result = state
                     .ensure_generation(lifecycle_generation)
-                    .and_then(|()| state.capture_sync_plan(selector));
+                    .map(|()| state.capture_sync_plan(&selector));
                 respond(reply, result);
             }
             CoordinatorCommand::ImportPeerObject {

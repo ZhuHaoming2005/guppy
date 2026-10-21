@@ -1,6 +1,6 @@
 use super::{
     BlockId, BorshDeserialize, BorshSerialize, Committee, ConsensusManifest, GenesisCore, Hash32,
-    NativeProofDescriptor, PayloadDescriptor, Validate, ValidationError, ensure_strictly_sorted_by,
+    PayloadDescriptor, Validate, ValidationError, ensure_strictly_sorted_by,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -14,24 +14,6 @@ pub struct FinalizedExecutionAnchor {
 impl Validate for FinalizedExecutionAnchor {
     fn validate(&self) -> Result<(), ValidationError> {
         Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct FinalizedDeliveryCursor {
-    pub last_contiguous_slot: u64,
-    pub anchor: FinalizedExecutionAnchor,
-}
-
-impl Validate for FinalizedDeliveryCursor {
-    fn validate(&self) -> Result<(), ValidationError> {
-        if self.last_contiguous_slot < self.anchor.height {
-            return Err(ValidationError::Invalid {
-                field: "FinalizedDeliveryCursor.last_contiguous_slot",
-                reason: "slot cursor cannot trail the execution anchor height",
-            });
-        }
-        self.anchor.validate()
     }
 }
 
@@ -72,7 +54,6 @@ impl Validate for GenesisContext {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Catalog {
     pub payloads: Vec<PayloadDescriptor>,
-    pub native_proofs: Vec<NativeProofDescriptor>,
 }
 
 impl Validate for Catalog {
@@ -83,13 +64,7 @@ impl Validate for Catalog {
             });
         }
         ensure_strictly_sorted_by(&self.payloads, "Catalog.payloads", |entry| entry.kind)?;
-        ensure_strictly_sorted_by(&self.native_proofs, "Catalog.native_proofs", |entry| {
-            entry.native_proof_kind
-        })?;
         for descriptor in &self.payloads {
-            descriptor.validate()?;
-        }
-        for descriptor in &self.native_proofs {
             descriptor.validate()?;
         }
         Ok(())

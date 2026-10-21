@@ -8,11 +8,11 @@ use super::{
     BlockId, BlockSyncResolvePlan, BlockValidationCapture, BlockValidationResult, BlockValue,
     BytePermit, ContentInsertError, CoordinatorState, DecisionValue, DeliveryResult, ExecutedBlock,
     FinalizationAuthorization, FinalizationPlan, FinalizationUpdate, FinalizedCursor,
-    FinalizedDeliveryCursor, GenerationAdvance, GossipRescanPage, Hash32, Head, Lifecycle, Nonce,
-    Ordering, ParentStamp, ParentState, PeerBlockPlan, PreparedFinalization, PreparedPeerBlocks,
-    ProposalFollowup, ProposalPlan, ProposalResult, Result, RuntimeSnapshot,
-    SPECULATIVE_CACHE_FULL, SharedContentAttachment, SyncObjectSelector, SyncResolvePlan, TxId,
-    VerifiedTransaction, block_value, delivered_slots, finalized_anchor, regular_block_ref,
+    GenerationAdvance, GossipRescanPage, Hash32, Head, Lifecycle, Nonce, Ordering, ParentStamp,
+    ParentState, PeerBlockPlan, PreparedFinalization, PreparedPeerBlocks, ProposalFollowup,
+    ProposalPlan, ProposalResult, Result, RuntimeSnapshot, SPECULATIVE_CACHE_FULL,
+    SharedContentAttachment, SyncObjectSelector, SyncResolvePlan, TxId, VerifiedTransaction,
+    block_value, delivered_slots, finalized_anchor, regular_block_ref,
 };
 use super::{ParentReplayCapture, ParentReplayPlan, RetainedBlock};
 use types::Validate;
@@ -296,7 +296,6 @@ impl CoordinatorState {
             target_height,
             max_tx_count,
             max_block_bytes,
-            allow_empty: self.allow_empty_proposals,
             execution: self.execution,
             candidates: self.pool.proposal_candidates(),
             candidate_index: self.pool.proposal_index(),
@@ -560,19 +559,6 @@ impl CoordinatorState {
         attachments: &[SharedContentAttachment],
         declared_refs: &[ActionObjectRef],
     ) -> Result<super::ContentAcquisition, String> {
-        if attachments.iter().any(|attachment| {
-            matches!(
-                attachment.object_kind,
-                ActionObjectKind::ExecutionSnapshot | ActionObjectKind::ExecutionSnapshotPage
-            )
-        }) || declared_refs.iter().any(|object| {
-            matches!(
-                object.object_kind,
-                ActionObjectKind::ExecutionSnapshot | ActionObjectKind::ExecutionSnapshotPage
-            )
-        }) {
-            return Err("execution snapshots are unsupported".to_owned());
-        }
         match self.content.acquire(attachments, declared_refs) {
             Ok(leased_refs) => Ok(super::ContentAcquisition::Acquired(leased_refs)),
             Err(ContentInsertError::Capacity) => Ok(super::ContentAcquisition::Backpressured),
@@ -622,77 +608,26 @@ impl CoordinatorState {
             .is_ok())
     }
 
-    pub(super) fn capture_sync_plan(
-        &self,
-        selector: SyncObjectSelector,
-    ) -> Result<SyncResolvePlan, String> {
+    pub(super) fn capture_sync_plan(&self, selector: &SyncObjectSelector) -> SyncResolvePlan {
         match selector {
-            selector @ (SyncObjectSelector::Block { .. }
-            | SyncObjectSelector::BlockAncestry { .. }) => self
-                .capture_block_sync_plan(selector)
-                .map(SyncResolvePlan::Blocks),
-            SyncObjectSelector::ExecutionSnapshot { .. } => {
-                Err("execution snapshots are unsupported".to_owned())
+            SyncObjectSelector::Block { block_id } => {
+                SyncResolvePlan::Blocks(self.capture_block_sync_plan(*block_id))
             }
-            SyncObjectSelector::ProtocolObject { object_id, .. } => Ok(SyncResolvePlan::Immediate(
-                self.cached_object(ActionObjectKind::ProtocolObject, object_id),
-            )),
-            SyncObjectSelector::ContentObject {
-                content_object_kind,
-                object_id,
-            } => {
-                let kind = match content_object_kind {
-                    3 => ActionObjectKind::DecisionEvidence,
-                    4 => ActionObjectKind::FinalityEvidence,
-                    7 => ActionObjectKind::DeliveryBatchCore,
-                    8 => ActionObjectKind::DeliveryBatchEvidence,
-                    _ => return Err("unsupported content object kind".to_owned()),
-                };
-                Ok(SyncResolvePlan::Immediate(
-                    self.cached_object(kind, object_id),
-                ))
-            }
+            SyncObjectSelector::ProtocolObject { object_id, .. } => SyncResolvePlan::Immediate(
+                self.cached_object(ActionObjectKind::ProtocolObject, *object_id),
+            ),
         }
     }
 
-    pub(super) fn capture_block_sync_plan(
-        &self,
-        selector: SyncObjectSelector,
-    ) -> Result<BlockSyncResolvePlan, String> {
-        let (head_block_id, stop_block_id_exclusive, max_blocks) = match &selector {
-            SyncObjectSelector::Block { block_id } => (*block_id, None, 1_usize),
-            SyncObjectSelector::BlockAncestry {
-                head_block_id,
-                stop_block_id_exclusive,
-                max_blocks,
-            } => (
-                *head_block_id,
-                *stop_block_id_exclusive,
-                usize::try_from(*max_blocks).map_err(|error| error.to_string())?,
-            ),
-            _ => return Err("block sync capture has a non-block selector".to_owned()),
-        };
-        let mut cursor = head_block_id;
-        let mut captured_head_first = Vec::new();
-        while captured_head_first.len() < max_blocks && Some(cursor) != stop_block_id_exclusive {
-            let Some(block) = self.retained_blocks.get(&cursor) else {
-                break;
-            };
-            if block.canonical_bytes.is_none() {
-                break;
-            }
-            captured_head_first.push(block.clone());
-            cursor = block.value.parent_block_id;
+    pub(super) fn capture_block_sync_plan(&self, block_id: BlockId) -> BlockSyncResolvePlan {
+        BlockSyncResolvePlan {
+            block_id,
+            captured: self
+                .retained_blocks
+                .get(&block_id)
+                .filter(|block| block.canonical_bytes.is_some())
+                .cloned(),
         }
-        let durable_max_blocks = max_blocks.saturating_sub(captured_head_first.len());
-        let durable_head =
-            (durable_max_blocks > 0 && Some(cursor) != stop_block_id_exclusive).then_some(cursor);
-        Ok(BlockSyncResolvePlan {
-            selector,
-            captured_head_first,
-            durable_head,
-            durable_max_blocks,
-        })
     }
 
     pub(super) fn import_peer_object(
@@ -703,13 +638,8 @@ impl CoordinatorState {
         if objects.is_empty() {
             return Err("peer sync returned no objects".to_owned());
         }
-        if matches!(
-            selector,
-            SyncObjectSelector::Block { .. }
-                | SyncObjectSelector::BlockAncestry { .. }
-                | SyncObjectSelector::ExecutionSnapshot { .. }
-        ) {
-            return Err("block and snapshot peer sync must use staged preparation".to_owned());
+        if matches!(selector, SyncObjectSelector::Block { .. }) {
+            return Err("block peer sync must use staged preparation".to_owned());
         }
         if objects.len() != 1 {
             return Err("non-block peer sync returned multiple objects".to_owned());
@@ -733,39 +663,29 @@ impl CoordinatorState {
         let PreparedPeerBlocks {
             selector,
             objects,
-            decoded_head_first,
+            block_id,
+            block,
             byte_permit,
         } = prepared;
-        let mut decoded_parent_first = decoded_head_first.into_iter().rev().collect::<Vec<_>>();
-        let oldest = decoded_parent_first
-            .first()
-            .ok_or_else(|| "peer sync returned no block objects".to_owned())?;
-        for (block_id, block) in &decoded_parent_first {
-            if let Some(existing) = self.speculative.get(block_id)
-                && existing.block() != block
-            {
-                return Err("one block ID resolved to a different peer block".to_owned());
-            }
-        }
-        let reusable_prefix = decoded_parent_first
-            .iter()
-            .take_while(|(block_id, _)| self.speculative.contains_key(block_id))
-            .count();
-        let base_parent = if reusable_prefix == 0 {
-            self.parent(oldest.1.header.parent_block_id)
-                .ok_or_else(|| "peer block parent state is unavailable".to_owned())?
-        } else {
-            let existing = self
-                .speculative
-                .get(&decoded_parent_first[reusable_prefix - 1].0)
-                .expect("reusable peer prefix remains present during capture");
-            ParentState {
-                block_id: existing.block_id(),
-                height: existing.block().header.height,
-                state: existing.post_state().clone(),
-            }
-        };
-        let decoded_parent_first = decoded_parent_first.split_off(reusable_prefix);
+        let (base_parent, decoded_parent_first) =
+            if let Some(existing) = self.speculative.get(&block_id) {
+                if existing.block() != &block {
+                    return Err("one block ID resolved to a different peer block".to_owned());
+                }
+                (
+                    ParentState {
+                        block_id: existing.block_id(),
+                        height: existing.block().header.height,
+                        state: existing.post_state().clone(),
+                    },
+                    Vec::new(),
+                )
+            } else {
+                let parent = self
+                    .parent(block.header.parent_block_id)
+                    .ok_or_else(|| "peer block parent state is unavailable".to_owned())?;
+                (parent, vec![(block_id, block)])
+            };
         let pending_block_ids = decoded_parent_first
             .iter()
             .map(|(block_id, _)| *block_id)
@@ -802,10 +722,11 @@ impl CoordinatorState {
         if staged_parent_first.len() != plan.pending_block_ids.len() {
             return Err("peer block execution count changed before installation".to_owned());
         }
-        let expected_head = match &plan.selector {
-            SyncObjectSelector::Block { block_id } => *block_id,
-            SyncObjectSelector::BlockAncestry { head_block_id, .. } => *head_block_id,
-            _ => return Err("peer block installation has a non-block selector".to_owned()),
+        let SyncObjectSelector::Block {
+            block_id: expected_head,
+        } = plan.selector
+        else {
+            return Err("peer block installation has a non-block selector".to_owned());
         };
         let installed_head = staged_parent_first
             .last()
@@ -887,7 +808,6 @@ impl CoordinatorState {
             delivery_batch_id,
             core,
             certificates,
-            protocol_objects,
         } = prepared;
         if certificates.len() != core.deliveries.len() {
             return Err("finalization certificate count changed during preparation".to_owned());
@@ -956,7 +876,6 @@ impl CoordinatorState {
             delivered_slots,
             finalized_parent: self.finalized_parent.clone(),
             blocks,
-            protocol_objects,
         })
     }
 
@@ -1011,18 +930,11 @@ impl CoordinatorState {
             self.finalized_parent.height
         );
         let anchor = finalized_anchor(self.genesis_hash, cursor.head);
-        let delivery_cursor = self
-            .report_finalized_cursor
-            .then(|| FinalizedDeliveryCursor {
-                last_contiguous_slot: cursor.last_contiguous_slot,
-                anchor: anchor.clone(),
-            });
         Ok(DeliveryResult {
             delivery_batch_id: update.delivery_batch_id,
             authority_operation_id: update.authority_operation_id,
             cursor,
             anchor,
-            delivery_cursor,
         })
     }
 

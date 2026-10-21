@@ -61,9 +61,8 @@ async fn open_runtime(
     member.x25519_public_key = agreement.public_key();
     projection.context.genesis.membership_hash =
         crypto::membership_hash(&projection.context.committee).unwrap();
-    let (payload, proofs) =
-        consensus_registry::derive_genesis_catalog_hashes(&projection.context).unwrap();
-    let bundle = crate::genesis::finalize_human_genesis(projection, payload, proofs).unwrap();
+    let payload = consensus_registry::derive_genesis_catalog_hash(&projection.context).unwrap();
+    let bundle = crate::genesis::finalize_human_genesis(projection, payload).unwrap();
     let genesis = Arc::new(bundle.context);
     let contract = consensus_registry::absolute_scheduler_contract(&genesis)
         .unwrap()
@@ -90,7 +89,6 @@ async fn open_runtime(
     let mut factory =
         consensus_registry::create_protocol_factory(types::NodeId(1), (*genesis).clone()).unwrap();
     factory.bind_threshold_share(shares[0].clone()).unwrap();
-    assert!(factory.preserves_engine_on_sleep());
     let bindings = ProtocolBindings {
         factory: factory.into(),
         absolute_scheduler_contract: Some(contract),

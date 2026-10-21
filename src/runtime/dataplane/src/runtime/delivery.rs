@@ -93,7 +93,6 @@ async fn commit_deliveries(
                 delivery_batch_id: finalized.delivery_batch_id,
                 ledger_revision: finalized.cursor.ledger_revision,
                 anchor: finalized.anchor,
-                delivery_cursor: finalized.delivery_cursor,
             })
             .await?;
         coordinator

@@ -36,7 +36,6 @@ impl HostActor {
             durable_claim: None,
             attachment_budget,
             sync_actions: watch::channel(BTreeSet::new()).0,
-            safety_fault: Arc::default(),
             ingress: Arc::default(),
         }
     }
@@ -150,20 +149,12 @@ impl HostActor {
                         PendingKind::Validation { subject, .. } => {
                             roots.extend(subject.block_cache_root());
                         }
-                        PendingKind::Sync { selector, .. } => match selector {
-                            SyncObjectSelector::Block { block_id } => {
-                                roots.insert(*block_id);
-                            }
-                            SyncObjectSelector::BlockAncestry {
-                                head_block_id,
-                                stop_block_id_exclusive,
-                                ..
-                            } => {
-                                roots.insert(*head_block_id);
-                                roots.extend(*stop_block_id_exclusive);
-                            }
-                            _ => {}
-                        },
+                        PendingKind::Sync {
+                            selector: SyncObjectSelector::Block { block_id },
+                            ..
+                        } => {
+                            roots.insert(*block_id);
+                        }
                         _ => {}
                     }
                 }
@@ -565,26 +556,18 @@ impl HostActor {
                     work_request_id,
                     recipient,
                     selector,
-                    recovery_session_id,
                     ..
                 },
                 ActionCompletion::Sync {
                     source, objects, ..
                 },
             ) => {
-                validate_data_source(
-                    self.config.node_id,
-                    *recipient,
-                    *recovery_session_id,
-                    source,
-                )?;
-                let (source_kind, recovery_session_id) = source.event_fields();
+                validate_data_source(self.config.node_id, *recipient, source)?;
                 Ok(EngineEventBody::DataAvailable {
                     work_request_id: *work_request_id,
                     source_action_id: pending.action_id,
                     selector: selector.clone(),
-                    source_kind,
-                    recovery_session_id,
+                    source_kind: source.source_kind(),
                     objects,
                 })
             }
@@ -610,7 +593,6 @@ impl HostActor {
                     delivery_batch_id,
                     ledger_revision,
                     anchor,
-                    delivery_cursor,
                     ..
                 },
             ) => {
@@ -624,7 +606,6 @@ impl HostActor {
                     delivery_batch_id,
                     ledger_revision,
                     anchor,
-                    delivery_cursor,
                 })
             }
             _ => Err(HostError::CompletionMismatch(format!(
@@ -678,14 +659,7 @@ impl HostActor {
                     }
                 },
             )
-            .map_err(|error| {
-                let error = map_engine_error(error);
-                if let HostError::ProtocolSafetyEvidence(fault) = &error {
-                    // Publish before a reply or closed lane can wake the supervisor.
-                    let _ = self.safety_fault.set(Arc::clone(fault));
-                }
-                error
-            })?;
+            .map_err(map_engine_error)?;
         let transition = transition.ok_or_else(|| {
             admission_error.unwrap_or_else(|| {
                 HostError::InvalidTransition("engine skipped transition admission".into())
@@ -706,11 +680,6 @@ impl HostActor {
         transition
             .validate()
             .map_err(|error| HostError::InvalidTransition(error.to_string()))?;
-        if !transition.stable_delta.operations.is_empty() {
-            return Err(HostError::InvalidTransition(
-                "stateless engine emitted protocol-state mutations".into(),
-            ));
-        }
         if !transition.content_attachments.is_empty() && transition.action_intents.is_empty() {
             return Err(HostError::InvalidTransition(
                 "content attachments require at least one consuming action".into(),
@@ -729,17 +698,6 @@ impl HostActor {
                 } => {
                     CanonicalActionPayload::validate_parts(declared_object_refs, body)
                         .map_err(|error| HostError::InvalidTransition(error.to_string()))?;
-                    if matches!(
-                        body,
-                        CanonicalActionBody::LocalWork {
-                            work: LocalWorkBody::ExportSnapshot { .. }
-                                | LocalWorkBody::InstallSnapshot { .. },
-                        }
-                    ) {
-                        return Err(HostError::InvalidTransition(
-                            "execution snapshots are unsupported".into(),
-                        ));
-                    }
                 }
                 EngineActionIntent::DeliveryLogical { delivery } => delivery
                     .validate()
@@ -984,7 +942,7 @@ impl HostActor {
                     0,
                 )
                 .map_err(|error| HostError::Identity(error.to_string()))?;
-                let kind = pending_local_work(work_request_id, &work)?;
+                let kind = pending_local_work(work_request_id, &work);
                 pending.push(PendingAction {
                     action_id,
                     lifecycle_generation: self.config.lifecycle_generation,
@@ -1014,12 +972,6 @@ impl HostActor {
                     0,
                 )
                 .map_err(|error| HostError::Identity(error.to_string()))?;
-                let recovery_session_id = self.engine.action_recovery_session(
-                    recipient,
-                    class,
-                    &subject,
-                    authorization_digest,
-                );
                 pending.push(PendingAction {
                     action_id,
                     lifecycle_generation: self.config.lifecycle_generation,
@@ -1030,7 +982,6 @@ impl HostActor {
                         work_request_id,
                         recipient,
                         selector: selector.clone(),
-                        recovery_session_id,
                         authorization: WorkAuthorization {
                             class,
                             subject: subject.clone(),
@@ -1046,7 +997,6 @@ impl HostActor {
                     class,
                     subject,
                     authorization_digest,
-                    recovery_session_id,
                 }));
             }
             CanonicalActionBody::Timer { timer } => {

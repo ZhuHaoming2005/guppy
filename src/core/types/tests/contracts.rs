@@ -234,8 +234,6 @@ fn borrowed_action_validation_preserves_reference_and_body_checks() {
 
 #[test]
 fn block_and_decision_core_sizes_match_encoding_contract() {
-    const NATIVE_PROOF_PAYLOAD_BYTES: u64 = 7;
-
     let header = BlockHeader {
         chain_id: ChainId([1; 32]),
         genesis_hash: Hash32([2; 32]),
@@ -307,30 +305,11 @@ fn block_and_decision_core_sizes_match_encoding_contract() {
     };
     assert_eq!(strict_encode(&decision).unwrap().len(), 196);
 
-    let without_proof = DecisionEvidence {
+    let evidence = DecisionEvidence {
         verified_decision_core: decision.clone(),
         logical_ancestry_headers: vec![header.clone()],
-        native_proof_evidence: None,
     };
-    assert_eq!(strict_encode(&without_proof).unwrap().len(), 385);
-    let with_proof = DecisionEvidence {
-        native_proof_evidence: Some(NativeProofEvidence {
-            native_proof_kind: 1,
-            native_proof_digest: Hash32([9; 32]),
-            canonical_proof_bytes: Some(vec![
-                0;
-                usize::try_from(NATIVE_PROOF_PAYLOAD_BYTES)
-                    .expect("native proof test payload fits memory")
-            ]),
-        }),
-        ..without_proof
-    };
-    let with_proof_bytes = strict_encode(&with_proof).unwrap();
-    assert_eq!(with_proof_bytes.len(), 431);
-    assert_eq!(
-        with_proof_bytes.len() as u64 - CANONICAL_BLOCK_HEADER_BYTES - NATIVE_PROOF_PAYLOAD_BYTES,
-        DECISION_EVIDENCE_NATIVE_PROOF_FIXED_BYTES
-    );
+    assert_eq!(strict_encode(&evidence).unwrap().len(), 384);
 }
 
 #[test]
@@ -525,11 +504,9 @@ fn delivery_intent_rejects_mixed_decision_identities() {
             }),
         };
     let intent = DeliveryIntent {
-        protocol_objects: Vec::new(),
         decision_evidence: DecisionEvidence {
             verified_decision_core: decision,
             logical_ancestry_headers: vec![first_header, head_header],
-            native_proof_evidence: None,
         },
         logical_deliveries: vec![
             delivery(Hash32([0x31; 32]), 1, first_id, parent, 1),
@@ -545,22 +522,6 @@ fn delivery_intent_rejects_mixed_decision_identities() {
 }
 
 #[test]
-fn capability_rejects_ambiguous_none_full_proof_combination() {
-    let capability = CapabilityCore {
-        decision_model: DecisionModel::SequentialSlotBlock,
-        protocol_message_auth_bits: 0x0002,
-        lifecycle_mode_bits: 0x0003,
-        restore_projection_bits: 0x0007,
-        scheduler_kind: SchedulerKind::Absolute,
-        sync_mode_bits: 0x0016,
-        client_acceptance_kind: ClientAcceptanceKind::FPlusOneMatchReceipts,
-        client_native_proof_policy: ClientNativeProofPolicy::None,
-        recovery_evidence_policy: RecoveryEvidencePolicy::FullNativeProof,
-    };
-    assert!(capability.validate().is_err());
-}
-
-#[test]
 fn block_subject_requires_a_nonzero_identity() {
     let block = WorkSubject::Block {
         block_id: BlockId([1; 32]),
@@ -573,61 +534,16 @@ fn block_subject_requires_a_nonzero_identity() {
 }
 
 #[test]
-fn snapshot_install_work_bytes_and_resident_size_are_bounded() {
-    let work = LocalWorkBody::InstallSnapshot {
-        source: NodeId(2),
-        operation_id: Hash32([1; 32]),
-        request_digest: Hash32([2; 32]),
-        snapshot_ref: ActionObjectRef {
-            object_kind: ActionObjectKind::ExecutionSnapshot,
-            object_id: Hash32([5; 32]),
-        },
-        last_contiguous_slot: 10,
-        class: WorkClass::StateTransfer,
-        subject: WorkSubject::Snapshot {
-            anchor_block_id: BlockId([6; 32]),
-            snapshot_id: Hash32([5; 32]),
-        },
-        authorization_digest: Hash32([7; 32]),
-    };
-    work.validate().unwrap();
-
-    let mut golden = vec![4];
-    golden.extend_from_slice(&2_u32.to_le_bytes());
-    golden.extend_from_slice(&[1; 32]);
-    golden.extend_from_slice(&[2; 32]);
-    golden.push(2);
-    golden.extend_from_slice(&[5; 32]);
-    golden.extend_from_slice(&10_u64.to_le_bytes());
-    golden.push(4);
-    golden.push(2);
-    golden.extend_from_slice(&[6; 32]);
-    golden.extend_from_slice(&[5; 32]);
-    golden.extend_from_slice(&[7; 32]);
-    assert_eq!(to_vec(&work).unwrap(), golden);
-    assert_eq!(golden.len(), 208);
-
-    // Prevent future snapshot fields from silently recreating a large
-    // CanonicalActionBody variant. The full anchor remains in the signed
-    // snapshot request and is not duplicated in the final work item.
-    assert!(core::mem::size_of::<LocalWorkBody>() <= 352);
-    assert!(core::mem::size_of::<CanonicalActionBody>() <= 360);
-}
-
-#[test]
-fn capability_restore_projection_bits_are_closed() {
+fn capability_bit_fields_are_closed() {
     let mut capability = CapabilityCore {
-        decision_model: DecisionModel::SequentialSlotBlock,
         protocol_message_auth_bits: 0x0004,
         lifecycle_mode_bits: 0x0003,
-        restore_projection_bits: 0x0007,
         scheduler_kind: SchedulerKind::Absolute,
         sync_mode_bits: 0x0016,
         client_acceptance_kind: ClientAcceptanceKind::FPlusOneMatchReceipts,
-        client_native_proof_policy: ClientNativeProofPolicy::None,
-        recovery_evidence_policy: RecoveryEvidencePolicy::None,
     };
-    capability.restore_projection_bits |= 0x8000;
+    capability.validate().unwrap();
+    capability.sync_mode_bits |= 0x8000;
     assert!(capability.validate().is_err());
 }
 
