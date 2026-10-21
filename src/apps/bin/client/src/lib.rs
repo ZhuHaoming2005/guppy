@@ -2,11 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-mod chain_graph;
 mod cli;
 mod commands;
 mod files;
-mod graph;
 mod identity;
 mod logging;
 mod model;
@@ -15,9 +13,9 @@ mod transport;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use cli::{ChainCommand, Cli, Command, NodeCommand};
+use cli::{Cli, Command, NodeCommand};
 #[cfg(test)]
-use cli::{ChainGraphQuery, SubmitTransfer, TxCommand};
+use cli::{SubmitTransfer, TxCommand};
 use client_sdk::ClientSafetyMode;
 use commands::{account, admin, keygen, transaction};
 #[cfg(test)]
@@ -33,7 +31,7 @@ use output::emit;
 use reqwest::{Client, Method};
 #[cfg(test)]
 use std::path::PathBuf;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use transport::{endpoint, request_json};
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -81,21 +79,6 @@ pub async fn run() -> Result<()> {
                 let trust = required_trust(cli.genesis.as_ref())?;
                 let identity = verify_node_identity(&client, &query.node, &trust).await?;
                 serde_json::to_value(identity)?
-            }
-        },
-        Command::Chain { command } => match command {
-            ChainCommand::Graph(query) => {
-                let trust = Arc::new(required_trust(cli.genesis.as_ref())?);
-                let output = chain_graph::query_chain_graph(
-                    &client,
-                    &trust,
-                    &query.node,
-                    &query.format,
-                    query.limit,
-                )
-                .await?;
-                output.emit(cli.json)?;
-                return Ok(());
             }
         },
         Command::Admin { command } => {

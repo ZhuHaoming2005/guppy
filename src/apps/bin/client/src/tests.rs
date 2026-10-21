@@ -2,7 +2,6 @@ use super::*;
 use crate::cli::{TransactionQuery, WaitTransaction};
 use axum::{
     Json, Router,
-    extract::Query,
     routing::{get, post},
 };
 use client_sdk::domain::{
@@ -21,7 +20,7 @@ use crypto::{
 };
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, future::pending, sync::Arc, time::Duration};
+use std::{future::pending, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::Barrier,
@@ -464,22 +463,6 @@ impl NetworkFixture {
             },
         })
     }
-
-    fn chain_response(node_id: u32) -> Value {
-        let genesis_block_id = hex::encode([0x71; 32]);
-        json!({
-            "node_id": node_id,
-            "finalized_height": "0",
-            "finalized_block_id": genesis_block_id,
-            "blocks": [{
-                "block_id": genesis_block_id,
-                "parent_block_id": null,
-                "height": "0",
-                "finalized": true,
-                "spends": [],
-            }],
-        })
-    }
 }
 
 struct TestServer {
@@ -575,7 +558,6 @@ fn fixture_router(
 ) -> Router {
     let identity = fixture.identity_response(node_id);
     let transaction = fixture.transaction_response();
-    let chain = NetworkFixture::chain_response(node_id);
     let batch = json!({
         "request_id": format!("batch-{node_id}"),
         "results": [{
@@ -613,17 +595,6 @@ fn fixture_router(
             post(move || {
                 let batch = batch.clone();
                 async move { Json(batch) }
-            }),
-        )
-        .route(
-            "/chain",
-            get(move |Query(parameters): Query<BTreeMap<String, String>>| {
-                assert_eq!(
-                    parameters,
-                    BTreeMap::from([("limit".to_owned(), "8".to_owned())])
-                );
-                let chain = chain.clone();
-                async move { Json(chain) }
             }),
         )
 }
@@ -715,27 +686,23 @@ fn node_response_has_one_closed_shape() {
 }
 
 #[test]
-fn chain_command_keeps_the_demo_facing_shape() {
-    let graph = Cli::try_parse_from([
-        "guppy-client",
-        "chain",
-        "graph",
-        "--node",
-        "http://127.0.0.1:8080",
-        "--node",
-        "http://127.0.0.1:8081",
-        "--format",
-        "dot",
-        "--limit",
-        "64",
-    ])
-    .expect("chain graph command");
-    assert!(matches!(
-        graph.command,
-        Command::Chain {
-            command: ChainCommand::Graph(ChainGraphQuery { format, node, limit })
-        } if format == "dot" && node.len() == 2 && limit == 64
-    ));
+fn removed_chain_graph_command_is_rejected() {
+    assert!(
+        Cli::try_parse_from([
+            "guppy-client",
+            "chain",
+            "graph",
+            "--node",
+            "http://127.0.0.1:8080",
+            "--node",
+            "http://127.0.0.1:8081",
+            "--format",
+            "dot",
+            "--limit",
+            "64",
+        ])
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -952,7 +919,7 @@ async fn json_reader_rejects_a_chunked_body_beyond_its_byte_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn submit_and_chain_graph_fanout_run_concurrently_and_keep_output_order() {
+async fn submission_fanout_runs_concurrently_and_keeps_output_order() {
     let fixture = NetworkFixture::new();
     let barrier = Arc::new(Barrier::new(2));
     let first = spawn_router(fixture_router(&fixture, 1, Some(Arc::clone(&barrier)))).await;
@@ -982,46 +949,6 @@ async fn submit_and_chain_graph_fanout_run_concurrently_and_keep_output_order() 
         result_nodes,
         nodes.iter().map(String::as_str).collect::<Vec<_>>()
     );
-
-    for format in ["json", "text", "dot"] {
-        let graph = tokio::time::timeout(
-            Duration::from_secs(1),
-            chain_graph::query_chain_graph(&client, &fixture.trust, &nodes, format, 8),
-        )
-        .await
-        .expect("sequential graph identity requests would deadlock at the barrier")
-        .expect("concurrent chain graph query")
-        .into_value()
-        .expect("serialize chain graph query");
-        match format {
-            "json" => {
-                assert_eq!(
-                    graph["nodes"][0]["source_states"].as_array().map(Vec::len),
-                    Some(2)
-                );
-            }
-            "text" => assert!(
-                graph
-                    .as_str()
-                    .expect("text graph")
-                    .contains("h=0 parent=- FINALIZED")
-            ),
-            "dot" => assert!(
-                graph
-                    .as_str()
-                    .expect("DOT graph")
-                    .starts_with("digraph guppy_chain")
-            ),
-            _ => unreachable!(),
-        }
-    }
-    for invalid_limit in [0, 10_001] {
-        assert!(
-            chain_graph::query_chain_graph(&client, &fixture.trust, &nodes, "json", invalid_limit)
-                .await
-                .is_err()
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

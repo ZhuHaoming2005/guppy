@@ -17,9 +17,7 @@ fn help_lists_lightweight_data_plane_commands() {
         .expect("run guppy-client help");
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("help is UTF-8");
-    for command in [
-        "account", "tx", "balance", "node", "chain", "admin", "keygen",
-    ] {
+    for command in ["account", "tx", "balance", "node", "admin", "keygen"] {
         assert!(stdout.contains(command), "help omitted {command}");
     }
     assert!(stdout.contains("--unsafe-single-node"));

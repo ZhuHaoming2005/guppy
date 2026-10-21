@@ -56,33 +56,6 @@ pub(super) struct NodeResponse {
     pub(super) snapshot_accounts: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ChainResponse {
-    pub(super) node_id: u32,
-    pub(super) finalized_height: String,
-    pub(super) finalized_block_id: String,
-    pub(super) blocks: Vec<ChainBlock>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ChainBlock {
-    pub(super) block_id: String,
-    pub(super) parent_block_id: Option<String>,
-    pub(super) height: String,
-    pub(super) finalized: bool,
-    pub(super) spends: Vec<ChainSpend>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ChainSpend {
-    pub(super) tx_id: String,
-    pub(super) sender: String,
-    pub(super) nonce: String,
-}
-
 /// On-demand receipt material embedded in a transaction lookup response.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

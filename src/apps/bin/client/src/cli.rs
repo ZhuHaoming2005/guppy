@@ -38,11 +38,6 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: NodeCommand,
     },
-    /// Query chain projections.
-    Chain {
-        #[command(subcommand)]
-        command: ChainCommand,
-    },
     /// Explicitly configured management operations.
     Admin {
         #[command(subcommand)]
@@ -88,12 +83,6 @@ pub(super) enum KeygenCommand {
 pub(super) enum NodeCommand {
     /// Query and trust-check node identity/status.
     Status(QueryNode),
-}
-
-#[derive(Debug, Subcommand)]
-pub(super) enum ChainCommand {
-    /// Query the optional chain-graph projection.
-    Graph(ChainGraphQuery),
 }
 
 #[derive(Debug, Clone, ClapArgs)]
@@ -186,17 +175,6 @@ pub(super) struct QueryAddress {
 pub(super) struct QueryNode {
     #[arg(long)]
     pub(super) node: String,
-}
-
-#[derive(Debug, Clone, ClapArgs)]
-pub(super) struct ChainGraphQuery {
-    /// Repeat for independent replica endpoints; multiple graphs are merged as JSON.
-    #[arg(long, required = true, num_args = 1..)]
-    pub(super) node: Vec<String>,
-    #[arg(long, default_value = "json", value_parser = ["json", "text", "dot"])]
-    pub(super) format: String,
-    #[arg(long, default_value_t = 256)]
-    pub(super) limit: u32,
 }
 
 #[derive(Debug, Clone, ClapArgs)]

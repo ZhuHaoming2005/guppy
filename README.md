@@ -71,7 +71,7 @@ Start a prepared node with `guppy-node --config <node.toml>`. Useful node option
 | `--performance` | Select compiled Performance support |
 
 Use `guppy-client <command> --help` for account creation, transaction building,
-signing, submission, status and waiting, node queries, and chain graphs.
+signing, submission, status and waiting, and node queries.
 Node-reading and mutating commands require `--genesis <genesis.borsh>` containing
 an out-of-band trusted genesis. The [OpenAPI contract](api/openapi.yaml) describes
 the HTTP surface; [logging](src/apps/logging/README.md) describes outputs and filters.

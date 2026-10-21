@@ -96,7 +96,7 @@ const SYNC_INITIAL_RETRY_DELAY: Duration = Duration::from_millis(50);
 const SYNC_MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
 const CONSENSUS_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const CONSENSUS_START_TIMEOUT: Duration = Duration::from_secs(1);
-// Conservative upper bound for the fixed JSON chain-graph envelope. Per-block
+// Conservative upper bound for the fixed JSON finalized-chain envelope. Per-block
 // and per-spend ownership is charged while SQLite rows are projected in-store.
 const COMPACT_CHAIN_RESPONSE_BASE_BYTES: usize = 1_024;
 
@@ -1075,7 +1075,7 @@ impl ValidatorRuntime {
         self.coordinator.account(address).await
     }
 
-    /// Reads a bounded contiguous chain-graph page.
+    /// Reads a bounded contiguous finalized-chain page.
     /// # Errors
     /// Returns coordinator, store, or page-bound errors.
     pub async fn recent_chain_at(

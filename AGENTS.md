@@ -59,7 +59,7 @@ All 19 Cargo packages and their ownership boundaries:
       ├─ client-sdk/     [client-sdk]    trusted genesis + receipt acceptance
       ├─ simulator/      [simulator]     deterministic schedules/safety oracle
       ├─ bin/node/       [guppy-node]    composition, config, HTTP, timing
-      └─ bin/client/     [guppy-client]  account/tx/admin/graph CLI
+      └─ bin/client/     [guppy-client]  account/tx/admin CLI
 ```
 
 Dependency direction is `core -> consensus-api -> protocols ->
