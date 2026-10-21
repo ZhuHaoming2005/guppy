@@ -1,10 +1,10 @@
 //! Bounded SYNC attempts and transfer completion.
 
 use super::{
-    ActionCompletion, ActionId, ActionObjectRef, Arc, BTreeMap, BTreeSet, CompletionDisposition,
-    CoordinatorHandle, DataSource, Duration, GenesisContext, Hash32, HostHandle, LocalWorkBody,
-    LocalWorkTask, NodeId, P2pHandle, Result, SYNC_INITIAL_RETRY_DELAY, SYNC_MAX_RETRY_DELAY,
-    SyncRequestCore, SyncScope, SyncTask, VecDeque, anyhow, ensure,
+    ActionCompletion, ActionObjectRef, Arc, CoordinatorHandle, DataSource, Duration,
+    GenesisContext, Hash32, HostHandle, LocalWorkBody, LocalWorkTask, NodeId, P2pHandle, Result,
+    SYNC_INITIAL_RETRY_DELAY, SYNC_MAX_RETRY_DELAY, SyncRequestCore, SyncScope, SyncTask, VecDeque,
+    anyhow, ensure,
 };
 use anyhow::Context;
 
@@ -219,12 +219,6 @@ async fn fetch_validation_from_peer(
     }
 }
 
-pub(super) fn sync_completed_cache_capacity(max_in_flight: usize) -> Result<usize> {
-    max_in_flight
-        .checked_mul(5)
-        .context("SYNC completed-key cache capacity overflowed")
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SyncDispatchSource {
     Fresh,
@@ -250,14 +244,8 @@ pub(super) async fn sync_loop(
         .checked_mul(2)
         .context("SYNC fresh/retry attempt capacity overflowed")?;
     let genesis_hash = crypto::validate_genesis_context(&context.genesis)?;
-    let completed_cache_capacity = sync_completed_cache_capacity(max_in_flight)?;
     let mut in_flight = tokio::task::JoinSet::new();
     let mut retry_waiting = VecDeque::<PendingSyncAttempt>::new();
-    let mut groups = BTreeMap::<Hash32, BTreeMap<ActionId, ActiveSyncAttempt>>::new();
-    // The host lane is twice this worker bound. A late sibling can still reside
-    // there (2m), in the independent fresh-input spool (m), in retry state (m),
-    // or in flight (m), so 5m covers the complete bounded topology.
-    let mut satisfied = SatisfiedSyncGroups::new(completed_cache_capacity);
     let mut prefer_fresh = true;
     let mut live_sync = context.host.sync_actions();
     let mut graceful_shutdown = false;
@@ -266,9 +254,6 @@ pub(super) async fn sync_loop(
             {
                 let live = live_sync.borrow_and_update();
                 retry_waiting.retain(|attempt| live.contains(&attempt.task.context.ticket));
-                if live.is_empty() {
-                    satisfied.clear();
-                }
             }
             while in_flight.len() < max_in_flight {
                 let mut scheduled = false;
@@ -280,15 +265,14 @@ pub(super) async fn sync_loop(
                             match receiver.try_recv() {
                                 Ok(task) => {
                                     if let Some(attempt) =
-                                        prepare_sync_attempt(task, &context, &satisfied).await?
+                                        prepare_sync_attempt(task, &context).await?
                                     {
                                         spawn_sync_attempt(
                                             attempt,
                                             &context,
                                             genesis_hash,
                                             &mut in_flight,
-                                            &mut groups,
-                                        )?;
+                                        );
                                         prefer_fresh = false;
                                         scheduled = true;
                                     }
@@ -312,13 +296,7 @@ pub(super) async fn sync_loop(
                                     .remove(index)
                                     .expect("ready SYNC retry index exists");
                                 let attempt = acquire_sync_attempt_lease(attempt, &context).await?;
-                                spawn_sync_attempt(
-                                    attempt,
-                                    &context,
-                                    genesis_hash,
-                                    &mut in_flight,
-                                    &mut groups,
-                                )?;
+                                spawn_sync_attempt(attempt, &context, genesis_hash, &mut in_flight);
                                 prefer_fresh = true;
                                 scheduled = true;
                             }
@@ -354,10 +332,8 @@ pub(super) async fn sync_loop(
                     apply_sync_worker_result(
                         finished,
                         &context.host,
-                        &mut groups,
                         &mut retry_waiting,
-                        &mut satisfied,
-                    ).await?;
+                    )?;
                 }
                 task = receiver.recv(), if in_flight.len() < max_in_flight
                 && in_flight.len() + retry_waiting.len() < max_attempts => {
@@ -368,14 +344,13 @@ pub(super) async fn sync_loop(
                     }
                     return Ok(());
                 };
-                    if let Some(attempt) = prepare_sync_attempt(task, &context, &satisfied).await? {
+                    if let Some(attempt) = prepare_sync_attempt(task, &context).await? {
                         spawn_sync_attempt(
                             attempt,
                             &context,
                             genesis_hash,
                             &mut in_flight,
-                            &mut groups,
-                        )?;
+                        );
                         prefer_fresh = false;
                     }
                 }
@@ -401,31 +376,18 @@ pub(super) fn spawn_sync_attempt(
     context: &SyncWorkerContext,
     genesis_hash: Hash32,
     in_flight: &mut tokio::task::JoinSet<SyncWorkerResult>,
-    groups: &mut BTreeMap<Hash32, BTreeMap<ActionId, ActiveSyncAttempt>>,
-) -> Result<()> {
-    let key = attempt.key;
+) {
     let ticket = attempt.task.context.ticket;
     let worker_context = context.clone();
-    let handle = in_flight.spawn(async move {
+    in_flight.spawn(async move {
         SyncWorkerResult {
-            key,
             ticket,
             outcome: handle_sync_attempt(attempt, worker_context, genesis_hash).await,
         }
     });
-    ensure!(
-        groups
-            .entry(key)
-            .or_default()
-            .insert(ticket.action_id, ActiveSyncAttempt { ticket, handle })
-            .is_none(),
-        "duplicate SYNC action entered the worker pool"
-    );
-    Ok(())
 }
 
 pub(super) struct PendingSyncAttempt {
-    pub(super) key: Hash32,
     pub(super) task: SyncTask,
     pub(super) lease: Option<SyncContentLease>,
     pub(super) attempt: u32,
@@ -434,56 +396,13 @@ pub(super) struct PendingSyncAttempt {
 }
 
 pub(super) enum SyncAttemptOutcome {
-    Completed(CompletionDisposition),
+    Completed,
     Retry(Box<PendingSyncAttempt>),
 }
 
 pub(super) struct SyncWorkerResult {
-    pub(super) key: Hash32,
     pub(super) ticket: runtime_host::ActionTicket,
     pub(super) outcome: Result<SyncAttemptOutcome>,
-}
-
-pub(super) struct ActiveSyncAttempt {
-    pub(super) ticket: runtime_host::ActionTicket,
-    pub(super) handle: tokio::task::AbortHandle,
-}
-
-pub(super) struct SatisfiedSyncGroups {
-    pub(super) capacity: usize,
-    pub(super) order: VecDeque<Hash32>,
-    pub(super) keys: BTreeSet<Hash32>,
-}
-
-impl SatisfiedSyncGroups {
-    pub(super) fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            order: VecDeque::with_capacity(capacity),
-            keys: BTreeSet::new(),
-        }
-    }
-
-    pub(super) fn contains(&self, key: &Hash32) -> bool {
-        self.keys.contains(key)
-    }
-
-    pub(super) fn insert(&mut self, key: Hash32) {
-        if !self.keys.insert(key) {
-            return;
-        }
-        self.order.push_back(key);
-        while self.order.len() > self.capacity {
-            if let Some(expired) = self.order.pop_front() {
-                self.keys.remove(&expired);
-            }
-        }
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.order.clear();
-        self.keys.clear();
-    }
 }
 
 pub(super) struct SyncContentLease {
@@ -519,29 +438,9 @@ impl Drop for SyncContentLease {
     }
 }
 
-pub(super) fn sync_fanout_key(task: &SyncTask) -> Result<Hash32> {
-    // `work_request_id` is deliberately excluded: the host derives a distinct
-    // exact-completion ID for every recipient action. `turn_sequence` keeps
-    // identical authorizations from different engine turns independent; the
-    // remaining fields let interchangeable recipients within that one turn
-    // share a satisfied fan-out key.
-    Ok(crypto::hash_borsh(
-        "runtime/sync-fanout",
-        &(
-            task.context.ticket.lifecycle_generation,
-            task.context.turn_sequence,
-            &task.selector,
-            task.class,
-            &task.subject,
-            task.authorization_digest,
-        ),
-    )?)
-}
-
 pub(super) async fn prepare_sync_attempt(
     task: SyncTask,
     context: &SyncWorkerContext,
-    satisfied: &SatisfiedSyncGroups,
 ) -> Result<Option<PendingSyncAttempt>> {
     if !context
         .host
@@ -551,19 +450,9 @@ pub(super) async fn prepare_sync_attempt(
     {
         return Ok(None);
     }
-    let key = sync_fanout_key(&task)?;
-    if satisfied.contains(&key) {
-        let disposition = context.host.retire_sync(task.context.ticket).await?;
-        tracing::debug!(target: "dataplane::runtime",
-            action_id = ?task.context.ticket.action_id,
-            ?disposition,
-            "retired sibling SYNC after its authorization was satisfied"
-        );
-        return Ok(None);
-    }
     // Acquire before the attempt enters an abortable JoinSet task. Once the
     // coordinator pins content, the lease object exists in non-abortable owner
-    // state and every success, retry, sibling retirement or task abort releases it.
+    // state and every success, retry or task abort releases it.
     let leased_refs = context
         .coordinator
         .acquire_content(
@@ -574,7 +463,6 @@ pub(super) async fn prepare_sync_attempt(
         .await?;
     task.context.mark_attachments_transferred();
     Ok(Some(PendingSyncAttempt {
-        key,
         lease: Some(SyncContentLease {
             coordinator: context.coordinator.clone(),
             lifecycle_generation: task.context.ticket.lifecycle_generation,
@@ -624,72 +512,26 @@ pub(super) async fn acquire_sync_attempt_lease(
     Ok(attempt)
 }
 
-pub(super) async fn apply_sync_worker_result(
+pub(super) fn apply_sync_worker_result(
     finished: std::result::Result<SyncWorkerResult, tokio::task::JoinError>,
     host: &HostHandle,
-    groups: &mut BTreeMap<Hash32, BTreeMap<ActionId, ActiveSyncAttempt>>,
     waiting: &mut VecDeque<PendingSyncAttempt>,
-    satisfied: &mut SatisfiedSyncGroups,
 ) -> Result<()> {
     let finished = match finished {
         Ok(finished) => finished,
         Err(error) if error.is_cancelled() => return Ok(()),
         Err(error) => return Err(anyhow!("SYNC worker panicked: {error}")),
     };
-    let empty = if let Some(group) = groups.get_mut(&finished.key) {
-        group.remove(&finished.ticket.action_id);
-        group.is_empty()
-    } else {
-        false
-    };
-    if empty {
-        groups.remove(&finished.key);
-    }
     match finished.outcome {
-        Ok(SyncAttemptOutcome::Completed(completion_disposition)) => {
-            let mut sibling_tickets = Vec::new();
-            let mut sibling_handles = Vec::new();
-            if let Some(active) = groups.remove(&finished.key) {
-                for attempt in active.into_values() {
-                    sibling_tickets.push(attempt.ticket);
-                    sibling_handles.push(attempt.handle);
-                }
-            }
-            let mut retained = VecDeque::with_capacity(waiting.len());
-            while let Some(attempt) = waiting.pop_front() {
-                if attempt.key == finished.key {
-                    sibling_tickets.push(attempt.task.context.ticket);
-                } else {
-                    retained.push_back(attempt);
-                }
-            }
-            *waiting = retained;
-            for ticket in sibling_tickets {
-                let disposition = host.retire_sync(ticket).await?;
-                tracing::debug!(target: "dataplane::runtime",
-                    action_id = ?ticket.action_id,
-                    ?completion_disposition,
-                    ?disposition,
-                    "retired satisfied SYNC fan-out sibling"
-                );
-            }
-            for handle in sibling_handles {
-                handle.abort();
-            }
-            satisfied.insert(finished.key);
-            Ok(())
-        }
+        Ok(SyncAttemptOutcome::Completed) => Ok(()),
         Ok(SyncAttemptOutcome::Retry(attempt)) => {
-            if satisfied.contains(&finished.key) {
-                host.retire_sync(finished.ticket).await?;
-            } else if host.sync_actions().borrow().contains(&finished.ticket) {
+            if host.sync_actions().borrow().contains(&finished.ticket) {
                 waiting.push_back(*attempt);
             }
             Ok(())
         }
         Err(error)
-            if (satisfied.contains(&finished.key)
-                || !host.sync_actions().borrow().contains(&finished.ticket))
+            if !host.sync_actions().borrow().contains(&finished.ticket)
                 && (matches!(
                     error.downcast_ref::<runtime_host::HostError>(),
                     Some(
@@ -701,9 +543,6 @@ pub(super) async fn apply_sync_worker_result(
         {
             // Retired work cannot revive its authorization. Unknown failures,
             // store corruption and worker panics remain visible to supervision.
-            if satisfied.contains(&finished.key) {
-                host.retire_sync(finished.ticket).await?;
-            }
             Ok(())
         }
         Err(error) => Err(error),
@@ -728,9 +567,7 @@ pub(super) async fn handle_sync_attempt(
             .expect("prepared SYNC owns its content lease")
             .release()
             .await?;
-        return Ok(SyncAttemptOutcome::Completed(
-            CompletionDisposition::Retired,
-        ));
+        return Ok(SyncAttemptOutcome::Completed);
     }
     if task.recipient == context.local_node_id {
         let source = sync_completion_source(task.recipient, context.local_node_id);
@@ -764,7 +601,7 @@ pub(super) async fn handle_sync_attempt(
             }
             Err(error) => return Err(error),
         };
-        let completion_disposition = context
+        context
             .host
             .complete_with_backpressure(ActionCompletion::Sync {
                 ticket: task.context.ticket,
@@ -778,11 +615,10 @@ pub(super) async fn handle_sync_attempt(
             .expect("prepared SYNC owns its content lease")
             .release()
             .await?;
-        return Ok(SyncAttemptOutcome::Completed(completion_disposition));
+        return Ok(SyncAttemptOutcome::Completed);
     }
 
-    // A sidecar is public block data. Ancestry pages are content-checked here
-    // and executed by ValidateBlock.
+    // A sidecar is public block data, checked and executed by peer import.
     if let Ok(objects) = context
         .coordinator
         .cached_sync_blocks(
@@ -801,7 +637,7 @@ pub(super) async fn handle_sync_attempt(
             )
             .await
     {
-        let disposition = context
+        context
             .host
             .complete_with_backpressure(ActionCompletion::Sync {
                 ticket: task.context.ticket,
@@ -816,7 +652,7 @@ pub(super) async fn handle_sync_attempt(
             .expect("prepared SYNC owns its content lease")
             .release()
             .await?;
-        return Ok(SyncAttemptOutcome::Completed(disposition));
+        return Ok(SyncAttemptOutcome::Completed);
     }
 
     let request = peer_sync_request(task, &context, genesis_hash, pending.attempt)?;
@@ -832,7 +668,7 @@ pub(super) async fn handle_sync_attempt(
                 .expect("active SYNC owns its content lease")
                 .release()
                 .await?;
-            return Ok(SyncAttemptOutcome::Completed(CompletionDisposition::Retired));
+            return Ok(SyncAttemptOutcome::Completed);
         }
     };
     match response {
@@ -857,7 +693,7 @@ pub(super) async fn handle_sync_attempt(
             {
                 Ok(imported) => {
                     let source = sync_completion_source(task.recipient, context.local_node_id);
-                    let completion_disposition = context
+                    context
                         .host
                         .complete_with_backpressure(ActionCompletion::Sync {
                             ticket: task.context.ticket,
@@ -884,7 +720,7 @@ pub(super) async fn handle_sync_attempt(
                         .expect("prepared SYNC owns its content lease")
                         .release()
                         .await?;
-                    return Ok(SyncAttemptOutcome::Completed(completion_disposition));
+                    return Ok(SyncAttemptOutcome::Completed);
                 }
                 Err(error) => {
                     if let Err(cancel_error) =

@@ -225,10 +225,6 @@ impl HostActor {
                 }
                 Ok(false)
             }
-            PriorityCommand::RetireSync { ticket, reply } => {
-                let _ = reply.send(self.handle_sync_retirement(ticket));
-                Ok(false)
-            }
             PriorityCommand::ValidationIsLive { ticket, reply } => {
                 let _ = reply.send(self.validation_is_live(ticket));
                 Ok(false)
@@ -351,29 +347,6 @@ impl HostActor {
             self.restore(ticket.action_id, pending);
         }
         result?;
-        Ok(CompletionDisposition::Applied)
-    }
-
-    fn handle_sync_retirement(
-        &mut self,
-        ticket: ActionTicket,
-    ) -> Result<CompletionDisposition, HostError> {
-        if ticket.lifecycle_generation != self.config.lifecycle_generation {
-            return Ok(CompletionDisposition::StaleGeneration);
-        }
-        let Some(pending) = self.pending.get(&ticket.action_id).cloned() else {
-            return Ok(CompletionDisposition::Retired);
-        };
-        if pending.lifecycle_generation != ticket.lifecycle_generation {
-            return Ok(CompletionDisposition::StaleGeneration);
-        }
-        if !matches!(pending.kind, PendingKind::Sync { .. }) {
-            return Err(HostError::CompletionMismatch(
-                "only a live SYNC action may be retired without an engine event".into(),
-            ));
-        }
-        self.retire(ticket.action_id, &pending);
-        self.publish_sync_actions();
         Ok(CompletionDisposition::Applied)
     }
 

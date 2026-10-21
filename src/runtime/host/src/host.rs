@@ -372,28 +372,6 @@ impl HostHandle {
         response.await.map_err(|_| HostError::MailboxClosed)?
     }
 
-    /// Retires one exact SYNC action without synthesizing an engine event.
-    ///
-    /// This is used only after another semantically equivalent fan-out action
-    /// has satisfied the engine authorization. Generation and action identity
-    /// remain exact; stale and already-retired tickets are idempotent.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HostError::CompletionMismatch`] if the ticket names a live
-    /// non-SYNC action, or [`HostError::MailboxClosed`] after shutdown.
-    pub async fn retire_sync(
-        &self,
-        ticket: ActionTicket,
-    ) -> Result<CompletionDisposition, HostError> {
-        let (reply, response) = oneshot::channel();
-        self.priority_mailbox
-            .send(PriorityCommand::RetireSync { ticket, reply })
-            .await
-            .map_err(|_| HostError::MailboxClosed)?;
-        response.await.map_err(|_| HostError::MailboxClosed)?
-    }
-
     /// Claims one exact durable action while its host-side commit is in flight.
     ///
     /// Delivery claims order ledger writes and lifecycle changes while unrelated
@@ -587,10 +565,6 @@ enum PriorityCommand {
     Complete {
         completion: Box<ActionCompletion>,
         ingress: Option<PendingIngress>,
-        reply: oneshot::Sender<Result<CompletionDisposition, HostError>>,
-    },
-    RetireSync {
-        ticket: ActionTicket,
         reply: oneshot::Sender<Result<CompletionDisposition, HostError>>,
     },
     ValidationIsLive {
