@@ -88,8 +88,7 @@ impl Authentication {
         let index = self.index(sender)?;
         self.verified.verify(sender, digest, *signature, || {
             self.keys
-                .authenticate_share(index, digest.as_bytes(), signature)
-                .map(|_| ())
+                .verify_share(index, digest.as_bytes(), signature)
                 .map_err(bad)
         })
     }

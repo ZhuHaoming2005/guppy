@@ -6,15 +6,13 @@ use super::{
     EngineActionIntent, EngineEvent, EngineEventBody, EngineTransition, EventDisposition,
     ExternalCommand, Hash32, HostActor, HostConfig, HostError, HostStatus, LanePermits,
     LaneSenders, LocalWorkBody, LocalWorkTask, MAX_CONSECUTIVE_PRIORITY_COMMANDS, MessageId,
-    PendingAction, PendingKind, PlannedTask, PriorityCommand, ProposalCompletion,
-    SNAPSHOT_EXPORT_OVERLOADED, SNAPSHOT_EXPORT_READY, SNAPSHOT_EXPORT_SOURCE_UNAVAILABLE,
-    SNAPSHOT_INSTALL_INVALID, SNAPSHOT_INSTALL_VALID, SendPeerTask, SharedContentAttachment,
-    SnapshotExportCompletion, SnapshotInstallCompletion, SyncObjectSelector, SyncTask, TaskCounts,
-    TimerKey, TimerOperation, TimerTask, TimerToken, Validate, ValidationCompletion,
-    WorkAuthorization, authority_operation_id, completion_name, durable_claim_backpressure,
-    hash_borsh, map_engine_error, mpsc, next_turn_sequence, oneshot, pending_local_work,
-    require_active_timer, reserve_admitted_transition, retained_attachment_bytes, timer_token,
-    validate_data_source, watch, work_request_id,
+    PendingAction, PendingKind, PlannedTask, PriorityCommand, ProposalCompletion, SendPeerTask,
+    SharedContentAttachment, SyncObjectSelector, SyncTask, TaskCounts, TimerKey, TimerOperation,
+    TimerTask, TimerToken, Validate, ValidationCompletion, WorkAuthorization,
+    authority_operation_id, completion_name, durable_claim_backpressure, hash_borsh,
+    map_engine_error, mpsc, next_turn_sequence, oneshot, pending_local_work, require_active_timer,
+    reserve_admitted_transition, retained_attachment_bytes, timer_token, validate_data_source,
+    watch, work_request_id,
 };
 
 impl HostActor {
@@ -211,16 +209,10 @@ impl HostActor {
                 reply,
             } => {
                 let ticket = completion.ticket();
-                let result = if self.snapshot_claimed()
-                    && self.durable_claim.is_some_and(|claimed| claimed != ticket)
-                {
-                    Err(durable_claim_backpressure())
-                } else {
-                    let received = ingress
-                        .as_ref()
-                        .map_or_else(super::event_unix_ms, |i| Ok(i.received_unix_ms()))?;
-                    self.handle_completion(*completion, lanes, received)
-                };
+                let received = ingress
+                    .as_ref()
+                    .map_or_else(super::event_unix_ms, |i| Ok(i.received_unix_ms()))?;
+                let result = self.handle_completion(*completion, lanes, received);
                 if self.durable_claim == Some(ticket)
                     && !matches!(
                         result,
@@ -251,7 +243,7 @@ impl HostActor {
                 Ok(false)
             }
             PriorityCommand::ClaimDurable { ticket, reply } => {
-                let result = self.handle_durable_claim(ticket, lanes);
+                let result = self.handle_durable_claim(ticket);
                 let _ = reply.send(result);
                 Ok(false)
             }
@@ -284,9 +276,8 @@ impl HostActor {
         lanes: &LaneSenders,
         local: bool,
     ) -> Result<(), HostError> {
-        let result = if self.snapshot_claimed()
-            || (self.durable_claim.is_some()
-                && matches!(event.body, EngineEventBody::Lifecycle { .. }))
+        let result = if self.durable_claim.is_some()
+            && matches!(event.body, EngineEventBody::Lifecycle { .. })
         {
             Err(durable_claim_backpressure())
         } else {
@@ -342,13 +333,6 @@ impl HostActor {
     ) -> Result<CompletionDisposition, HostError> {
         let ticket = completion.ticket();
         let nonterminal = matches!(completion, ActionCompletion::ValidationAvailability { .. });
-        let valid_snapshot_install = matches!(
-            &completion,
-            ActionCompletion::SnapshotInstall {
-                completion: SnapshotInstallCompletion::Valid,
-                ..
-            }
-        );
         if ticket.lifecycle_generation != self.config.lifecycle_generation {
             return Ok(CompletionDisposition::StaleGeneration);
         }
@@ -368,27 +352,6 @@ impl HostActor {
             .validate()
             .map_err(|error| HostError::CompletionMismatch(error.to_string()))?;
 
-        // A sleepy snapshot authorization may coexist briefly with a
-        // later delivery emitted from a safe old-view commit. A successful
-        // snapshot install covers those already-published later deliveries.
-        // Snapshot their exact IDs before applying the completion so a new
-        // delivery emitted by the completion turn is never retired.
-        let covered_deliveries = if valid_snapshot_install
-            && matches!(pending.kind, PendingKind::SnapshotInstall { .. })
-        {
-            self.pending
-                .iter()
-                .filter_map(|(action_id, candidate)| {
-                    (candidate.lifecycle_generation == pending.lifecycle_generation
-                        && (candidate.turn_sequence, candidate.action_index)
-                            > (pending.turn_sequence, pending.action_index)
-                        && matches!(candidate.kind, PendingKind::Delivery { .. }))
-                    .then_some(*action_id)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
         if !nonterminal {
             self.retire(ticket.action_id, &pending);
         }
@@ -397,11 +360,6 @@ impl HostActor {
             self.restore(ticket.action_id, pending);
         }
         result?;
-        for action_id in covered_deliveries {
-            if let Some(covered) = self.pending.get(&action_id).cloned() {
-                self.retire(action_id, &covered);
-            }
-        }
         Ok(CompletionDisposition::Applied)
     }
 
@@ -450,7 +408,6 @@ impl HostActor {
     fn handle_durable_claim(
         &mut self,
         ticket: ActionTicket,
-        lanes: &LaneSenders,
     ) -> Result<CompletionDisposition, HostError> {
         if ticket.lifecycle_generation != self.config.lifecycle_generation {
             return Ok(CompletionDisposition::StaleGeneration);
@@ -461,31 +418,6 @@ impl HostActor {
             }
             return Err(durable_claim_backpressure());
         }
-        let stale_snapshots = self
-            .pending
-            .iter()
-            .filter_map(|(action_id, pending)| match &pending.kind {
-                PendingKind::SnapshotInstall {
-                    class,
-                    subject,
-                    authorization_digest,
-                    ..
-                } if !self.active_work.contains(&WorkAuthorization {
-                    class: *class,
-                    subject: subject.clone(),
-                    authorization_digest: *authorization_digest,
-                }) =>
-                {
-                    Some(*action_id)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for action_id in stale_snapshots {
-            if let Some(pending) = self.pending.get(&action_id).cloned() {
-                self.retire(action_id, &pending);
-            }
-        }
         let Some(pending) = self.pending.get(&ticket.action_id).cloned() else {
             return Ok(CompletionDisposition::Retired);
         };
@@ -495,105 +427,19 @@ impl HostActor {
         let earliest_durable = self
             .pending
             .values()
-            .filter(|pending| {
-                matches!(
-                    pending.kind,
-                    PendingKind::SnapshotInstall { .. } | PendingKind::Delivery { .. }
-                )
-            })
+            .filter(|pending| matches!(pending.kind, PendingKind::Delivery { .. }))
             .map(|pending| (pending.turn_sequence, pending.action_index))
             .min();
         if earliest_durable != Some((pending.turn_sequence, pending.action_index)) {
             return Err(durable_claim_backpressure());
         }
-        match &pending.kind {
-            PendingKind::SnapshotInstall { .. } => {
-                // Once claimed, no other turn can publish actions. Receivers
-                // can only free capacity, so checking actual completion output
-                // now avoids freezing the workers needed to drain that output.
-                self.retire(ticket.action_id, &pending);
-                let result = self.check_snapshot_completion_capacity(&pending, lanes);
-                self.restore(ticket.action_id, pending);
-                result?;
-            }
-            PendingKind::Delivery { .. } => {}
-            _ => {
-                return Err(HostError::CompletionMismatch(
-                    "only SNAPSHOT_INSTALL or DELIVERY may claim the durable commit gate".into(),
-                ));
-            }
+        if !matches!(pending.kind, PendingKind::Delivery { .. }) {
+            return Err(HostError::CompletionMismatch(
+                "only DELIVERY may claim the durable commit gate".into(),
+            ));
         }
         self.durable_claim = Some(ticket);
         Ok(CompletionDisposition::Applied)
-    }
-
-    fn check_snapshot_completion_capacity(
-        &mut self,
-        pending: &PendingAction,
-        lanes: &LaneSenders,
-    ) -> Result<(), HostError> {
-        for completion in [
-            SnapshotInstallCompletion::Valid,
-            SnapshotInstallCompletion::Invalid,
-        ] {
-            let event = EngineEvent {
-                lifecycle_generation: self.config.lifecycle_generation,
-                body: self.completion_event_body(
-                    pending,
-                    ActionCompletion::SnapshotInstall {
-                        ticket: ActionTicket {
-                            action_id: pending.action_id,
-                            lifecycle_generation: pending.lifecycle_generation,
-                        },
-                        completion,
-                    },
-                )?,
-            };
-            let mut admission = None;
-            let transition =
-                self.engine
-                    .on_event_with_admission(event, &mut |candidate, active| {
-                        admission = Some(Self::validate_transition(candidate).and_then(|()| {
-                            reserve_admitted_transition(
-                                &self.config,
-                                &self.pending,
-                                &self.pending_sync,
-                                &self.attachment_budget,
-                                lanes,
-                                candidate,
-                                &active.iter().cloned().collect(),
-                                false,
-                            )
-                            .map(drop)
-                        }));
-                        false
-                    });
-            match transition {
-                // An error has no output to reserve. It remains an error if
-                // the worker later reports this outcome; preflight must not
-                // turn a rejected invalid install into a valid transition.
-                Err(_) => continue,
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    return Err(HostError::InvalidTransition(
-                        "engine committed a snapshot capacity probe".into(),
-                    ));
-                }
-            }
-            match admission.unwrap_or_else(|| {
-                Err(HostError::InvalidTransition(
-                    "engine skipped snapshot capacity admission".into(),
-                ))
-            }) {
-                Err(
-                    HostError::Backpressured { .. }
-                    | HostError::PendingBackpressured { .. }
-                    | HostError::AttachmentBackpressured { .. },
-                ) => return Err(durable_claim_backpressure()),
-                result => result?,
-            }
-        }
-        Ok(())
     }
 
     fn validation_is_live(&mut self, ticket: ActionTicket) -> Result<bool, HostError> {
@@ -626,17 +472,6 @@ impl HostActor {
             self.retire(ticket.action_id, &pending);
         }
         Ok(live)
-    }
-
-    fn snapshot_claimed(&self) -> bool {
-        // Snapshot installation consumes a revocable engine authorization.
-        // Delivery is already decided: its FIFO claim serializes ledger writes,
-        // but must not stop unrelated voting, timers, or SEND completions.
-        self.durable_claim.is_some_and(|ticket| {
-            self.pending
-                .get(&ticket.action_id)
-                .is_some_and(|pending| matches!(pending.kind, PendingKind::SnapshotInstall { .. }))
-        })
     }
 
     fn completion_event_body(
@@ -684,10 +519,9 @@ impl HostActor {
                     class,
                     subject,
                     authorization_digest,
-                    permits_block_value,
                 },
                 ActionCompletion::ValidationAvailability { available, .. },
-            ) if *permits_block_value => Ok(EngineEventBody::ValidationAvailability {
+            ) => Ok(EngineEventBody::ValidationAvailability {
                 work_request_id: *work_request_id,
                 source_action_id: pending.action_id,
                 class: *class,
@@ -701,22 +535,14 @@ impl HostActor {
                     class,
                     subject,
                     authorization_digest,
-                    permits_block_value,
                 },
                 ActionCompletion::Validation { completion, .. },
             ) => {
                 let (outcome, block_value) = match completion {
-                    ValidationCompletion::Valid { block_value } => {
-                        if !permits_block_value && block_value.is_some() {
-                            return Err(HostError::CompletionMismatch(
-                                "proof verification cannot return a block value".into(),
-                            ));
-                        }
-                        (1, block_value)
-                    }
+                    ValidationCompletion::Valid { block_value } => (1, block_value),
                     ValidationCompletion::Invalid => (2, None),
                     ValidationCompletion::Unavailable => {
-                        if !permits_block_value || !self.engine.observes_validation_availability() {
+                        if !self.engine.observes_validation_availability() {
                             return Err(HostError::CompletionMismatch(
                                 "engine does not defer unavailable block validation".into(),
                             ));
@@ -776,61 +602,6 @@ impl HostActor {
                 timer_scope_borsh: timer_scope_borsh.clone(),
             }),
             (
-                PendingKind::SnapshotExport {
-                    work_request_id,
-                    requester,
-                    operation_id,
-                    request_digest,
-                },
-                ActionCompletion::SnapshotExport { completion, .. },
-            ) => {
-                let (outcome, snapshot_ref) = match completion {
-                    SnapshotExportCompletion::Ready { snapshot_ref } => {
-                        (SNAPSHOT_EXPORT_READY, Some(snapshot_ref))
-                    }
-                    SnapshotExportCompletion::SourceUnavailable => {
-                        (SNAPSHOT_EXPORT_SOURCE_UNAVAILABLE, None)
-                    }
-                    SnapshotExportCompletion::Overloaded => (SNAPSHOT_EXPORT_OVERLOADED, None),
-                };
-                Ok(EngineEventBody::SnapshotExported {
-                    work_request_id: *work_request_id,
-                    source_action_id: pending.action_id,
-                    requester: *requester,
-                    operation_id: *operation_id,
-                    request_digest: *request_digest,
-                    outcome,
-                    snapshot_ref,
-                })
-            }
-            (
-                PendingKind::SnapshotInstall {
-                    work_request_id,
-                    source,
-                    operation_id,
-                    request_digest,
-                    snapshot_ref,
-                    class,
-                    subject,
-                    authorization_digest,
-                },
-                ActionCompletion::SnapshotInstall { completion, .. },
-            ) => Ok(EngineEventBody::SnapshotInstalled {
-                work_request_id: *work_request_id,
-                source_action_id: pending.action_id,
-                source: *source,
-                operation_id: *operation_id,
-                request_digest: *request_digest,
-                snapshot_ref: snapshot_ref.clone(),
-                class: *class,
-                subject: subject.clone(),
-                authorization_digest: *authorization_digest,
-                outcome: match completion {
-                    SnapshotInstallCompletion::Valid => SNAPSHOT_INSTALL_VALID,
-                    SnapshotInstallCompletion::Invalid => SNAPSHOT_INSTALL_INVALID,
-                },
-            }),
-            (
                 PendingKind::Delivery {
                     authority_operation_id,
                 },
@@ -884,16 +655,18 @@ impl HostActor {
                 },
                 &mut |transition, active| {
                     let active = active.iter().cloned().collect();
-                    match reserve_admitted_transition(
-                        &self.config,
-                        &self.pending,
-                        &self.pending_sync,
-                        &self.attachment_budget,
-                        lanes,
-                        transition,
-                        &active,
-                        preserve_progress,
-                    ) {
+                    match Self::validate_transition(transition).and_then(|()| {
+                        reserve_admitted_transition(
+                            &self.config,
+                            &self.pending,
+                            &self.pending_sync,
+                            &self.attachment_budget,
+                            lanes,
+                            transition,
+                            &active,
+                            preserve_progress,
+                        )
+                    }) {
                         Ok(resources) => {
                             reservation = Some((resources, active));
                             true
@@ -921,7 +694,6 @@ impl HostActor {
         let ((permits, attachments), active) = reservation.ok_or_else(|| {
             HostError::InvalidTransition("engine bypassed transition admission".into())
         })?;
-        Self::validate_transition(&transition)?;
         self.publish_transition(transition, lanes, permits, attachments, active)?;
         self.engine_recovery_complete.store(
             self.engine.status().recovery_complete,
@@ -954,8 +726,21 @@ impl HostActor {
                 EngineActionIntent::Direct {
                     declared_object_refs,
                     body,
-                } => CanonicalActionPayload::validate_parts(declared_object_refs, body)
-                    .map_err(|error| HostError::InvalidTransition(error.to_string()))?,
+                } => {
+                    CanonicalActionPayload::validate_parts(declared_object_refs, body)
+                        .map_err(|error| HostError::InvalidTransition(error.to_string()))?;
+                    if matches!(
+                        body,
+                        CanonicalActionBody::LocalWork {
+                            work: LocalWorkBody::ExportSnapshot { .. }
+                                | LocalWorkBody::InstallSnapshot { .. },
+                        }
+                    ) {
+                        return Err(HostError::InvalidTransition(
+                            "execution snapshots are unsupported".into(),
+                        ));
+                    }
+                }
                 EngineActionIntent::DeliveryLogical { delivery } => delivery
                     .validate()
                     .map_err(|error| HostError::InvalidTransition(error.to_string()))?,
@@ -1169,29 +954,10 @@ impl HostActor {
                 }));
             }
             CanonicalActionBody::LocalWork { work } => {
-                let superseded: Option<fn(&PendingKind) -> bool> =
-                    if matches!(&work, LocalWorkBody::BuildProposal { .. }) {
-                        Some(|kind: &PendingKind| matches!(kind, PendingKind::Proposal { .. }))
-                    } else if matches!(&work, LocalWorkBody::InstallSnapshot { .. }) {
-                        Some(|kind: &PendingKind| {
-                            matches!(
-                                kind,
-                                PendingKind::Proposal { .. } | PendingKind::SnapshotInstall { .. }
-                            )
-                        })
-                    } else {
-                        None
-                    };
-                if let Some(is_superseded) = superseded {
-                    // A protocol may abandon an in-flight build after a view,
-                    // parent, or finalized-ledger transition and immediately
-                    // request its replacement. A snapshot installation also
-                    // supersedes older proposal and snapshot I/O. Delivery
-                    // retains FIFO ownership of the contiguous public cursor.
-                    // The old worker cannot be cancelled here, but exact host
-                    // correlation prevents it from committing after retirement.
+                if matches!(&work, LocalWorkBody::BuildProposal { .. }) {
+                    // Exact completion correlation prevents retired builds from committing.
                     for action_id in self.pending.iter().filter_map(|(action_id, pending)| {
-                        is_superseded(&pending.kind).then_some(*action_id)
+                        matches!(pending.kind, PendingKind::Proposal { .. }).then_some(*action_id)
                     }) {
                         if !retire.contains(&action_id) {
                             retire.push(action_id);
@@ -1200,7 +966,8 @@ impl HostActor {
                     for action_id in pending
                         .iter()
                         .filter_map(|pending| {
-                            is_superseded(&pending.kind).then_some(pending.action_id)
+                            matches!(pending.kind, PendingKind::Proposal { .. })
+                                .then_some(pending.action_id)
                         })
                         .collect::<Vec<_>>()
                     {
@@ -1217,7 +984,7 @@ impl HostActor {
                     0,
                 )
                 .map_err(|error| HostError::Identity(error.to_string()))?;
-                let kind = pending_local_work(work_request_id, &work);
+                let kind = pending_local_work(work_request_id, &work)?;
                 pending.push(PendingAction {
                     action_id,
                     lifecycle_generation: self.config.lifecycle_generation,

@@ -8,8 +8,6 @@ use std::{
     sync::Arc,
 };
 
-use borsh::{BorshDeserialize, BorshSerialize};
-
 /// Ordered map whose clone shares immutable tree nodes until a changed path is
 /// written. Consensus engines use it to preserve failed-turn rollback without
 /// copying every retained slot or view for each event.
@@ -377,13 +375,6 @@ impl<T> CandidateVec<T> {
         self.inner.get(index).map(Arc::as_ref)
     }
 
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut T>
-    where
-        T: Clone,
-    {
-        self.inner.get_mut(index).map(Arc::make_mut)
-    }
-
     pub fn insert(&mut self, index: usize, value: T) {
         self.inner.insert(index, Arc::new(value));
     }
@@ -413,20 +404,6 @@ impl<T> CandidateVec<T> {
         for index in removed.into_iter().rev() {
             self.inner.remove(index);
         }
-    }
-
-    /// Searches the ordered vector using a projected key.
-    ///
-    /// # Errors
-    ///
-    /// Returns the insertion index when no element has the requested key.
-    pub fn binary_search_by_key<B, F>(&self, key: &B, mut project: F) -> Result<usize, usize>
-    where
-        B: Ord,
-        F: FnMut(&T) -> B,
-    {
-        self.inner
-            .binary_search_by_key(key, |value| project(value.as_ref()))
     }
 }
 
@@ -485,13 +462,6 @@ impl<T> Index<usize> for CandidateVec<T> {
     }
 }
 
-impl<T: Clone> std::ops::IndexMut<usize> for CandidateVec<T> {
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        self.get_mut(index)
-            .expect("candidate vector index out of bounds")
-    }
-}
-
 impl<T> FromIterator<T> for CandidateVec<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         Self {
@@ -513,28 +483,6 @@ impl<T: PartialEq> PartialEq for CandidateVec<T> {
 }
 
 impl<T: Eq> Eq for CandidateVec<T> {}
-
-impl<T: BorshSerialize> BorshSerialize for CandidateVec<T> {
-    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        let len = u32::try_from(self.len()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "candidate vector exceeds the Borsh length domain",
-            )
-        })?;
-        len.serialize(writer)?;
-        for value in self {
-            value.serialize(writer)?;
-        }
-        Ok(())
-    }
-}
-
-impl<T: BorshDeserialize> BorshDeserialize for CandidateVec<T> {
-    fn deserialize_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
-        Vec::<T>::deserialize_reader(reader).map(|values| values.into_iter().collect())
-    }
-}
 
 /// Retains entries without materializing or cloning the values that remain.
 pub fn retain_candidate_map<K, V>(
@@ -625,7 +573,9 @@ mod tests {
         original_vec.push_back(vec![1_u8, 2]);
         let mut candidate_vec = original_vec.clone();
         assert!(original_vec.ptr_eq(&candidate_vec));
-        candidate_vec.get_mut(0).expect("candidate item").push(3);
+        let mut value = candidate_vec.remove(0);
+        value.push(3);
+        candidate_vec.insert(0, value);
         assert!(!original_vec.ptr_eq(&candidate_vec));
         assert_eq!(original_vec[0], [1, 2]);
         assert_eq!(candidate_vec[0], [1, 2, 3]);
@@ -764,35 +714,6 @@ mod tests {
 
         assert_eq!(clones.load(Ordering::Relaxed), 0);
         assert!(original.ptr_eq(&candidate));
-    }
-
-    #[test]
-    fn candidate_vector_binary_search_preserves_keys_and_shared_values() {
-        let clones = Arc::new(AtomicUsize::new(0));
-        for len in [0_u64, 1, 63, 64, 65, 257] {
-            let original = (0..len)
-                .map(|index| CloneCounted {
-                    clones: Arc::clone(&clones),
-                    value: index * 2 + 1,
-                })
-                .collect::<CandidateVec<_>>();
-            let candidate = original.clone();
-            for key in 0..=len * 2 {
-                let index = usize::try_from(key / 2).unwrap();
-                let expected = if key.is_multiple_of(2) {
-                    Err(index)
-                } else {
-                    Ok(index)
-                };
-                assert_eq!(
-                    candidate.binary_search_by_key(&key, |value| value.value),
-                    expected,
-                    "len={len}, key={key}"
-                );
-            }
-            assert!(original.ptr_eq(&candidate));
-        }
-        assert_eq!(clones.load(Ordering::Relaxed), 0);
     }
 
     #[test]

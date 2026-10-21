@@ -490,28 +490,6 @@ fn deepest_split_and_insertion_history_match_the_frozen_oracle() {
 }
 
 #[test]
-#[ignore = "manual state-update timing probe"]
-fn profile_ordered_updates() {
-    let initial = (0_u64..2_000)
-        .map(|index| {
-            let address = Address32(crypto::hash_borsh("STATE_PROBE", &index).unwrap().0);
-            (address, state(10, 0))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let parent = StateSnapshot::new(initial.iter().map(|(a, s)| (*a, *s))).unwrap();
-    let updates = initial.keys().map(|a| (*a, state(11, 1))).collect();
-    let mut elapsed = Vec::new();
-    for _ in 0..11 {
-        let start = std::time::Instant::now();
-        let next = parent.apply_ordered(&updates).unwrap();
-        std::hint::black_box(next.root());
-        elapsed.push(start.elapsed());
-    }
-    elapsed.sort_unstable();
-    eprintln!("2,000 account updates: median={:?}", elapsed[5]);
-}
-
-#[test]
 fn mixed_batch_updates_preserve_old_versions_and_explicit_accounts() {
     let directory = tempfile::tempdir().unwrap();
     for disk in [false, true] {

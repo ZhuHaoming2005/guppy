@@ -8,9 +8,8 @@ use std::{
 
 use consensus_api::{
     ConsensusEngine, EngineActionIntent, EngineError, EngineEvent, EngineEventBody,
-    EngineRuntimeContext, EngineStatus, EngineTransition, SNAPSHOT_EXPORT_OVERLOADED,
-    SNAPSHOT_EXPORT_READY, SNAPSHOT_EXPORT_SOURCE_UNAVAILABLE, SNAPSHOT_INSTALL_INVALID,
-    SNAPSHOT_INSTALL_VALID, SharedContentAttachment, WorkAuthorization,
+    EngineRuntimeContext, EngineStatus, EngineTransition, SharedContentAttachment,
+    WorkAuthorization,
 };
 use crypto::{authority_operation_id, hash_borsh, timer_token, work_request_id};
 use thiserror::Error;
@@ -31,9 +30,8 @@ use types::{
 use crate::{
     ActionCompletion, ActionContext, ActionLanes, ActionTicket, AttachmentByteBudget,
     AttachmentByteReservation, DataSource, DeliveryTask, HostConfig, LaneCapacities, LaneSenders,
-    LocalWorkTask, ProposalCompletion, RunMode, SendPeerTask, SnapshotExportCompletion,
-    SnapshotInstallCompletion, SyncTask, TimerTask, ValidationCompletion,
-    shared_attachment_byte_bound,
+    LocalWorkTask, ProposalCompletion, RunMode, SendPeerTask, SyncTask, TimerTask,
+    ValidationCompletion, shared_attachment_byte_bound,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,15 +432,13 @@ impl HostHandle {
 
     /// Claims one exact durable action while its host-side commit is in flight.
     ///
-    /// Snapshot claims first check completion output capacity, then freeze
-    /// other engine turns to preserve their revocable authorization. Delivery
-    /// claims order ledger writes and lifecycle changes but let unrelated votes,
-    /// timers and completions progress. Stale tickets are reported without claiming.
+    /// Delivery claims order ledger writes and lifecycle changes while unrelated
+    /// votes, timers and completions progress. Stale tickets do not claim the gate.
     ///
     /// # Errors
     ///
-    /// Returns backpressure while earlier durable work or completion output
-    /// must drain, or [`HostError::MailboxClosed`] after shutdown/fail-stop.
+    /// Returns backpressure while earlier durable work must drain, or
+    /// [`HostError::MailboxClosed`] after shutdown/fail-stop.
     pub async fn claim_durable_action(
         &self,
         ticket: ActionTicket,
@@ -786,14 +782,15 @@ fn completion_name(completion: &ActionCompletion) -> &'static str {
         ActionCompletion::Validation { .. } => "VALIDATION",
         ActionCompletion::Sync { .. } => "SYNC",
         ActionCompletion::TimerFired { .. } => "TIMER",
-        ActionCompletion::SnapshotExport { .. } => "SNAPSHOT_EXPORT",
-        ActionCompletion::SnapshotInstall { .. } => "SNAPSHOT_INSTALL",
         ActionCompletion::DeliveryFinalized { .. } => "DELIVERY",
     }
 }
 
-fn pending_local_work(work_request_id: WorkRequestId, work: &LocalWorkBody) -> PendingKind {
-    match work {
+fn pending_local_work(
+    work_request_id: WorkRequestId,
+    work: &LocalWorkBody,
+) -> Result<PendingKind, HostError> {
+    Ok(match work {
         LocalWorkBody::BuildProposal {
             parent_block_id, ..
         } => PendingKind::Proposal {
@@ -810,39 +807,13 @@ fn pending_local_work(work_request_id: WorkRequestId, work: &LocalWorkBody) -> P
             class: *class,
             subject: subject.clone(),
             authorization_digest: *authorization_digest,
-            permits_block_value: true,
         },
-        LocalWorkBody::ExportSnapshot {
-            requester,
-            operation_id,
-            request_digest,
-            ..
-        } => PendingKind::SnapshotExport {
-            work_request_id,
-            requester: *requester,
-            operation_id: *operation_id,
-            request_digest: *request_digest,
-        },
-        LocalWorkBody::InstallSnapshot {
-            source,
-            operation_id,
-            request_digest,
-            snapshot_ref,
-            class,
-            subject,
-            authorization_digest,
-            ..
-        } => PendingKind::SnapshotInstall {
-            work_request_id,
-            source: *source,
-            operation_id: *operation_id,
-            request_digest: *request_digest,
-            snapshot_ref: snapshot_ref.clone(),
-            class: *class,
-            subject: subject.clone(),
-            authorization_digest: *authorization_digest,
-        },
-    }
+        LocalWorkBody::ExportSnapshot { .. } | LocalWorkBody::InstallSnapshot { .. } => {
+            return Err(HostError::InvalidTransition(
+                "execution snapshots are unsupported".into(),
+            ));
+        }
+    })
 }
 
 fn require_active_timer(
@@ -896,7 +867,6 @@ enum PendingKind {
         class: WorkClass,
         subject: WorkSubject,
         authorization_digest: Hash32,
-        permits_block_value: bool,
     },
     Sync {
         work_request_id: WorkRequestId,
@@ -909,22 +879,6 @@ enum PendingKind {
         timer_token: TimerToken,
         timer_kind: u16,
         timer_scope_borsh: Vec<u8>,
-    },
-    SnapshotExport {
-        work_request_id: WorkRequestId,
-        requester: NodeId,
-        operation_id: Hash32,
-        request_digest: Hash32,
-    },
-    SnapshotInstall {
-        work_request_id: WorkRequestId,
-        source: NodeId,
-        operation_id: Hash32,
-        request_digest: Hash32,
-        snapshot_ref: ActionObjectRef,
-        class: WorkClass,
-        subject: WorkSubject,
-        authorization_digest: Hash32,
     },
     Delivery {
         authority_operation_id: AuthorityOperationId,
@@ -943,8 +897,6 @@ impl PendingKind {
             Self::Validation { .. } => "VALIDATION",
             Self::Sync { .. } => "SYNC",
             Self::Timer { .. } => "TIMER",
-            Self::SnapshotExport { .. } => "SNAPSHOT_EXPORT",
-            Self::SnapshotInstall { .. } => "SNAPSHOT_INSTALL",
             Self::Delivery { .. } => "DELIVERY",
         }
     }
@@ -1015,9 +967,7 @@ fn projected_pending_count(
 ) -> usize {
     let mut added = 0;
     let mut proposals = 0;
-    let mut snapshots = 0;
     let mut replace_proposals = false;
-    let mut replace_snapshots = false;
     let mut retired_timers = BTreeSet::new();
     for intent in intents {
         match intent {
@@ -1041,21 +991,15 @@ fn projected_pending_count(
                 TimerOperation::Schedule { .. } => added += 1,
             },
             EngineActionIntent::Direct {
-                body: CanonicalActionBody::LocalWork { work },
+                body:
+                    CanonicalActionBody::LocalWork {
+                        work: LocalWorkBody::BuildProposal { .. },
+                    },
                 ..
-            } => match work {
-                LocalWorkBody::BuildProposal { .. } => {
-                    replace_proposals = true;
-                    proposals = 1;
-                }
-                LocalWorkBody::InstallSnapshot { .. } => {
-                    replace_proposals = true;
-                    replace_snapshots = true;
-                    proposals = 0;
-                    snapshots = 1;
-                }
-                _ => added += 1,
-            },
+            } => {
+                replace_proposals = true;
+                proposals = 1;
+            }
             _ => added += 1,
         }
     }
@@ -1068,14 +1012,13 @@ fn projected_pending_count(
             .get(id)
             .is_some_and(|action| matches!(action.kind, PendingKind::Timer { .. }))
     }));
-    if replace_proposals || replace_snapshots {
+    if replace_proposals {
         retiring.extend(pending.values().filter_map(|action| match action.kind {
-            PendingKind::Proposal { .. } if replace_proposals => Some(action.action_id),
-            PendingKind::SnapshotInstall { .. } if replace_snapshots => Some(action.action_id),
+            PendingKind::Proposal { .. } => Some(action.action_id),
             _ => None,
         }));
     }
-    pending.len() - retiring.len() + added + proposals + snapshots
+    pending.len() - retiring.len() + added + proposals
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

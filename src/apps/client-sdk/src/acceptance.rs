@@ -111,11 +111,6 @@ impl TrustedReceiptPolicy {
         Self::from_semantics(trust, mode, semantics)
     }
 
-    #[must_use]
-    pub const fn trust(&self) -> &TrustedGenesis {
-        &self.trust
-    }
-
     /// Validates canonical evidence/receipt ordering, ignores individually
     /// invalid Byzantine receipts, and evaluates the configured signer
     /// threshold without trusting a server-provided committee.

@@ -146,8 +146,7 @@ impl Authentication {
             self.verifications
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.keys
-                .authenticate_share(index, digest.as_bytes(), signature)
-                .map(|_| ())
+                .verify_share(index, digest.as_bytes(), signature)
                 .map_err(bad)
         })
     }

@@ -545,13 +545,14 @@ pub struct ReassembledSync {
 fn manifest_kind(kind: ActionObjectKind) -> Result<SyncManifestObjectKind> {
     Ok(match kind {
         ActionObjectKind::RegularBlock => SyncManifestObjectKind::Block,
-        ActionObjectKind::ExecutionSnapshot => SyncManifestObjectKind::ExecutionSnapshot,
         ActionObjectKind::ProtocolObject => SyncManifestObjectKind::ProtocolObject,
         ActionObjectKind::DecisionEvidence
         | ActionObjectKind::FinalityEvidence
         | ActionObjectKind::DeliveryBatchCore
-        | ActionObjectKind::DeliveryBatchEvidence
-        | ActionObjectKind::ExecutionSnapshotPage => SyncManifestObjectKind::ContentObject,
+        | ActionObjectKind::DeliveryBatchEvidence => SyncManifestObjectKind::ContentObject,
+        ActionObjectKind::ExecutionSnapshot | ActionObjectKind::ExecutionSnapshotPage => {
+            bail!("execution snapshots are unsupported")
+        }
         ActionObjectKind::GenesisBlock => bail!("genesis block is not a sync manifest object"),
     })
 }
@@ -569,11 +570,7 @@ fn object_ref(
             ActionObjectKind::RegularBlock
         }
         SyncObjectSelector::ExecutionSnapshot { .. } => {
-            ensure!(
-                entry.object_kind == SyncManifestObjectKind::ExecutionSnapshot,
-                "non-snapshot entry"
-            );
-            ActionObjectKind::ExecutionSnapshot
+            bail!("execution snapshots are unsupported")
         }
         SyncObjectSelector::ProtocolObject { .. } => {
             ensure!(
@@ -590,14 +587,7 @@ fn object_ref(
                 entry.object_kind == SyncManifestObjectKind::ContentObject,
                 "non-content entry"
             );
-            match content_object_kind {
-                3 => ActionObjectKind::DecisionEvidence,
-                4 => ActionObjectKind::FinalityEvidence,
-                7 => ActionObjectKind::DeliveryBatchCore,
-                8 => ActionObjectKind::DeliveryBatchEvidence,
-                9 => ActionObjectKind::ExecutionSnapshotPage,
-                _ => bail!("unsupported content sync kind"),
-            }
+            content_action_kind(*content_object_kind)?
         }
     };
     Ok(ActionObjectRef {
@@ -633,13 +623,7 @@ fn validate_manifest_shape(manifest: &SyncManifestCore) -> Result<()> {
             "BLOCK_ANCESTRY manifest projection mismatch"
         ),
         SyncObjectSelector::ExecutionSnapshot { .. } => {
-            let [entry] = manifest.entries.as_slice() else {
-                bail!("SNAPSHOT manifest cardinality")
-            };
-            ensure!(
-                entry.object_kind == SyncManifestObjectKind::ExecutionSnapshot,
-                "snapshot manifest kind"
-            );
+            bail!("execution snapshots are unsupported")
         }
         SyncObjectSelector::ProtocolObject { object_id, .. } => {
             let [entry] = manifest.entries.as_slice() else {
@@ -651,7 +635,11 @@ fn validate_manifest_shape(manifest: &SyncManifestCore) -> Result<()> {
                 "protocol manifest projection mismatch"
             );
         }
-        SyncObjectSelector::ContentObject { object_id, .. } => {
+        SyncObjectSelector::ContentObject {
+            object_id,
+            content_object_kind,
+        } => {
+            content_action_kind(*content_object_kind)?;
             let [entry] = manifest.entries.as_slice() else {
                 bail!("CONTENT manifest cardinality")
             };
@@ -670,7 +658,7 @@ enum ProjectionTrust {
     // Runtime-owned source objects need only framing/selector correlation.
     LocalSource,
     // Peer protocol/content objects enter a cache directly and are therefore
-    // checked here. Blocks and snapshots are checked once by runtime import.
+    // checked here. Blocks are checked once by runtime import.
     UntrustedRemote,
 }
 
@@ -705,13 +693,7 @@ fn validate_projection(
             "BLOCK_ANCESTRY response projection mismatch"
         ),
         SyncObjectSelector::ExecutionSnapshot { .. } => {
-            let [object] = objects else {
-                bail!("SNAPSHOT response cardinality")
-            };
-            ensure!(
-                object.object_ref.object_kind == ActionObjectKind::ExecutionSnapshot,
-                "snapshot object kind"
-            );
+            bail!("execution snapshots are unsupported")
         }
         SyncObjectSelector::ProtocolObject { object_id, .. } => {
             let [object] = objects else {
@@ -776,9 +758,6 @@ fn content_object_id(kind: u8, bytes: &[u8]) -> Result<Hash32> {
             bytes,
             bytes.len(),
         )?)?,
-        9 => crypto::execution_snapshot_page_id(&types::strict_decode::<
-            types::ExecutionSnapshotPage,
-        >(bytes, bytes.len())?)?,
         _ => bail!("unsupported content sync kind"),
     })
 }
@@ -789,7 +768,6 @@ fn content_action_kind(kind: u8) -> Result<ActionObjectKind> {
         4 => ActionObjectKind::FinalityEvidence,
         7 => ActionObjectKind::DeliveryBatchCore,
         8 => ActionObjectKind::DeliveryBatchEvidence,
-        9 => ActionObjectKind::ExecutionSnapshotPage,
         _ => bail!("unsupported content sync kind"),
     })
 }
@@ -811,7 +789,7 @@ fn expected_chunk_len(entry: &SyncObjectManifestEntry, chunk_index: u32) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use crypto::{Ed25519KeyPair, block_id, validate_full_block};
+    use crypto::{Ed25519KeyPair, block_id};
     use types::{
         Address32, Amount, BlockBody, BlockHeader, BlockId, ChainId, FullBlock, NodeId, Nonce,
         ProtocolId, UnsignedTransfer, WorkClass, WorkSubject,
@@ -879,7 +857,7 @@ mod tests {
                 .expect("block body length"),
         };
         let full_block = FullBlock { header, body };
-        let block_id = validate_full_block(&full_block).expect("valid test block");
+        let block_id = block_id(&full_block.header).expect("test block ID");
         let canonical_bytes = types::strict_encode(&full_block).expect("canonical block");
         (
             block_id,
@@ -911,41 +889,72 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_page_uses_generic_content_sync_and_checks_its_id() {
+    fn snapshots_and_pages_are_rejected_before_reassembly_reserves_bytes() {
         let limits = limits();
-        let page = types::ExecutionSnapshotPage {
-            next_page: None,
-            accounts: vec![types::StateSnapshotAccount {
-                address: types::Address32([1; 32]),
-                balance: types::Balance(2),
-                next_nonce: types::Nonce(3),
-            }],
-        };
-        let id = crypto::execution_snapshot_page_id(&page).unwrap();
-        let request = request(SyncObjectSelector::ContentObject {
-            content_object_kind: 9,
-            object_id: id,
-        });
-        let object = AvailableObject {
-            object_ref: ActionObjectRef {
-                object_kind: ActionObjectKind::ExecutionSnapshotPage,
-                object_id: id,
-            },
-            canonical_bytes: types::strict_encode(&page).unwrap(),
-        };
-        let plan = SyncResponsePlan::new(&request, vec![object.clone()], &limits).unwrap();
-        let response = complete_reassembler(&plan, &limits)
-            .finish(&request)
-            .unwrap();
-        assert_eq!(response.objects, vec![object.clone()]);
-        let mut wrong = object;
-        *wrong.canonical_bytes.last_mut().unwrap() ^= 1;
-        let wrong = SyncResponsePlan::new(&request, vec![wrong], &limits).unwrap();
-        assert!(
-            complete_reassembler(&wrong, &limits)
-                .finish(&request)
-                .is_err()
-        );
+        let id = Hash32([0x61; 32]);
+        for (selector, object_kind, manifest_kind) in [
+            (
+                SyncObjectSelector::ExecutionSnapshot {
+                    anchor_block_id: BlockId([0x62; 32]),
+                    height: 1,
+                    state_root: Hash32([0x63; 32]),
+                },
+                ActionObjectKind::ExecutionSnapshot,
+                SyncManifestObjectKind::ExecutionSnapshot,
+            ),
+            (
+                SyncObjectSelector::ContentObject {
+                    content_object_kind: 9,
+                    object_id: id,
+                },
+                ActionObjectKind::ExecutionSnapshotPage,
+                SyncManifestObjectKind::ContentObject,
+            ),
+        ] {
+            let request = request(selector);
+            request.validate().unwrap();
+            let expected_error = match object_kind {
+                ActionObjectKind::ExecutionSnapshot => "execution snapshots are unsupported",
+                _ => "unsupported content sync kind",
+            };
+            let bytes = vec![1];
+            let object = AvailableObject {
+                object_ref: ActionObjectRef {
+                    object_kind,
+                    object_id: id,
+                },
+                canonical_bytes: bytes.clone(),
+            };
+            assert_eq!(
+                SyncResponsePlan::new(&request, vec![object], &limits)
+                    .err()
+                    .expect("unsupported outbound snapshot")
+                    .to_string(),
+                expected_error
+            );
+            let manifest = SyncManifestCore {
+                scope: request.scope,
+                selector: request.selector,
+                entries: vec![SyncObjectManifestEntry {
+                    ordinal: 0,
+                    object_kind: manifest_kind,
+                    object_id: id,
+                    total_bytes: 1,
+                    chunk_size: 1,
+                    chunk_count: 1,
+                    full_hash: sync_object_hash(&bytes).unwrap(),
+                }],
+            };
+            let budget = Arc::new(SyncByteBudget::new(limits.max_sync_session_bytes).unwrap());
+            assert_eq!(
+                SyncReassembler::try_new(manifest, &limits, &budget, NodeId(2))
+                    .err()
+                    .expect("unsupported inbound snapshot")
+                    .to_string(),
+                expected_error
+            );
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
     }
 
     #[test]

@@ -127,13 +127,6 @@ impl HandshakeParty {
         self.remote_node_id
     }
 
-    /// Returns the adapter-verified remote leaf fingerprint required by this
-    /// signed handshake party.
-    #[must_use]
-    pub const fn expected_remote_tls_leaf_sha256(&self) -> Hash32 {
-        self.expected_remote_tls_leaf_sha256
-    }
-
     /// Constructs the dialer's signed hello.
     ///
     /// # Errors

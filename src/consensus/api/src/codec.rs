@@ -1,7 +1,7 @@
 use thiserror::Error;
 use types::{ActionObjectRef, Hash32, NodeId, ProtocolMessageCore, Validate, ValidationError};
 
-use crate::{NativeProofDescriptor, PayloadDescriptor, StableDelta, StableStateEntry};
+use crate::{NativeProofDescriptor, PayloadDescriptor};
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CodecError {
@@ -19,8 +19,6 @@ pub enum CodecError {
     Validation(#[from] ValidationError),
     #[error("decoded bytes do not re-encode byte-for-byte")]
     NonCanonical,
-    #[error("object references are not strictly sorted and unique")]
-    NonCanonicalObjectRefs,
 }
 
 /// Selects optional host block transfer without changing protocol payloads.
@@ -265,41 +263,6 @@ pub trait ProtocolCodec: Send + Sync {
         core: &ProtocolMessageCore,
         canonical_payload: &[u8],
     ) -> Result<(), CodecError>;
-}
-
-/// Optional codec for an engine's protocol-private restart projection.
-///
-/// This surface is separate from [`ProtocolCodec`] so isolated read-only
-/// verifier builds can omit restart-state parsing and engine projection code.
-pub trait RestartStateCodec: Send + Sync {
-    /// Validates one protocol-private stable-state key/value entry.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError`] for an unknown key, malformed value, or failed
-    /// key/value projection.
-    fn validate_stable_state_entry(&self, entry: &StableStateEntry) -> Result<(), CodecError>;
-
-    /// Public block bodies needed by one private restart record. The host
-    /// retains these bodies and their unfinalized ancestors with the record;
-    /// it never interprets protocol-private keys or values.
-    ///
-    /// # Errors
-    /// Returns the same validation errors as the stable-entry validator.
-    fn stable_state_block_refs(
-        &self,
-        entry: &StableStateEntry,
-    ) -> Result<Vec<types::BlockId>, CodecError> {
-        self.validate_stable_state_entry(entry)?;
-        Ok(Vec::new())
-    }
-
-    /// Validates a complete protocol-private stable-state delta.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError`] when the common delta or protocol state is invalid.
-    fn validate_stable_delta(&self, delta: &StableDelta) -> Result<(), CodecError>;
 }
 
 /// Generic path for codecs and message kinds without a fused parser.

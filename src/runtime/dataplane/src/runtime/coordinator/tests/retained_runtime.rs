@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime::work::local_work_loop;
 use consensus_api::{EngineActionIntent, StableDelta};
-use execution::build_block_from_verified_allowing_empty;
+use execution::build_block_from_verified_with_pool;
 use types::{CanonicalActionBody, LocalWorkBody, WorkClass, WorkSubject};
 
 #[derive(Clone, Default)]
@@ -227,12 +227,13 @@ fn empty_chain(genesis: &GenesisContext, count: usize) -> Vec<ExecutedBlock> {
     };
     (0..count)
         .map(|_| {
-            let block = build_block_from_verified_allowing_empty(
+            let block = build_block_from_verified_with_pool(
                 execution_config(genesis, genesis_hash),
                 &parent,
                 Vec::<Arc<VerifiedTransaction>>::new(),
-                1,
-                genesis.genesis.consensus_critical_limits.max_block_bytes,
+                (1, genesis.genesis.consensus_critical_limits.max_block_bytes),
+                true,
+                &execution::ExecutionPool::global(),
             )
             .unwrap();
             parent = ParentState {
@@ -541,12 +542,13 @@ async fn confirmed_history_remains_replayable_without_changing_the_ledger() {
                 state: previous.post_state().clone(),
             };
             chain.push(
-                build_block_from_verified_allowing_empty(
+                build_block_from_verified_with_pool(
                     execution_config(&genesis, genesis_hash),
                     &parent,
                     [],
-                    1,
-                    1_000_000,
+                    (1, 1_000_000),
+                    true,
+                    &execution::ExecutionPool::global(),
                 )
                 .unwrap(),
             );
@@ -1922,7 +1924,7 @@ fn unsupported_private_projection_cannot_initialize_a_ledger() {
     assert!(error.to_string().contains("unsupported"));
     let store = Store::open(StoreMode::default_at(&path)).unwrap();
     assert_eq!(store.load_finalized_cursor().unwrap(), None);
-    assert_eq!(store.load_accounts().unwrap(), []);
+    assert_eq!(store.load_account_page(None, 2048).unwrap(), []);
     let connection = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(
         connection

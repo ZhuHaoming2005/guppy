@@ -627,8 +627,6 @@ pub enum EngineError {
         /// require exact equality with this summary.
         claimed_summary: Box<crate::ProtocolSafetyEvidenceSummary>,
     },
-    #[error("protocol state is unsupported")]
-    UnsupportedState,
     #[error("canonical encoding failed: {0}")]
     Encoding(String),
     #[error("arithmetic overflow: {0}")]

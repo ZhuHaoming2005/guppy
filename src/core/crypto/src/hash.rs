@@ -9,10 +9,9 @@ use types::{
     DeliveryId, Ed25519PublicKey, Epoch, ExecutionResultCore, FinalityEvidenceBundle,
     FinalityEvidenceId, FinalityReferenceCore, GenesisBlockCore, GenesisCore, HandshakeCore,
     HandshakeStep, Hash32, MessageId, NativeProofDescriptor, NodeId, PayloadDescriptor, ProtocolId,
-    ProtocolMessageCore, ProtocolObjectId, ReceiptMatchCore, RecoverySessionId, SessionId,
-    SignedTransfer, SnapshotId, SyncManifestCore, SyncObjectSelector, SyncRequestId, SyncSessionId,
-    TimerToken, TxId, UnsignedTransfer, Validate, ValidationError, VerifiedDecisionCore, WorkClass,
-    WorkRequestId, WorkSubject,
+    ProtocolMessageCore, ProtocolObjectId, ReceiptMatchCore, SessionId, SignedTransfer, SnapshotId,
+    SyncManifestCore, SyncObjectSelector, SyncRequestId, SyncSessionId, TimerToken, TxId,
+    UnsignedTransfer, Validate, ValidationError, VerifiedDecisionCore, WorkRequestId,
 };
 
 pub const HASH_PREFIX: &[u8; 6] = b"GUPPY\0";
@@ -362,14 +361,6 @@ pub fn execution_snapshot_manifest_id(
     ))
 }
 
-/// Commits one ordered account range and its exact successor page.
-pub fn execution_snapshot_page_id(
-    page: &types::ExecutionSnapshotPage,
-) -> Result<Hash32, CryptoError> {
-    page.validate()?;
-    hash_borsh("sync/execution-page", page)
-}
-
 pub fn protocol_object_id(
     protocol_id: ProtocolId,
     epoch: Epoch,
@@ -459,27 +450,6 @@ pub fn p2p_session_id(
     ))
 }
 
-pub fn recovery_session_id(
-    node_id: NodeId,
-    boot_id: BootId,
-    lifecycle_generation: u64,
-    recovery_counter: u64,
-) -> Result<RecoverySessionId, CryptoError> {
-    if boot_id.is_zero() || recovery_counter == 0 {
-        return Err(ValidationError::Zero {
-            field: "recovery BootId/counter",
-        }
-        .into());
-    }
-    Ok(RecoverySessionId(
-        hash_borsh(
-            "recovery/session",
-            &(node_id, boot_id, lifecycle_generation, recovery_counter),
-        )?
-        .0,
-    ))
-}
-
 pub fn authority_operation_id(
     node_id: NodeId,
     boot_id: BootId,
@@ -565,33 +535,5 @@ fn ephemeral_action_token(
     hash_borsh(
         domain,
         &(node_id, boot_id, lifecycle_generation, action_id, attempt),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn authorization_digest(
-    protocol_id: ProtocolId,
-    epoch: Epoch,
-    class: WorkClass,
-    target: &WorkSubject,
-    canonical_private_authorization_bytes: &[u8],
-) -> Result<Hash32, CryptoError> {
-    target.validate()?;
-    if protocol_id.0 == 0 || canonical_private_authorization_bytes.is_empty() {
-        return Err(ValidationError::Invalid {
-            field: "authorization digest input",
-            reason: "protocol ID and private bytes are required",
-        }
-        .into());
-    }
-    hash_borsh(
-        "protocol/authorization",
-        &(
-            protocol_id,
-            epoch,
-            class,
-            target,
-            canonical_private_authorization_bytes,
-        ),
     )
 }

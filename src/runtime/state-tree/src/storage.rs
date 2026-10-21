@@ -302,8 +302,9 @@ impl StateStorage {
     }
 
     /// Returns the number of cached decoded nodes for resource verification.
+    #[cfg(test)]
     #[must_use]
-    pub fn cached_nodes(&self) -> usize {
+    pub(super) fn cached_nodes(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

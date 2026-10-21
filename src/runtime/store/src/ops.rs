@@ -1,18 +1,20 @@
 use super::{
     Address32, BLOCK_ANCESTRY_QUERY, BTreeSet, BlockId, Connection, Duration, FinalityRecord,
-    FinalizedBatch, FinalizedCursor, Hash32, Head, InitialState, MAX_SQL_PARAMETERS,
-    OptionalExtension, PreparedFinalizedBatch, RECENT_CHAIN_BLOCK_BYTES, RECENT_CHAIN_PAGE_SIZE,
-    RecentChainBlock, RecentChainPage, SCHEMA, Store, StoreDomain, StoreError, StoreMode,
-    StoredAccount, StoredBlock, StoredFinalizedBlock, StoredFinalizedTransaction,
-    StoredTransaction, TransactionBehavior, TxId, configure_connection, decode_account,
-    decode_account_row, decode_block, decode_block_ancestry_row, decode_finality_record,
-    decode_recent_chain_row, ensure_account_order, fixed_bytes, insert_finalized_blocks,
-    insert_transaction_index, nonnegative_u32, nonnegative_u64, params, params_from_iter,
-    project_recent_chain_block, query_finalized_cursor, query_head, raw_block_row,
+    FinalizedBatch, FinalizedCursor, Hash32, InitialState, MAX_SQL_PARAMETERS, OptionalExtension,
+    PreparedFinalizedBatch, RECENT_CHAIN_BLOCK_BYTES, RECENT_CHAIN_PAGE_SIZE, RecentChainBlock,
+    RecentChainPage, SCHEMA, Store, StoreDomain, StoreError, StoreMode, StoredAccount, StoredBlock,
+    StoredFinalizedBlock, StoredFinalizedTransaction, StoredTransaction, TransactionBehavior, TxId,
+    configure_connection, decode_account, decode_account_row, decode_block_ancestry_row,
+    decode_finality_record, decode_recent_chain_row, ensure_account_order, fixed_bytes,
+    insert_finalized_blocks, insert_transaction_index, nonnegative_u32, nonnegative_u64, params,
+    params_from_iter, project_recent_chain_block, query_finalized_cursor, query_head,
     recent_chain_block_charge, sql_i64, upsert_accounts, upsert_prepared_accounts,
     validate_block_chain, validate_finalized_transaction_projection,
     validate_inline_finality_record, validate_stored_block_projection,
 };
+
+#[cfg(test)]
+use super::{decode_block, raw_block_row};
 
 pub(super) fn account_page_query(after: Option<Address32>) -> &'static str {
     if after.is_some() {
@@ -321,36 +323,12 @@ impl Store {
             .transpose()
     }
 
-    /// Loads the current finalized cursor.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] when the row cannot be decoded.
-    pub fn load_head(&self) -> Result<Option<Head>, StoreError> {
-        query_head(&self.connection)
-    }
-
     /// Loads the current finalized head, ledger revision, and delivery slot.
     ///
     /// # Errors
     /// Returns [`StoreError`] when the singleton row cannot be decoded.
     pub fn load_finalized_cursor(&self) -> Result<Option<FinalizedCursor>, StoreError> {
         query_finalized_cursor(&self.connection)
-    }
-
-    /// Loads every account ordered by address.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] when a row cannot be decoded.
-    pub fn load_accounts(&self) -> Result<Vec<StoredAccount>, StoreError> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT address, balance, next_nonce, updated_height FROM accounts ORDER BY address",
-        )?;
-        let mut rows = statement.query([])?;
-        let mut accounts = Vec::new();
-        while let Some(row) = rows.next()? {
-            accounts.push(decode_account_row(row)?);
-        }
-        Ok(accounts)
     }
 
     /// Reads a bounded address-ordered page for state reconstruction.
@@ -406,7 +384,8 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] when the row or canonical block bytes cannot be decoded, or a
     /// covering finality record does not resolve exactly one hop to its named inline record.
-    pub fn load_block(&self, block_id: BlockId) -> Result<Option<StoredBlock>, StoreError> {
+    #[cfg(test)]
+    pub(super) fn load_block(&self, block_id: BlockId) -> Result<Option<StoredBlock>, StoreError> {
         let raw = self
             .connection
             .query_row(

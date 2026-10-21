@@ -45,12 +45,6 @@ impl core::fmt::Debug for StartupIgnore {
 }
 
 impl StartupIgnore {
-    /// Creates disabled normal-operation state.
-    #[must_use]
-    pub const fn disabled() -> Self {
-        Self { inner: None }
-    }
-
     /// Creates shared Debug one-shot state with a canonical transaction-ID
     /// resolver owned by node composition.
     ///

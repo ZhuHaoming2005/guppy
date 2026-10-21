@@ -19,7 +19,6 @@ const REGISTRATIONS: &[ProtocolRegistration] = &[
 ];
 
 static COMPILED_ENGINE_PROTOCOL_IDS: OnceLock<Vec<u16>> = OnceLock::new();
-static COMPILED_VERIFIER_PROTOCOL_IDS: OnceLock<Vec<u16>> = OnceLock::new();
 
 /// Registered, compiled protocol surfaces in catalog order.
 #[must_use]
@@ -57,28 +56,6 @@ pub fn compiled_engine_protocol_ids() -> &'static [u16] {
             .map(|registration| registration.semantics.protocol_id.0)
             .collect()
     })
-}
-
-/// Returns protocol IDs whose engine-free verification code is physically linked.
-#[must_use]
-pub fn compiled_verifier_protocol_ids() -> &'static [u16] {
-    COMPILED_VERIFIER_PROTOCOL_IDS.get_or_init(|| {
-        REGISTRATIONS
-            .iter()
-            .map(|registration| registration.semantics.protocol_id.0)
-            .collect()
-    })
-}
-
-/// Returns the frozen capability manifest exported by one compiled verifier.
-///
-/// # Errors
-///
-/// Returns [`RegistryError::VerifierNotCompiled`] when the protocol is absent.
-pub fn protocol_manifest_json(protocol_id: u16) -> Result<&'static str, RegistryError> {
-    registration(protocol_id)
-        .map(|entry| entry.manifest_json)
-        .ok_or(RegistryError::VerifierNotCompiled { protocol_id })
 }
 
 fn registration(protocol_id: u16) -> Option<&'static ProtocolRegistration> {
@@ -260,44 +237,6 @@ mod tests {
     }
 
     #[test]
-    fn engine_and_verifier_sets_are_derived_from_registrations() {
-        let expected_engines = REGISTRATIONS
-            .iter()
-            .filter(|entry| entry.create_factory.is_some())
-            .map(|entry| entry.semantics.protocol_id.0)
-            .collect::<Vec<_>>();
-        let expected_verifiers = REGISTRATIONS
-            .iter()
-            .map(|entry| entry.semantics.protocol_id.0)
-            .collect::<Vec<_>>();
-        let engines = compiled_engine_protocol_ids();
-        let verifiers = compiled_verifier_protocol_ids();
-        assert_eq!(engines, expected_engines);
-        assert_eq!(verifiers, expected_verifiers);
-        assert!(engines.iter().all(|id| verifiers.contains(id)));
-
-        for &protocol_id in verifiers {
-            if expected_engines.contains(&protocol_id) {
-                assert!(require_engine_compiled(protocol_id).is_ok());
-            } else {
-                let error = require_engine_compiled(protocol_id).unwrap_err();
-                assert!(matches!(
-                    &error,
-                    RegistryError::EngineNotCompiled {
-                        protocol_id: missing
-                    } if *missing == protocol_id
-                ));
-                assert_eq!(
-                    error.to_string(),
-                    format!("PROTOCOL_ENGINE_NOT_COMPILED: protocol {protocol_id}")
-                );
-            }
-
-            assert!(require_verifier_compiled(protocol_id).is_ok());
-        }
-    }
-
-    #[test]
     fn registrations_have_unique_ids_and_are_self_consistent() {
         let mut ids = BTreeSet::new();
         for registration in REGISTRATIONS {
@@ -355,22 +294,6 @@ mod tests {
                 )
             );
         }
-    }
-
-    #[test]
-    fn unknown_protocol_never_falls_back() {
-        assert!(matches!(
-            require_engine_compiled(u16::MAX),
-            Err(RegistryError::EngineNotCompiled {
-                protocol_id: u16::MAX
-            })
-        ));
-        assert!(matches!(
-            require_verifier_compiled(u16::MAX),
-            Err(RegistryError::VerifierNotCompiled {
-                protocol_id: u16::MAX
-            })
-        ));
     }
 
     #[test]

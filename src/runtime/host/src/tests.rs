@@ -6,8 +6,7 @@ use std::sync::{
 
 use consensus_api::{
     ConsensusEngine, EngineActionIntent, EngineError, EngineEvent, EngineEventBody,
-    EngineRuntimeContext, EngineTransition, SNAPSHOT_INSTALL_VALID, StableDelta, StableKvOp,
-    WorkAuthorization,
+    EngineRuntimeContext, EngineTransition, StableDelta, StableKvOp, WorkAuthorization,
 };
 use types::{
     ActionObjectKind, AuthKind, BlockId, BootId, CanonicalActionBody, ChainId, ConsensusPosition,
@@ -19,8 +18,8 @@ use types::{
 
 use crate::{
     ActionCompletion, CompletionDisposition, DataSource, EventDisposition, HostConfig, HostError,
-    HostRuntimeBindings, LaneCapacities, ProposalCompletion, RunMode, SnapshotInstallCompletion,
-    TransportOutcome, spawn_host, spawn_host_with_bindings,
+    HostRuntimeBindings, LaneCapacities, ProposalCompletion, RunMode, TransportOutcome, spawn_host,
+    spawn_host_with_bindings,
 };
 
 mod safety;
@@ -36,18 +35,7 @@ struct ReplacingProposalEngine {
     events: Arc<Mutex<Vec<EngineEventBody>>>,
 }
 
-#[derive(Default)]
-struct OrderedDurableEngine {
-    durable_turns: usize,
-    snapshot_active: bool,
-}
-
-struct SnapshotClaimEngine(Option<WorkAuthorization>);
-
-#[derive(Default)]
-struct DeliveryThenStaleSnapshotEngine {
-    durable_turns: usize,
-}
+struct DeliveryEngine;
 
 impl RecordingEngine {
     fn with_events(events: Arc<Mutex<Vec<EngineEventBody>>>) -> Self {
@@ -131,133 +119,31 @@ impl ConsensusEngine for ReplacingProposalEngine {
     }
 }
 
-impl ConsensusEngine for OrderedDurableEngine {
+impl ConsensusEngine for DeliveryEngine {
     fn on_event_with_admission(
         &mut self,
         event: EngineEvent,
-        admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
-    ) -> Result<Option<EngineTransition>, EngineError> {
-        let previous_durable_turns = self.durable_turns;
-        let previous_snapshot_active = self.snapshot_active;
-        let transition = self.on_event(event)?;
-        if admit(&transition, &self.active_work_authorizations()) {
-            Ok(Some(transition))
-        } else {
-            self.durable_turns = previous_durable_turns;
-            self.snapshot_active = previous_snapshot_active;
-            Ok(None)
-        }
-    }
-
-    fn on_event(&mut self, event: EngineEvent) -> Result<EngineTransition, EngineError> {
-        let action_intents = match event.body {
-            EngineEventBody::TransactionAvailable { .. } => {
-                self.durable_turns += 1;
-                match self.durable_turns {
-                    1 => {
-                        self.snapshot_active = true;
-                        vec![snapshot_install_action_intent()]
-                    }
-                    2 => vec![EngineActionIntent::DeliveryLogical {
-                        delivery: noop_delivery_intent(),
-                    }],
-                    _ => Vec::new(),
-                }
-            }
-            EngineEventBody::SnapshotInstalled { outcome, .. } => {
-                self.snapshot_active = false;
-                (outcome == SNAPSHOT_INSTALL_VALID)
-                    .then(|| EngineActionIntent::DeliveryLogical {
-                        delivery: noop_delivery_intent(),
-                    })
-                    .into_iter()
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
-        Ok(EngineTransition {
-            stable_delta: StableDelta::empty(),
-            content_attachments: Vec::new(),
-            action_intents,
-        })
-    }
-
-    fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
-        self.snapshot_active
-            .then(snapshot_active_authorization)
-            .into_iter()
-            .collect()
-    }
-}
-
-impl ConsensusEngine for SnapshotClaimEngine {
-    fn on_event_with_admission(
-        &mut self,
-        event: EngineEvent,
-        admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
+        admit: &mut dyn FnMut(&EngineTransition, &[WorkAuthorization]) -> bool,
     ) -> Result<Option<EngineTransition>, EngineError> {
         let transition = self.on_event(event)?;
-        if admit(&transition, &self.active_work_authorizations()) {
-            Ok(Some(transition))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn on_event(&mut self, event: EngineEvent) -> Result<EngineTransition, EngineError> {
-        Ok(EngineTransition {
-            stable_delta: StableDelta::empty(),
-            content_attachments: Vec::new(),
-            action_intents: matches!(event.body, EngineEventBody::TransactionAvailable { .. })
-                .then(snapshot_install_action_intent)
-                .into_iter()
-                .collect(),
-        })
-    }
-
-    fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
-        self.0.iter().cloned().collect()
-    }
-}
-
-impl ConsensusEngine for DeliveryThenStaleSnapshotEngine {
-    fn on_event_with_admission(
-        &mut self,
-        event: EngineEvent,
-        admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
-    ) -> Result<Option<EngineTransition>, EngineError> {
-        let previous_durable_turns = self.durable_turns;
-        let transition = self.on_event(event)?;
-        if admit(&transition, &self.active_work_authorizations()) {
-            Ok(Some(transition))
-        } else {
-            self.durable_turns = previous_durable_turns;
-            Ok(None)
-        }
-    }
-
-    fn on_event(&mut self, event: EngineEvent) -> Result<EngineTransition, EngineError> {
-        let action_intents = if matches!(event.body, EngineEventBody::TransactionAvailable { .. }) {
-            self.durable_turns += 1;
-            match self.durable_turns {
-                1 => vec![EngineActionIntent::DeliveryLogical {
-                    delivery: noop_delivery_intent(),
-                }],
-                2 => vec![snapshot_install_action_intent()],
-                _ => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
-        Ok(EngineTransition {
-            stable_delta: StableDelta::empty(),
-            content_attachments: Vec::new(),
-            action_intents,
-        })
+        Ok(admit(&transition, &self.active_work_authorizations()).then_some(transition))
     }
 
     fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
         Vec::new()
+    }
+
+    fn on_event(&mut self, event: EngineEvent) -> Result<EngineTransition, EngineError> {
+        Ok(EngineTransition {
+            action_intents: if matches!(event.body, EngineEventBody::TransactionAvailable { .. }) {
+                vec![EngineActionIntent::DeliveryLogical {
+                    delivery: noop_delivery_intent(),
+                }]
+            } else {
+                Vec::new()
+            },
+            ..EngineTransition::empty()
+        })
     }
 }
 
@@ -1118,121 +1004,6 @@ async fn delivery_claim_allows_unrelated_completions_during_commit() {
 }
 
 #[tokio::test]
-async fn snapshot_claim_requires_exact_live_authorization() {
-    let expected = snapshot_active_authorization();
-    let mut wrong_class = expected.clone();
-    wrong_class.class = WorkClass::Normal;
-    let mut wrong_target = expected.clone();
-    wrong_target.subject = WorkSubject::Snapshot {
-        anchor_block_id: BlockId([0xdd; 32]),
-        snapshot_id: Hash32([0xc2; 32]),
-    };
-    let mut wrong_digest = expected.clone();
-    wrong_digest.authorization_digest = Hash32([0xff; 32]);
-    for authorization in [
-        None,
-        Some(wrong_class),
-        Some(wrong_target),
-        Some(wrong_digest),
-        Some(expected.clone()),
-    ] {
-        let active = authorization.as_ref() == Some(&expected);
-        let crate::RunningHost {
-            handle,
-            mut lanes,
-            task,
-        } = spawn_host(
-            host_config(RunMode::Default),
-            Box::new(SnapshotClaimEngine(authorization)),
-        )
-        .expect("spawn snapshot host");
-        handle
-            .submit_external(transaction_event(7))
-            .await
-            .expect("publish snapshot");
-        let snapshot = lanes.local_work.recv().await.expect("snapshot task");
-        assert_eq!(
-            handle
-                .claim_durable_action(snapshot.context.ticket)
-                .await
-                .expect("claim snapshot"),
-            if active {
-                CompletionDisposition::Applied
-            } else {
-                CompletionDisposition::Retired
-            }
-        );
-        assert_eq!(
-            handle.status().await.expect("host status").pending_actions,
-            usize::from(active)
-        );
-        handle.shutdown().await.expect("shutdown host");
-        task.await.expect("host task join").expect("host task");
-    }
-}
-
-#[tokio::test]
-async fn stale_snapshot_does_not_retire_an_earlier_delivery() {
-    let running = spawn_host(
-        host_config(RunMode::Default),
-        Box::<DeliveryThenStaleSnapshotEngine>::default(),
-    )
-    .expect("spawn delivery-before-stale-snapshot host");
-    let crate::RunningHost {
-        handle,
-        mut lanes,
-        task,
-    } = running;
-    handle
-        .submit_external(transaction_event(7))
-        .await
-        .expect("publish earlier delivery");
-    let delivery = lanes.delivery.recv().await.expect("delivery task");
-    handle
-        .submit_external(transaction_event(7))
-        .await
-        .expect("publish stale snapshot");
-    let snapshot = lanes.local_work.recv().await.expect("snapshot task");
-
-    assert_eq!(
-        handle
-            .claim_durable_action(snapshot.context.ticket)
-            .await
-            .expect("retire inactive snapshot"),
-        CompletionDisposition::Retired
-    );
-    assert_eq!(
-        handle
-            .claim_durable_action(delivery.context.ticket)
-            .await
-            .expect("claim retained earlier delivery"),
-        CompletionDisposition::Applied
-    );
-    assert_eq!(
-        handle
-            .complete(ActionCompletion::DeliveryFinalized {
-                ticket: delivery.context.ticket,
-                authority_operation_id: delivery.authority_operation_id,
-                delivery_batch_id: types::DeliveryBatchId([0xed; 32]),
-                ledger_revision: 1,
-                anchor: FinalizedExecutionAnchor {
-                    genesis_hash: Hash32([2; 32]),
-                    block_id: BlockId([0xee; 32]),
-                    height: 1,
-                    state_root: Hash32([0xef; 32]),
-                },
-                delivery_cursor: None,
-            })
-            .await
-            .expect("complete retained delivery"),
-        CompletionDisposition::Applied
-    );
-
-    handle.shutdown().await.expect("shutdown host");
-    task.await.expect("host task join").expect("host task");
-}
-
-#[tokio::test]
 async fn validation_ticket_liveness_requires_exact_authorization_and_retires_revoked_work() {
     struct ValidationEngine {
         active: bool,
@@ -1424,11 +1195,8 @@ async fn validation_ticket_liveness_requires_exact_authorization_and_retires_rev
 
 #[tokio::test]
 async fn later_durable_worker_retries_behind_the_earlier_action() {
-    let running = spawn_host(
-        host_config(RunMode::Default),
-        Box::<OrderedDurableEngine>::default(),
-    )
-    .expect("spawn ordered-durable host");
+    let running = spawn_host(host_config(RunMode::Default), Box::new(DeliveryEngine))
+        .expect("spawn ordered-durable host");
     let crate::RunningHost {
         handle,
         mut lanes,
@@ -1437,8 +1205,8 @@ async fn later_durable_worker_retries_behind_the_earlier_action() {
     handle
         .submit_external(transaction_event(7))
         .await
-        .expect("publish earlier snapshot");
-    let snapshot = lanes.local_work.recv().await.expect("snapshot task");
+        .expect("publish earlier delivery");
+    let earlier = lanes.delivery.recv().await.expect("earlier delivery task");
     handle
         .submit_external(transaction_event(7))
         .await
@@ -1454,13 +1222,21 @@ async fn later_durable_worker_retries_behind_the_earlier_action() {
     ));
     assert_eq!(
         handle
-            .claim_durable_action(snapshot.context.ticket)
+            .claim_durable_action(earlier.context.ticket)
             .await
-            .expect("claim earlier snapshot"),
+            .expect("claim earlier delivery"),
         CompletionDisposition::Applied
     );
     assert!(matches!(
-        handle.submit_external(transaction_event(7)).await,
+        handle
+            .submit_external(EngineEvent {
+                lifecycle_generation: 7,
+                body: EngineEventBody::Lifecycle {
+                    lifecycle_kind: 1,
+                    recovery_session_id: None
+                },
+            })
+            .await,
         Err(HostError::Backpressured {
             lane: "durable-commit",
             ..
@@ -1468,12 +1244,21 @@ async fn later_durable_worker_retries_behind_the_earlier_action() {
     ));
     assert_eq!(
         handle
-            .complete(ActionCompletion::SnapshotInstall {
-                ticket: snapshot.context.ticket,
-                completion: SnapshotInstallCompletion::Invalid,
+            .complete(ActionCompletion::DeliveryFinalized {
+                ticket: earlier.context.ticket,
+                authority_operation_id: earlier.authority_operation_id,
+                delivery_batch_id: types::DeliveryBatchId([0xd1; 32]),
+                ledger_revision: 1,
+                anchor: FinalizedExecutionAnchor {
+                    genesis_hash: Hash32([2; 32]),
+                    block_id: BlockId([0xd2; 32]),
+                    height: 1,
+                    state_root: Hash32([0xd3; 32]),
+                },
+                delivery_cursor: None,
             })
             .await
-            .expect("complete earlier snapshot"),
+            .expect("complete earlier delivery"),
         CompletionDisposition::Applied
     );
     assert_eq!(
@@ -1500,266 +1285,6 @@ async fn later_durable_worker_retries_behind_the_earlier_action() {
             })
             .await
             .expect("complete later delivery"),
-        CompletionDisposition::Applied
-    );
-
-    handle.shutdown().await.expect("shutdown host");
-    task.await.expect("host task join").expect("host task");
-}
-
-#[tokio::test]
-async fn snapshot_claim_completes_with_saturated_send_pipeline() {
-    struct SnapshotSendEngine;
-
-    impl ConsensusEngine for SnapshotSendEngine {
-        fn on_event_with_admission(
-            &mut self,
-            event: EngineEvent,
-            admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
-        ) -> Result<Option<EngineTransition>, EngineError> {
-            let intent = match event.body {
-                EngineEventBody::TransactionAvailable { .. } => Some(proposal_action_intent()),
-                EngineEventBody::Lifecycle { .. } => Some(snapshot_install_action_intent()),
-                EngineEventBody::ProposalUnavailable { .. }
-                | EngineEventBody::SnapshotInstalled {
-                    outcome: SNAPSHOT_INSTALL_VALID,
-                    ..
-                } => all_action_intents().into_iter().next(),
-                _ => None,
-            };
-            let transition = EngineTransition {
-                stable_delta: StableDelta::empty(),
-                content_attachments: Vec::new(),
-                action_intents: intent.into_iter().collect(),
-            };
-            Ok(admit(&transition, &self.active_work_authorizations()).then_some(transition))
-        }
-
-        fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
-            vec![snapshot_active_authorization()]
-        }
-    }
-
-    let mut config = host_config(RunMode::Default);
-    config.lanes.send = 2;
-    config.ingress_action_reserve.send = 1;
-    let crate::RunningHost {
-        handle,
-        mut lanes,
-        task,
-    } = spawn_host(config, Box::new(SnapshotSendEngine)).expect("spawn snapshot/SEND host");
-
-    let (spool_blocked, mut wait_for_spool) = tokio::sync::oneshot::channel();
-    let mut spool_blocked = Some(spool_blocked);
-    let mut dequeued = 0;
-    let (mut sends, drain) = crate::lane_spool(lanes.send, 1, move |_| {
-        dequeued += 1;
-        if dequeued == 3 {
-            spool_blocked.take().unwrap().send(()).unwrap();
-        }
-    });
-    let drain = tokio::spawn(drain);
-    let (send_entered, mut wait_for_send) = tokio::sync::oneshot::channel();
-    let (resume_send, wait_to_complete) = tokio::sync::oneshot::channel();
-    let mut send_worker = tokio::spawn({
-        let handle = handle.clone();
-        async move {
-            let mut first_send = Some((send_entered, wait_to_complete));
-            for _ in 0..6 {
-                let send = sends.recv().await.expect("bounded SEND task");
-                if let Some((entered, resume)) = first_send.take() {
-                    entered.send(()).unwrap();
-                    resume.await.unwrap();
-                }
-                assert_eq!(
-                    handle
-                        .complete_with_backpressure(ActionCompletion::SendPeer {
-                            ticket: send.context.ticket,
-                            outcome: TransportOutcome::new(2).unwrap(),
-                        })
-                        .await?,
-                    CompletionDisposition::Applied
-                );
-            }
-            Ok::<_, HostError>(())
-        }
-    });
-
-    // Local-work completions can consume the SEND reserve even though their
-    // external request emits no SEND. The fixture models this scheduling edge,
-    // not protocol validation or a deployment execution.
-    for index in 0..5 {
-        handle.submit_external(transaction_event(7)).await.unwrap();
-        let work = lanes.local_work.recv().await.unwrap();
-        handle
-            .complete(ActionCompletion::Proposal {
-                ticket: work.context.ticket,
-                completion: ProposalCompletion::Unavailable,
-            })
-            .await
-            .unwrap();
-        if index == 0 {
-            // The worker owns one SEND and cannot complete it before the claim.
-            (&mut wait_for_send).await.unwrap();
-        } else if index == 2 {
-            (&mut wait_for_spool).await.unwrap();
-        }
-    }
-    // One SEND is in the worker, one in the spool, one held by the blocked
-    // drain, and both source-lane slots are occupied: no buffer can hide a cycle.
-    let mut snapshot_event = transaction_event(7);
-    snapshot_event.body = EngineEventBody::Lifecycle {
-        lifecycle_kind: 2,
-        recovery_session_id: None,
-    };
-    handle.submit_external(snapshot_event).await.unwrap();
-    let snapshot = lanes.local_work.recv().await.unwrap();
-    assert_eq!(handle.status().await.unwrap().pending_actions, 6);
-
-    let (claim_attempted, wait_for_claim) = tokio::sync::oneshot::channel();
-    let mut snapshot_worker = tokio::spawn({
-        let handle = handle.clone();
-        async move {
-            let mut claim_attempted = Some(claim_attempted);
-            loop {
-                let result = handle.claim_durable_action(snapshot.context.ticket).await;
-                if let Some(attempted) = claim_attempted.take() {
-                    attempted.send(()).unwrap();
-                }
-                match result {
-                    Ok(CompletionDisposition::Applied) => break,
-                    Err(HostError::Backpressured {
-                        lane: "durable-commit",
-                        ..
-                    }) => tokio::task::yield_now().await,
-                    other => panic!("unexpected snapshot claim: {other:?}"),
-                }
-            }
-            handle
-                .complete_with_backpressure(ActionCompletion::SnapshotInstall {
-                    ticket: snapshot.context.ticket,
-                    completion: SnapshotInstallCompletion::Valid,
-                })
-                .await
-        }
-    });
-    wait_for_claim.await.unwrap();
-    resume_send.send(()).unwrap();
-    let progress = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        assert_eq!(
-            (&mut snapshot_worker).await.unwrap().unwrap(),
-            CompletionDisposition::Applied
-        );
-        (&mut send_worker).await.unwrap().unwrap();
-    })
-    .await;
-    handle.shutdown().await.unwrap();
-    task.await.unwrap().unwrap();
-    snapshot_worker.abort();
-    send_worker.abort();
-    drain.abort();
-    assert!(
-        progress.is_ok(),
-        "snapshot completion and SEND feedback must not deadlock behind full bounded queues"
-    );
-}
-
-#[tokio::test]
-async fn valid_snapshot_retires_only_deliveries_published_before_its_completion() {
-    let running = spawn_host(
-        host_config(RunMode::Default),
-        Box::<OrderedDurableEngine>::default(),
-    )
-    .expect("spawn snapshot-covered-delivery host");
-    let crate::RunningHost {
-        handle,
-        mut lanes,
-        task,
-    } = running;
-    handle
-        .submit_external(transaction_event(7))
-        .await
-        .expect("publish earlier snapshot");
-    let snapshot = lanes.local_work.recv().await.expect("snapshot task");
-    handle
-        .submit_external(transaction_event(7))
-        .await
-        .expect("publish late old-view delivery");
-    let covered_delivery = lanes.delivery.recv().await.expect("covered delivery task");
-
-    assert_eq!(
-        handle
-            .claim_durable_action(snapshot.context.ticket)
-            .await
-            .expect("claim earlier snapshot"),
-        CompletionDisposition::Applied
-    );
-    assert_eq!(
-        handle
-            .complete(ActionCompletion::SnapshotInstall {
-                ticket: snapshot.context.ticket,
-                completion: SnapshotInstallCompletion::Valid,
-            })
-            .await
-            .expect("complete valid snapshot"),
-        CompletionDisposition::Applied
-    );
-    let post_install_delivery = lanes
-        .delivery
-        .recv()
-        .await
-        .expect("delivery emitted by snapshot completion");
-
-    assert_eq!(
-        handle
-            .claim_durable_action(covered_delivery.context.ticket)
-            .await
-            .expect("claim covered delivery"),
-        CompletionDisposition::Retired
-    );
-    assert_eq!(
-        handle
-            .complete(ActionCompletion::DeliveryFinalized {
-                ticket: covered_delivery.context.ticket,
-                authority_operation_id: covered_delivery.authority_operation_id,
-                delivery_batch_id: types::DeliveryBatchId([0xf1; 32]),
-                ledger_revision: 1,
-                anchor: FinalizedExecutionAnchor {
-                    genesis_hash: Hash32([2; 32]),
-                    block_id: BlockId([0xf2; 32]),
-                    height: 1,
-                    state_root: Hash32([0xf3; 32]),
-                },
-                delivery_cursor: None,
-            })
-            .await
-            .expect("complete covered delivery"),
-        CompletionDisposition::Retired
-    );
-    assert_eq!(
-        handle
-            .claim_durable_action(post_install_delivery.context.ticket)
-            .await
-            .expect("claim post-install delivery"),
-        CompletionDisposition::Applied
-    );
-    assert_eq!(
-        handle
-            .complete(ActionCompletion::DeliveryFinalized {
-                ticket: post_install_delivery.context.ticket,
-                authority_operation_id: post_install_delivery.authority_operation_id,
-                delivery_batch_id: types::DeliveryBatchId([0xf4; 32]),
-                ledger_revision: 2,
-                anchor: FinalizedExecutionAnchor {
-                    genesis_hash: Hash32([2; 32]),
-                    block_id: BlockId([0xf5; 32]),
-                    height: 2,
-                    state_root: Hash32([0xf6; 32]),
-                },
-                delivery_cursor: None,
-            })
-            .await
-            .expect("complete post-install delivery"),
         CompletionDisposition::Applied
     );
 
@@ -3437,12 +2962,12 @@ async fn rejects_mismatched_completion_and_drops_stale_generation() {
         CompletionDisposition::Retired
     );
 
-    // Exercise a second typed mismatch to keep the snapshot variant covered.
+    // A proposal completion cannot consume a SEND ticket.
     assert!(matches!(
         handle
-            .complete(ActionCompletion::SnapshotInstall {
+            .complete(ActionCompletion::Proposal {
                 ticket: send.context.ticket,
-                completion: SnapshotInstallCompletion::Invalid,
+                completion: ProposalCompletion::Unavailable,
             })
             .await,
         Err(HostError::CompletionMismatch(_))
@@ -3622,120 +3147,83 @@ fn host_config_rejects_invalid_identity_and_resource_bounds() {
 }
 
 #[tokio::test]
-async fn snapshot_claim_preflight_preserves_engine_state_and_pending() {
-    struct SnapshotPreflightEngine {
-        committed: Arc<AtomicUsize>,
-        invalid_probes: Arc<AtomicUsize>,
-    }
-
-    impl ConsensusEngine for SnapshotPreflightEngine {
+async fn snapshot_work_is_rejected_before_any_action_is_published() {
+    struct SnapshotEngine(EngineActionIntent, Arc<AtomicUsize>);
+    impl ConsensusEngine for SnapshotEngine {
         fn on_event_with_admission(
             &mut self,
             event: EngineEvent,
-            admit: &mut dyn FnMut(&EngineTransition, &[consensus_api::WorkAuthorization]) -> bool,
+            admit: &mut dyn FnMut(&EngineTransition, &[WorkAuthorization]) -> bool,
         ) -> Result<Option<EngineTransition>, EngineError> {
-            let action_intents = match event.body {
-                EngineEventBody::TransactionAvailable { .. } => vec![
-                    snapshot_install_action_intent(),
-                    all_action_intents().into_iter().next().unwrap(),
-                ],
-                EngineEventBody::SnapshotInstalled { outcome, .. } => {
-                    assert_eq!(self.committed.load(Ordering::SeqCst), 1);
-                    if outcome != SNAPSHOT_INSTALL_VALID {
-                        self.invalid_probes.fetch_add(1, Ordering::SeqCst);
-                        return Err(EngineError::SafetyInvariant("invalid snapshot".into()));
-                    }
-                    vec![all_action_intents().into_iter().next().unwrap(); 2]
-                }
-                _ => unreachable!("unexpected preflight fixture event"),
-            };
-            let next = self.committed.load(Ordering::SeqCst) + 1;
-            let transition = EngineTransition {
-                stable_delta: StableDelta::empty(),
-                content_attachments: Vec::new(),
-                action_intents,
-            };
-            let active = (next == 1)
-                .then(snapshot_active_authorization)
-                .into_iter()
-                .collect::<Vec<_>>();
-            if !admit(&transition, &active) {
+            let transition = self.on_event(event)?;
+            if !admit(&transition, &self.active_work_authorizations()) {
                 return Ok(None);
             }
-            self.committed.store(next, Ordering::SeqCst);
+            self.1.fetch_add(1, Ordering::SeqCst);
             Ok(Some(transition))
         }
 
         fn active_work_authorizations(&self) -> Vec<WorkAuthorization> {
-            (self.committed.load(Ordering::SeqCst) == 1)
-                .then(snapshot_active_authorization)
-                .into_iter()
-                .collect()
+            Vec::new()
+        }
+
+        fn on_event(&mut self, _: EngineEvent) -> Result<EngineTransition, EngineError> {
+            let mut action_intents = all_action_intents();
+            action_intents.push(self.0.clone());
+            Ok(EngineTransition {
+                action_intents,
+                ..EngineTransition::empty()
+            })
         }
     }
-
-    let committed = Arc::new(AtomicUsize::new(0));
-    let invalid_probes = Arc::new(AtomicUsize::new(0));
-    let mut config = host_config(RunMode::Default);
-    config.lanes.send = 2;
-    config.ingress_action_reserve.send = 1;
-    let crate::RunningHost {
-        handle,
-        mut lanes,
-        task,
-    } = spawn_host(
-        config,
-        Box::new(SnapshotPreflightEngine {
-            committed: Arc::clone(&committed),
-            invalid_probes: Arc::clone(&invalid_probes),
-        }),
-    )
-    .unwrap();
-    handle.submit_external(transaction_event(7)).await.unwrap();
-    let snapshot = lanes.local_work.recv().await.unwrap();
-    // One queued SEND leaves less room than the two-SEND completion needs.
-    assert!(matches!(
-        handle.claim_durable_action(snapshot.context.ticket).await,
-        Err(HostError::Backpressured {
-            lane: "durable-commit",
-            ..
-        })
-    ));
-    assert_eq!(committed.load(Ordering::SeqCst), 1);
-    assert_eq!(handle.status().await.unwrap().pending_actions, 2);
-
-    let _earlier_send = lanes.send.try_recv().unwrap();
-    assert_eq!(
-        handle
-            .claim_durable_action(snapshot.context.ticket)
-            .await
-            .unwrap(),
-        CompletionDisposition::Applied
-    );
-    assert_eq!(invalid_probes.load(Ordering::SeqCst), 1);
-    assert_eq!(committed.load(Ordering::SeqCst), 1);
-    assert_eq!(handle.status().await.unwrap().pending_actions, 2);
-    assert!(matches!(
-        lanes.send.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
-    assert_eq!(
-        handle
-            .complete(ActionCompletion::SnapshotInstall {
-                ticket: snapshot.context.ticket,
-                completion: SnapshotInstallCompletion::Valid,
-            })
-            .await
-            .unwrap(),
-        CompletionDisposition::Applied
-    );
-    assert_eq!(committed.load(Ordering::SeqCst), 2);
-    assert_eq!(handle.status().await.unwrap().pending_actions, 3);
-    let send = lanes.send.try_recv().unwrap();
-    assert_eq!(
-        send.context.turn_sequence,
-        snapshot.context.turn_sequence + 1
-    );
-    handle.shutdown().await.unwrap();
-    task.await.unwrap().unwrap();
+    let export = EngineActionIntent::Direct {
+        declared_object_refs: Vec::new(),
+        body: CanonicalActionBody::LocalWork {
+            work: LocalWorkBody::ExportSnapshot {
+                requester: NodeId(2),
+                operation_id: Hash32([1; 32]),
+                request_digest: Hash32([2; 32]),
+                range: types::HistoricalLedgerRange {
+                    order_kind: types::HistoricalOrderKind::Slot,
+                    start_exclusive: 0,
+                    end_inclusive: 1,
+                    start_anchor: FinalizedExecutionAnchor {
+                        genesis_hash: Hash32([2; 32]),
+                        block_id: BlockId([3; 32]),
+                        height: 0,
+                        state_root: Hash32([4; 32]),
+                    },
+                    end_anchor: FinalizedExecutionAnchor {
+                        genesis_hash: Hash32([2; 32]),
+                        block_id: BlockId([5; 32]),
+                        height: 1,
+                        state_root: Hash32([6; 32]),
+                    },
+                },
+                expected_snapshot_id: None,
+            },
+        },
+    };
+    for intent in [export, snapshot_install_action_intent()] {
+        let committed = Arc::new(AtomicUsize::new(0));
+        let crate::RunningHost {
+            handle,
+            mut lanes,
+            task,
+        } = spawn_host(
+            host_config(RunMode::Debug),
+            Box::new(SnapshotEngine(intent, Arc::clone(&committed))),
+        )
+        .unwrap();
+        assert!(matches!(handle.submit_external(transaction_event(7)).await,
+            Err(HostError::InvalidTransition(message)) if message == "execution snapshots are unsupported"));
+        assert_eq!(committed.load(Ordering::SeqCst), 0);
+        assert!(lanes.send.try_recv().is_err());
+        assert!(lanes.local_work.try_recv().is_err());
+        assert!(lanes.delivery.try_recv().is_err());
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(HostError::InvalidTransition(_))
+        ));
+    }
 }

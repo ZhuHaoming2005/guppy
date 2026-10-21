@@ -272,7 +272,7 @@ async fn broadcast_content_encoding_is_shared_and_sidecar_variants_are_isolated(
         },
         canonical_bytes: Arc::from(vec![7; 48 * 1024]),
     });
-    let content = send.shared_frame_content().unwrap();
+    let content = send.shared_frame_content();
     assert!(content.get().is_none());
     let mut pointer = None;
     for _ in 0..2 {
@@ -282,7 +282,7 @@ async fn broadcast_content_encoding_is_shared_and_sidecar_variants_are_isolated(
         sender.validate_protocol(&body).unwrap();
         permit.send(crate::session::QueuedBody {
             body,
-            content: send.shared_frame_content(),
+            content: Some(send.shared_frame_content()),
             delta: send.use_delta(),
         });
         let mut delivered = 0;
@@ -308,19 +308,17 @@ async fn broadcast_content_encoding_is_shared_and_sidecar_variants_are_isolated(
         }
         pointer = Some(current);
     }
-    assert!(plain.shared_frame_content().unwrap().get().is_none());
+    assert!(plain.shared_frame_content().get().is_none());
     let removed = send.clone().without_sidecar();
-    assert!(!Arc::ptr_eq(
-        &content,
-        &removed.shared_frame_content().unwrap()
-    ));
-    let pairwise = canonical_send(
-        &protocol_core(&fixture, AuthKind::PairwiseHmacSha256),
-        b"payload".to_vec(),
-        &TestCodec,
-    )
-    .unwrap();
-    assert!(pairwise.shared_frame_content().is_none());
+    assert!(!Arc::ptr_eq(&content, &removed.shared_frame_content()));
+    assert!(
+        canonical_send(
+            &protocol_core(&fixture, AuthKind::PairwiseHmacSha256),
+            b"payload".to_vec(),
+            &TestCodec,
+        )
+        .is_err()
+    );
 }
 
 fn canonical_send(
@@ -2368,131 +2366,6 @@ fn incomplete_fragments_keep_sequence_checks_and_authenticate_only_at_completion
     panic!("missing authenticated final fragment")
 }
 
-#[test]
-fn pairwise_keys_are_derived_once_per_direction_and_reused_for_messages() {
-    let fixture = fixture();
-    let derivations = AtomicUsize::new(0);
-    let (dial_handshake, accept_handshake) = handshakes(&fixture);
-    let dial_auth = SessionAuthenticator::new_counting_pairwise_derivations(
-        Arc::clone(&fixture.genesis),
-        NodeId(1),
-        NodeId(2),
-        Arc::clone(&fixture.signing_a),
-        fixture.agreement_a.as_ref(),
-        || {
-            derivations.fetch_add(1, Ordering::Relaxed);
-        },
-    )
-    .expect("dial authenticator");
-    let accept_auth = SessionAuthenticator::new_counting_pairwise_derivations(
-        Arc::clone(&fixture.genesis),
-        NodeId(2),
-        NodeId(1),
-        Arc::clone(&fixture.signing_b),
-        fixture.agreement_b.as_ref(),
-        || {
-            derivations.fetch_add(1, Ordering::Relaxed);
-        },
-    )
-    .expect("accept authenticator");
-    assert_eq!(derivations.load(Ordering::Relaxed), 4);
-
-    let mut session = EstablishedSession::new(
-        Arc::clone(&fixture.genesis),
-        accept_handshake,
-        accept_auth,
-        TransactionBatchLimits {
-            max_transactions: 8,
-            max_transaction_bytes: 32 * 1_024,
-        },
-        128 * 1_024,
-    )
-    .expect("accept session");
-    let (sender, mut receiver) =
-        peer_outbound_queue(dial_handshake, session.frame_limits(), 4).expect("outbound queue");
-    let mut core = protocol_core(&fixture, AuthKind::PairwiseHmacSha256);
-    core.recipient = Some(NodeId(2));
-    let expected_key = crypto::derive_pairwise_hmac_key(
-        &fixture.agreement_a,
-        &fixture.agreement_b.public_key(),
-        crypto::PairwiseDomain {
-            genesis_hash: crypto::genesis_hash(&fixture.genesis.genesis).unwrap(),
-            membership_hash: fixture.genesis.genesis.membership_hash,
-            epoch: fixture.genesis.manifest.epoch,
-            protocol_id: fixture.genesis.manifest.protocol_id,
-            sender: NodeId(1),
-            recipient: NodeId(2),
-        },
-    )
-    .expect("independent direction vector");
-    let expected_tag = expected_key.sign(&crypto::message_id(&core).unwrap());
-
-    for iteration in 0..3 {
-        let body = dial_auth
-            .test_protocol_body(&core, b"payload".to_vec(), &TestCodec)
-            .expect("cached outbound MAC");
-        if iteration == 0 {
-            let SessionBody::Protocol(frame) = &body else {
-                panic!("protocol body")
-            };
-            assert_eq!(frame.auth_tag, expected_tag);
-        }
-        sender.try_send(body).expect("queue pairwise frame");
-        assert!(matches!(
-            session
-                .accept_inbound(receiver.try_recv().unwrap().unwrap(), &TestCodec)
-                .expect("cached inbound MAC")
-                .unwrap(),
-            InboundEvent::Protocol(_)
-        ));
-    }
-    assert_eq!(
-        derivations.load(Ordering::Relaxed),
-        4,
-        "message traffic must perform only HMAC with cached direction keys"
-    );
-
-    let channel_core = protocol_core(&fixture, AuthKind::AuthenticatedChannel);
-    let channel_body = dial_auth
-        .test_protocol_body(&channel_core, b"payload".to_vec(), &TestCodec)
-        .expect("mTLS-authenticated protocol body");
-    let SessionBody::Protocol(channel_frame) = &channel_body else {
-        panic!("protocol body")
-    };
-    assert!(
-        channel_frame.auth_tag.is_empty(),
-        "authenticated-channel messages retain the empty-tag rule"
-    );
-    sender
-        .try_send(channel_body)
-        .expect("queue authenticated-channel frame");
-    assert!(matches!(
-        session
-            .accept_inbound(receiver.try_recv().unwrap().unwrap(), &TestCodec)
-            .expect("mTLS-authenticated frame")
-            .unwrap(),
-        InboundEvent::Protocol(_)
-    ));
-    assert_eq!(derivations.load(Ordering::Relaxed), 4);
-
-    let _reconnected = SessionAuthenticator::new_counting_pairwise_derivations(
-        Arc::clone(&fixture.genesis),
-        NodeId(1),
-        NodeId(2),
-        Arc::clone(&fixture.signing_a),
-        fixture.agreement_a.as_ref(),
-        || {
-            derivations.fetch_add(1, Ordering::Relaxed);
-        },
-    )
-    .expect("reconnected authenticator");
-    assert_eq!(
-        derivations.load(Ordering::Relaxed),
-        6,
-        "a new peer session rebuilds both direction keys"
-    );
-}
-
 #[tokio::test]
 async fn full_priority_lane_waits_for_capacity_and_cancelled_reservations_are_released() {
     let fixture = fixture();
@@ -2577,7 +2450,7 @@ fn full_transaction_lane_does_not_build_and_failure_releases_reservation() {
 }
 
 #[test]
-fn local_protocol_authenticator_closes_all_three_auth_paths() {
+fn local_protocol_authenticator_preserves_signed_payload_identity() {
     let fixture = fixture();
     let local = LocalProtocolAuthenticator::new(
         Arc::clone(&fixture.genesis),
@@ -2586,15 +2459,9 @@ fn local_protocol_authenticator_closes_all_three_auth_paths() {
         fixture.agreement_a.as_ref(),
     )
     .expect("local authenticator");
-    for (kind, tag_bytes) in [
-        (AuthKind::Ed25519, 64),
-        (AuthKind::PairwiseHmacSha256, 32),
-        (AuthKind::AuthenticatedChannel, 0),
-    ] {
-        let mut core = protocol_core(&fixture, kind);
-        if kind != AuthKind::Ed25519 {
-            core.recipient = Some(NodeId(1));
-        }
+    {
+        let kind = AuthKind::Ed25519;
+        let core = protocol_core(&fixture, kind);
         let payload: Arc<[u8]> = Arc::from(b"payload".as_slice());
         let send = CanonicalProtocolSend::new(
             types::strict_encode(&core).unwrap().into(),
@@ -2607,7 +2474,7 @@ fn local_protocol_authenticator_closes_all_three_auth_paths() {
             .authenticate(&send)
             .expect("local SEND authentication");
         assert_eq!(authenticated.message.core, core);
-        assert_eq!(authenticated.message.auth_tag.len(), tag_bytes);
+        assert_eq!(authenticated.message.auth_tag.len(), 64);
         assert_eq!(authenticated.message_id, authenticated.message.message_id);
         assert!(Arc::ptr_eq(&payload, &authenticated.message.payload_borsh));
     }
@@ -2617,35 +2484,6 @@ fn local_protocol_authenticator_closes_all_three_auth_paths() {
         local
             .test_authenticate(&foreign_recipient, b"payload".to_vec(), &TestCodec)
             .is_err()
-    );
-}
-
-#[test]
-fn local_pairwise_key_is_derived_once_and_reused_for_sign_and_verify() {
-    let fixture = fixture();
-    let derivations = AtomicUsize::new(0);
-    let local = LocalProtocolAuthenticator::new_counting_pairwise_derivations(
-        Arc::clone(&fixture.genesis),
-        NodeId(1),
-        Arc::clone(&fixture.signing_a),
-        fixture.agreement_a.as_ref(),
-        || {
-            derivations.fetch_add(1, Ordering::Relaxed);
-        },
-    )
-    .expect("local authenticator");
-    assert_eq!(derivations.load(Ordering::Relaxed), 1);
-    let mut core = protocol_core(&fixture, AuthKind::PairwiseHmacSha256);
-    core.recipient = Some(NodeId(1));
-    for _ in 0..3 {
-        local
-            .test_authenticate(&core, b"payload".to_vec(), &TestCodec)
-            .expect("cached self MAC");
-    }
-    assert_eq!(
-        derivations.load(Ordering::Relaxed),
-        1,
-        "self SEND signing and verification must share the cached key"
     );
 }
 
@@ -2962,7 +2800,8 @@ async fn late_priority_frames_bypass_cpu_wait_and_closed_queues_drain_in_order()
 fn protocol_lane_prediction_matches_complete_protobuf_body_at_quantum_boundary() {
     let fixture = fixture();
     let (auth, _, _, _) = sessions(&fixture);
-    for auth_kind in [AuthKind::Ed25519, AuthKind::PairwiseHmacSha256] {
+    {
+        let auth_kind = AuthKind::Ed25519;
         for sidecar_bytes in [None, Some(128)] {
             let build = |payload_bytes| {
                 let mut payload = vec![17; payload_bytes];
@@ -3007,7 +2846,8 @@ fn protocol_lane_prediction_matches_complete_protobuf_body_at_quantum_boundary()
 
 #[tokio::test(flavor = "current_thread")]
 async fn boundary_sized_protocol_preparation_does_not_block_late_control() {
-    for auth_kind in [AuthKind::Ed25519, AuthKind::PairwiseHmacSha256] {
+    {
+        let auth_kind = AuthKind::Ed25519;
         let mut fixture = fixture();
         Arc::make_mut(&mut fixture.genesis)
             .genesis
@@ -3037,7 +2877,7 @@ async fn boundary_sized_protocol_preparation_does_not_block_late_control() {
             .unwrap()
             .send(crate::session::QueuedBody {
                 body,
-                content: send.shared_frame_content(),
+                content: Some(send.shared_frame_content()),
                 delta: send.use_delta(),
             });
         assert!(
@@ -3165,7 +3005,7 @@ async fn repeated_small_evidence_uses_deltas_and_priority_payloads_stay_literal(
             .unwrap()
             .send(crate::session::QueuedBody {
                 body,
-                content: send.shared_frame_content(),
+                content: Some(send.shared_frame_content()),
                 delta: send.use_delta(),
             });
         let mut delivered = 0;
@@ -3179,7 +3019,7 @@ async fn repeated_small_evidence_uses_deltas_and_priority_payloads_stay_literal(
             };
             if round == 0 {
                 assert!(matches!(body, SessionBody::Protocol(_)));
-                assert!(send.shared_frame_content().unwrap().get().is_none());
+                assert!(send.shared_frame_content().get().is_none());
             } else {
                 let SessionBody::Fragment(fragment) = body else {
                     panic!("repeated evidence fragment");
@@ -3208,7 +3048,7 @@ async fn repeated_small_evidence_uses_deltas_and_priority_payloads_stay_literal(
         .unwrap()
         .send(crate::session::QueuedBody {
             body: auth.protocol_body(&send).unwrap(),
-            content: send.shared_frame_content(),
+            content: Some(send.shared_frame_content()),
             delta: send.use_delta(),
         });
     let frame = receiver.try_recv().unwrap().unwrap();
@@ -3279,7 +3119,7 @@ async fn cold_small_protocols_keep_ordinary_framing_and_skip_content_encoding() 
                 .unwrap()
                 .send(crate::session::QueuedBody {
                     body,
-                    content: send.shared_frame_content(),
+                    content: Some(send.shared_frame_content()),
                     delta: send.use_delta(),
                 });
             let frame = receiver.try_recv().unwrap().unwrap();
@@ -3291,7 +3131,7 @@ async fn cold_small_protocols_keep_ordinary_framing_and_skip_content_encoding() 
                     ..
                 }))
             ));
-            assert!(send.shared_frame_content().unwrap().get().is_none());
+            assert!(send.shared_frame_content().get().is_none());
             let Some(InboundEvent::Protocol(accepted)) =
                 session.accept_inbound(frame, &TestCodec).unwrap()
             else {
@@ -3607,22 +3447,43 @@ fn malformed_inner_candidate_batch_is_rejected_only_by_the_deferred_worker() {
 }
 
 #[test]
-fn complete_frame_codec_round_trip_preserves_session_input() {
-    let fixture = fixture();
-    let (_, mut session, sender, mut receiver) = sessions(&fixture);
-    sender
-        .try_send(control_body(&ControlEvent::Ping(types::Ping { nonce: 9 })).unwrap())
+fn unsupported_protocol_authentication_is_rejected_for_local_and_remote_messages() {
+    for kind in [AuthKind::PairwiseHmacSha256, AuthKind::AuthenticatedChannel] {
+        let fixture = fixture();
+        let (auth, mut session, sender, mut receiver) = sessions(&fixture);
+        let local = LocalProtocolAuthenticator::new(
+            Arc::clone(&fixture.genesis),
+            NodeId(1),
+            Arc::clone(&fixture.signing_a),
+            fixture.agreement_a.as_ref(),
+        )
         .unwrap();
-    let frame = receiver.try_recv().unwrap().unwrap();
-    let limits = session.frame_limits();
-    let bytes = encode_frame(&frame, wire::ConnectionPhase::Established, limits).unwrap();
-    let decoded =
-        decode_frame(bytes.as_slice(), wire::ConnectionPhase::Established, limits).unwrap();
-    assert!(matches!(
-        session
-            .accept_inbound(decoded, &TestCodec)
-            .unwrap()
-            .unwrap(),
-        InboundEvent::Control(ControlEvent::Ping(types::Ping { nonce: 9 }))
-    ));
+        let core = protocol_core(&fixture, kind);
+        assert!(
+            auth.test_protocol_body(&core, b"payload".to_vec(), &TestCodec)
+                .is_err()
+        );
+        assert!(
+            local
+                .test_authenticate(&core, b"payload".to_vec(), &TestCodec)
+                .is_err()
+        );
+        let frame = wire::ProtocolFrame {
+            message_core_borsh: types::strict_encode(&core).unwrap().into(),
+            payload_borsh: b"payload".as_slice().to_vec().into(),
+            auth_tag: if kind == AuthKind::PairwiseHmacSha256 {
+                vec![0; 32]
+            } else {
+                Vec::new()
+            },
+            ..wire::ProtocolFrame::default()
+        };
+        sender.try_send(SessionBody::Protocol(frame)).unwrap();
+        assert!(matches!(
+            session.accept_inbound(receiver.try_recv().unwrap().unwrap(), &TestCodec),
+            Err(TransportError::Domain(
+                "unsupported protocol authentication/recipient"
+            ))
+        ));
+    }
 }

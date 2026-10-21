@@ -50,11 +50,6 @@ impl<T> Default for VirtualNetwork<T> {
 }
 
 impl<T: Clone + Eq> VirtualNetwork<T> {
-    #[must_use]
-    pub const fn now_ms(&self) -> u64 {
-        self.now_ms
-    }
-
     pub fn partition(&mut self, left: NodeId, right: NodeId) {
         self.blocked.insert((left, right));
         self.blocked.insert((right, left));

@@ -116,8 +116,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     config,
                     &parent,
                     candidates.iter().map(Arc::clone),
-                    count,
-                    config.max_block_bytes,
+                    (count, config.max_block_bytes),
+                    false,
                     &pool,
                 )
                 .unwrap();

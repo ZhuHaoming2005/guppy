@@ -127,19 +127,6 @@ impl DataSource {
 }
 
 #[derive(Clone, Debug)]
-pub enum SnapshotExportCompletion {
-    Ready { snapshot_ref: ActionObjectRef },
-    SourceUnavailable,
-    Overloaded,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SnapshotInstallCompletion {
-    Valid,
-    Invalid,
-}
-
-#[derive(Clone, Debug)]
 pub enum ActionCompletion {
     SendPeer {
         ticket: ActionTicket,
@@ -165,14 +152,6 @@ pub enum ActionCompletion {
     TimerFired {
         ticket: ActionTicket,
     },
-    SnapshotExport {
-        ticket: ActionTicket,
-        completion: SnapshotExportCompletion,
-    },
-    SnapshotInstall {
-        ticket: ActionTicket,
-        completion: SnapshotInstallCompletion,
-    },
     DeliveryFinalized {
         ticket: ActionTicket,
         authority_operation_id: AuthorityOperationId,
@@ -193,8 +172,6 @@ impl ActionCompletion {
             | Self::ValidationAvailability { ticket, .. }
             | Self::Sync { ticket, .. }
             | Self::TimerFired { ticket }
-            | Self::SnapshotExport { ticket, .. }
-            | Self::SnapshotInstall { ticket, .. }
             | Self::DeliveryFinalized { ticket, .. } => *ticket,
         }
     }

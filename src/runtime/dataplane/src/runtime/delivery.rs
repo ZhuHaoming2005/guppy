@@ -9,7 +9,6 @@ pub(super) async fn delivery_loop(
     mut receiver: tokio::sync::mpsc::Receiver<DeliveryTask>,
     host: HostHandle,
     coordinator: CoordinatorHandle,
-    durable_commit_gate: Arc<tokio::sync::Mutex<()>>,
     transaction_wakeup: TransactionWakeup,
 ) -> Result<()> {
     // Keep the next proof ready while the single committer writes the current
@@ -37,13 +36,7 @@ pub(super) async fn delivery_loop(
         }
         Ok::<(), anyhow::Error>(())
     };
-    let commit = commit_deliveries(
-        prepared_receiver,
-        &host,
-        &coordinator,
-        durable_commit_gate,
-        transaction_wakeup,
-    );
+    let commit = commit_deliveries(prepared_receiver, &host, &coordinator, transaction_wakeup);
     tokio::try_join!(preparation, commit)?;
     Ok(())
 }
@@ -55,7 +48,6 @@ async fn commit_deliveries(
     )>,
     host: &HostHandle,
     coordinator: &CoordinatorHandle,
-    durable_commit_gate: Arc<tokio::sync::Mutex<()>>,
     transaction_wakeup: TransactionWakeup,
 ) -> Result<()> {
     'tasks: while let Some((context, prepared)) = receiver.recv().await {
@@ -71,13 +63,11 @@ async fn commit_deliveries(
         // Validate evidence and encode the certificate before claiming the
         // serialized ledger owner. A delivery claim orders public writes but
         // does not freeze unrelated consensus turns while storage commits.
-        let durable_commit_guard = loop {
-            let guard = Arc::clone(&durable_commit_gate).lock_owned().await;
+        loop {
             let capacity_changed = host.capacity_changed();
             match host.claim_durable_action(context.ticket).await {
-                Ok(CompletionDisposition::Applied) => break guard,
+                Ok(CompletionDisposition::Applied) => break,
                 Ok(CompletionDisposition::StaleGeneration | CompletionDisposition::Retired) => {
-                    drop(guard);
                     coordinator
                         .release_content(context.ticket.lifecycle_generation, leased_refs)
                         .await?;
@@ -87,16 +77,12 @@ async fn commit_deliveries(
                     lane: "durable-commit",
                     ..
                 }) => {
-                    // An earlier durable action may be queued on the other
-                    // worker. Release the mutex before retrying so that worker
-                    // can acquire it and make progress.
-                    drop(guard);
                     tokio::task::yield_now().await;
                     capacity_changed.await;
                 }
                 Err(error) => return Err(error.into()),
             }
-        };
+        }
         let finalized = coordinator
             .finalize_prepared(context.ticket.lifecycle_generation, prepared)
             .await?;
@@ -110,7 +96,6 @@ async fn commit_deliveries(
                 delivery_cursor: finalized.delivery_cursor,
             })
             .await?;
-        drop(durable_commit_guard);
         coordinator
             .release_content(context.ticket.lifecycle_generation, leased_refs)
             .await?;

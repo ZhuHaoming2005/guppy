@@ -329,13 +329,6 @@ impl PerformanceMetrics {
         }
     }
 
-    /// Confirms the exact proposal boundary after a regular-block SEND has
-    /// been accepted by the node's dispatcher.
-    pub fn confirm_local_proposal(&self, block_id: BlockId) -> bool {
-        let now = Instant::now();
-        self.confirm_local_proposal_at(block_id, now, Some(now))
-    }
-
     fn confirm_local_proposal_at(
         &self,
         block_id: BlockId,
@@ -896,8 +889,18 @@ mod tests {
         let metrics = PerformanceMetrics::new(1);
         metrics.stage_local_proposal(BlockId([1; 32]), 1, 1, Some(2), None);
         metrics.stage_local_proposal(BlockId([2; 32]), 2, 1, Some(2), None);
-        assert!(!metrics.confirm_local_proposal(BlockId([1; 32])));
-        assert!(metrics.confirm_local_proposal(BlockId([2; 32])));
+        let references = [1, 2].map(|id| ActionObjectRef {
+            object_kind: ActionObjectKind::RegularBlock,
+            object_id: Hash32([id; 32]),
+        });
+        assert_eq!(
+            metrics.confirm_declared_block_refs(&references[..1], None),
+            0
+        );
+        assert_eq!(
+            metrics.confirm_declared_block_refs(&references[1..], None),
+            1
+        );
         assert_eq!(
             metrics
                 .snapshot(0, 0, 0, true, Some(0))

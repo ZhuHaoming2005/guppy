@@ -15,9 +15,8 @@ use std::sync::Arc;
 use borsh::{BorshDeserialize, BorshSerialize};
 use consensus_api::ProtocolCodec;
 use crypto::{
-    Ed25519KeyPair, MessageAuthenticator, PairwiseDomain, PairwiseMacKey, X25519Secret,
-    derive_pairwise_hmac_key, message_id_from_canonical_core_bytes, payload_hash, sync_chunk_hash,
-    validate_genesis_context, verify_protocol_authentication,
+    Ed25519KeyPair, X25519Secret, message_id_from_canonical_core_bytes, payload_hash,
+    sync_chunk_hash, validate_genesis_context, verify_protocol_authentication,
 };
 use prost::encoding;
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TryRecvError, error::TrySendError};
@@ -158,6 +157,11 @@ impl CanonicalProtocolSend {
             return Err(TransportError::Limit("protocol payload bytes"));
         }
         let core: ProtocolMessageCore = strict_decode(&core_bytes, MAX_PROTOCOL_CORE_BYTES)?;
+        if core.auth_kind != AuthKind::Ed25519 {
+            return Err(TransportError::Domain(
+                "unsupported protocol authentication",
+            ));
+        }
         validate_protocol_payload(&core, &payload, false, codec)?;
         let message_id = message_id_from_canonical_core_bytes(&core_bytes)?;
         let sidecar_policy = codec.sidecar_policy(&core, &payload)?;
@@ -196,10 +200,8 @@ impl CanonicalProtocolSend {
         self
     }
 
-    pub(crate) fn shared_frame_content(&self) -> Option<Arc<crate::multiplex::SharedFrameContent>> {
-        // A pairwise MAC is recipient-specific. Only common Ed25519 bodies
-        // share this encoding; session sequences and delta histories stay local.
-        (self.core.auth_kind == AuthKind::Ed25519).then(|| Arc::clone(&self.frame_content))
+    pub(crate) fn shared_frame_content(&self) -> Arc<crate::multiplex::SharedFrameContent> {
+        Arc::clone(&self.frame_content)
     }
 
     #[must_use]
@@ -217,11 +219,7 @@ impl CanonicalProtocolSend {
                 encoded_length_delimited_field_len(tag, len)
             }
         };
-        let auth_tag_bytes = match self.core.auth_kind {
-            AuthKind::Ed25519 => 64,
-            AuthKind::PairwiseHmacSha256 => 32,
-            AuthKind::AuthenticatedChannel => 0,
-        };
+        let auth_tag_bytes = 64;
         let sidecar_bytes = self.sidecar.as_ref().map_or(0, |sidecar| {
             bytes_field(4, sidecar.canonical_bytes.len())
                 + encoding::uint32::encoded_len(5, &u32::from(sidecar.object_ref.object_kind as u8))
@@ -361,8 +359,6 @@ pub struct SessionAuthenticator {
     remote_node_id: NodeId,
     remote_signing_key: types::Ed25519PublicKey,
     signing_key: Arc<Ed25519KeyPair>,
-    outbound_pairwise_key: Arc<PairwiseMacKey>,
-    inbound_pairwise_key: Arc<PairwiseMacKey>,
 }
 
 impl core::fmt::Debug for SessionAuthenticator {
@@ -388,24 +384,6 @@ impl SessionAuthenticator {
         signing_key: Arc<Ed25519KeyPair>,
         agreement_secret: &X25519Secret,
     ) -> Result<Self, TransportError> {
-        Self::new_with_derivation_observer(
-            genesis,
-            local_node_id,
-            remote_node_id,
-            signing_key,
-            agreement_secret,
-            || {},
-        )
-    }
-
-    fn new_with_derivation_observer(
-        genesis: Arc<GenesisContext>,
-        local_node_id: NodeId,
-        remote_node_id: NodeId,
-        signing_key: Arc<Ed25519KeyPair>,
-        agreement_secret: &X25519Secret,
-        mut on_pairwise_derivation: impl FnMut(),
-    ) -> Result<Self, TransportError> {
         let genesis_hash = validate_genesis_context(&genesis)?;
         if local_node_id == remote_node_id {
             return Err(TransportError::Domain("self session"));
@@ -420,26 +398,6 @@ impl SessionAuthenticator {
             return Err(TransportError::Domain("local session keys"));
         }
         let remote_signing_key = remote.ed25519_public_key;
-        let pairwise_domain = |sender, recipient| PairwiseDomain {
-            genesis_hash,
-            membership_hash: genesis.genesis.membership_hash,
-            epoch: genesis.manifest.epoch,
-            protocol_id: genesis.manifest.protocol_id,
-            sender,
-            recipient,
-        };
-        on_pairwise_derivation();
-        let outbound_pairwise_key = Arc::new(derive_pairwise_hmac_key(
-            agreement_secret,
-            &remote.x25519_public_key,
-            pairwise_domain(local_node_id, remote_node_id),
-        )?);
-        on_pairwise_derivation();
-        let inbound_pairwise_key = Arc::new(derive_pairwise_hmac_key(
-            agreement_secret,
-            &remote.x25519_public_key,
-            pairwise_domain(remote_node_id, local_node_id),
-        )?);
         Ok(Self {
             genesis,
             genesis_hash,
@@ -447,28 +405,7 @@ impl SessionAuthenticator {
             remote_node_id,
             remote_signing_key,
             signing_key,
-            outbound_pairwise_key,
-            inbound_pairwise_key,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_counting_pairwise_derivations(
-        genesis: Arc<GenesisContext>,
-        local_node_id: NodeId,
-        remote_node_id: NodeId,
-        signing_key: Arc<Ed25519KeyPair>,
-        agreement_secret: &X25519Secret,
-        on_pairwise_derivation: impl FnMut(),
-    ) -> Result<Self, TransportError> {
-        Self::new_with_derivation_observer(
-            genesis,
-            local_node_id,
-            remote_node_id,
-            signing_key,
-            agreement_secret,
-            on_pairwise_derivation,
-        )
     }
 
     /// Builds and authenticates one outbound protocol frame after strict codec
@@ -485,14 +422,10 @@ impl SessionAuthenticator {
         let core = send.core();
         self.validate_protocol_domain(core, true)?;
         let id = send.message_id();
-        let auth_tag = match core.auth_kind {
-            AuthKind::Ed25519 => send
-                .ed25519_tag
-                .get_or_init(|| self.signing_key.sign(id.as_bytes()).0.to_vec())
-                .clone(),
-            AuthKind::PairwiseHmacSha256 => self.outbound_pairwise_key.sign(&id).to_vec(),
-            AuthKind::AuthenticatedChannel => Vec::new(),
-        };
+        let auth_tag = send
+            .ed25519_tag
+            .get_or_init(|| self.signing_key.sign(id.as_bytes()).0.to_vec())
+            .clone();
         let (content_attachment, content_object_kind, content_object_id) = match send.sidecar() {
             Some(sidecar) => (
                 prost::bytes::Bytes::from_owner(Arc::clone(&sidecar.canonical_bytes)),
@@ -524,18 +457,11 @@ impl SessionAuthenticator {
             return Err(TransportError::Limit("protocol payload bytes"));
         }
         let computed = message_id_from_canonical_core_bytes(&frame.message_core_borsh)?;
-        let authenticator = match core.auth_kind {
-            AuthKind::Ed25519 => MessageAuthenticator::Ed25519(&self.remote_signing_key),
-            AuthKind::PairwiseHmacSha256 => {
-                MessageAuthenticator::Pairwise(&self.inbound_pairwise_key)
-            }
-            AuthKind::AuthenticatedChannel => MessageAuthenticator::AuthenticatedChannel,
-        };
         let signature = verify_protocol_authentication(
             core.auth_kind,
             computed,
             &frame.auth_tag,
-            authenticator,
+            &self.remote_signing_key,
         )?;
         let sidecar_ref = usize::try_from(
             self.genesis
@@ -555,7 +481,7 @@ impl SessionAuthenticator {
             core,
             &payload,
             frame.auth_tag,
-            signature.as_ref(),
+            Some(&signature),
             sidecar_ref.is_some(),
         )?;
         let sidecar = sidecar_ref
@@ -578,10 +504,10 @@ impl SessionAuthenticator {
         core: &ProtocolMessageCore,
         outbound: bool,
     ) -> Result<(), TransportError> {
-        let (sender, recipient) = if outbound {
-            (self.local_node_id, self.remote_node_id)
+        let sender = if outbound {
+            self.local_node_id
         } else {
-            (self.remote_node_id, self.local_node_id)
+            self.remote_node_id
         };
         if core.chain_id != self.genesis.genesis.chain_id
             || core.genesis_hash != self.genesis_hash
@@ -592,15 +518,12 @@ impl SessionAuthenticator {
         {
             return Err(TransportError::Domain("protocol common core"));
         }
-        match core.auth_kind {
-            AuthKind::Ed25519 if core.recipient.is_none() => Ok(()),
-            AuthKind::PairwiseHmacSha256 | AuthKind::AuthenticatedChannel
-                if core.recipient == Some(recipient) =>
-            {
-                Ok(())
-            }
-            _ => Err(TransportError::Domain("protocol recipient")),
+        if core.auth_kind != AuthKind::Ed25519 || core.recipient.is_some() {
+            return Err(TransportError::Domain(
+                "unsupported protocol authentication/recipient",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -612,7 +535,6 @@ pub struct LocalProtocolAuthenticator {
     genesis_hash: Hash32,
     local_node_id: NodeId,
     signing_key: Arc<Ed25519KeyPair>,
-    self_pairwise_key: Arc<PairwiseMacKey>,
 }
 
 /// Immutable chain/direction validator for synchronization frames. Inbound
@@ -766,22 +688,6 @@ impl LocalProtocolAuthenticator {
         signing_key: Arc<Ed25519KeyPair>,
         agreement_secret: &X25519Secret,
     ) -> Result<Self, TransportError> {
-        Self::new_with_derivation_observer(
-            genesis,
-            local_node_id,
-            signing_key,
-            agreement_secret,
-            || {},
-        )
-    }
-
-    fn new_with_derivation_observer(
-        genesis: Arc<GenesisContext>,
-        local_node_id: NodeId,
-        signing_key: Arc<Ed25519KeyPair>,
-        agreement_secret: &X25519Secret,
-        mut on_pairwise_derivation: impl FnMut(),
-    ) -> Result<Self, TransportError> {
         let genesis_hash = validate_genesis_context(&genesis)?;
         let local = member(&genesis, local_node_id)
             .ok_or(TransportError::Domain("local committee member"))?;
@@ -790,50 +696,18 @@ impl LocalProtocolAuthenticator {
         {
             return Err(TransportError::Domain("local protocol keys"));
         }
-        on_pairwise_derivation();
-        let self_pairwise_key = Arc::new(derive_pairwise_hmac_key(
-            agreement_secret,
-            &local.x25519_public_key,
-            PairwiseDomain {
-                genesis_hash,
-                membership_hash: genesis.genesis.membership_hash,
-                epoch: genesis.manifest.epoch,
-                protocol_id: genesis.manifest.protocol_id,
-                sender: local_node_id,
-                recipient: local_node_id,
-            },
-        )?);
         Ok(Self {
             genesis,
             genesis_hash,
             local_node_id,
             signing_key,
-            self_pairwise_key,
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_counting_pairwise_derivations(
-        genesis: Arc<GenesisContext>,
-        local_node_id: NodeId,
-        signing_key: Arc<Ed25519KeyPair>,
-        agreement_secret: &X25519Secret,
-        on_pairwise_derivation: impl FnMut(),
-    ) -> Result<Self, TransportError> {
-        Self::new_with_derivation_observer(
-            genesis,
-            local_node_id,
-            signing_key,
-            agreement_secret,
-            on_pairwise_derivation,
-        )
-    }
-
-    /// Validates and signs/MACs one local protocol SEND, returning the same
+    /// Validates and signs one local protocol SEND, returning the same
     /// capability type as authenticated remote input.
     ///
-    /// Ed25519 broadcast keeps `recipient=None`. Pairwise HMAC and
-    /// authenticated-channel SEND require `recipient=Some(local_node_id)`.
+    /// Ed25519 broadcast keeps `recipient=None`.
     ///
     /// # Errors
     ///
@@ -853,11 +727,10 @@ impl LocalProtocolAuthenticator {
         {
             return Err(TransportError::Domain("local protocol common core"));
         }
-        match core.auth_kind {
-            AuthKind::Ed25519 if core.recipient.is_none() => {}
-            AuthKind::PairwiseHmacSha256 | AuthKind::AuthenticatedChannel
-                if core.recipient == Some(self.local_node_id) => {}
-            _ => return Err(TransportError::Domain("local protocol recipient")),
+        if core.auth_kind != AuthKind::Ed25519 || core.recipient.is_some() {
+            return Err(TransportError::Domain(
+                "local protocol authentication/recipient",
+            ));
         }
         if send.payload.len()
             > self
@@ -869,14 +742,10 @@ impl LocalProtocolAuthenticator {
             return Err(TransportError::Limit("protocol payload bytes"));
         }
         let computed = send.message_id();
-        let auth_tag = match core.auth_kind {
-            AuthKind::Ed25519 => send
-                .ed25519_tag
-                .get_or_init(|| self.signing_key.sign(computed.as_bytes()).0.to_vec())
-                .clone(),
-            AuthKind::PairwiseHmacSha256 => self.self_pairwise_key.sign(&computed).to_vec(),
-            AuthKind::AuthenticatedChannel => Vec::new(),
-        };
+        let auth_tag = send
+            .ed25519_tag
+            .get_or_init(|| self.signing_key.sign(computed.as_bytes()).0.to_vec())
+            .clone();
         let message = ProtocolMessage {
             message_id: computed,
             core: core.clone(),

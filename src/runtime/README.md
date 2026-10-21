@@ -153,7 +153,8 @@ membership, hashes and signatures; evicted IDs cannot be referenced.
 
 Broadcasts share canonical allocations, sidecar lookup and lazy Ed25519 encoding.
 Compressed recipes use weak history references and remap COPY IDs per recipient;
-divergent histories encode normally. Pairwise authentication remains per-recipient.
+divergent histories encode normally. Protocol messages require Ed25519; pairwise
+HMAC and authenticated-channel discriminators are retained and explicitly rejected.
 Writers batch ready frames up to 16 frames/64 KiB without a batching timer; after
 priority traffic they collect only small priority frames with existing byte credit.
 Receipts complete after flush. All peers must use this wire contract.
@@ -199,8 +200,11 @@ data to force progress and never prunes the durable ledger.
 ## Unsupported snapshot requests
 
 The ABI retains snapshot discriminators and validation, but neither registered
-protocol uses execution snapshots. The runtime rejects export, installation,
-snapshot content and snapshot SYNC requests. Historical public blocks use verified
+protocol uses execution snapshots. The host rejects snapshot work before candidate
+commit or action publication; it does not schedule snapshot completions. The runtime
+rejects export, installation, snapshot content and snapshot SYNC requests. Transport
+rejects snapshot manifests and pages before reserving reassembly bytes.
+Historical public blocks use verified
 block SYNC and replay. Existing ledger/checkpoint rows are preserved; private
 restart projections are rejected at startup without modifying their data.
 

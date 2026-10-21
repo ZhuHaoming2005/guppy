@@ -61,6 +61,11 @@ fn domain_hash_has_a_frozen_golden_vector() {
         decode("20120226f63efdaa666bddc30ca0fb99e7bc322515e1d17ca273e2358be56d49")
     );
     assert!(domain_hash("non-ascii-猫", &[]).is_err());
+    let bytes = [42_u8; 8];
+    assert_ne!(
+        domain_hash("transaction/id", &bytes).unwrap(),
+        domain_hash("transaction/sign", &bytes).unwrap()
+    );
 }
 
 #[test]
@@ -95,9 +100,8 @@ fn validated_protocol_core_bytes_reuse_the_frozen_message_id_hash() {
         AuthKind::Ed25519,
         expected,
         tag.as_bytes(),
-        MessageAuthenticator::Ed25519(&signer.public_key()),
+        &signer.public_key(),
     )
-    .unwrap()
     .unwrap();
     assert!(verified.matches(&signer.public_key(), expected, tag.as_bytes()));
     assert!(!verified.matches(
@@ -113,7 +117,7 @@ fn validated_protocol_core_bytes_reuse_the_frozen_message_id_hash() {
             AuthKind::AuthenticatedChannel,
             expected,
             &[1],
-            MessageAuthenticator::AuthenticatedChannel,
+            &signer.public_key(),
         )
         .is_err()
     );
@@ -190,7 +194,7 @@ fn transaction_signing_binds_every_unsigned_field() {
 }
 
 #[test]
-fn x25519_matches_rfc7748_public_and_shared_vectors() {
+fn x25519_matches_rfc7748_public_vectors() {
     let alice = X25519Secret::from_bytes(decode(
         "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
     ));
@@ -205,55 +209,6 @@ fn x25519_matches_rfc7748_public_and_shared_vectors() {
         bob.public_key().0,
         decode("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
     );
-
-    let domain = PairwiseDomain {
-        genesis_hash: Hash32([1; 32]),
-        membership_hash: Hash32([2; 32]),
-        epoch: Epoch(3),
-        protocol_id: ProtocolId(4),
-        sender: NodeId(1),
-        recipient: NodeId(2),
-    };
-    let alice_key = derive_pairwise_hmac_key(&alice, &bob.public_key(), domain).unwrap();
-    let bob_key = derive_pairwise_hmac_key(&bob, &alice.public_key(), domain).unwrap();
-    let message = MessageId([9; 32]);
-    let tag = alice_key.sign(&message);
-    assert_eq!(
-        tag,
-        decode("0d30d4a230901aafb208a8775996fe44e6ab4283529d5cc81e4407a951f9c71b")
-    );
-    bob_key.verify(&message, &tag).unwrap();
-    let mut changed = tag;
-    changed[0] ^= 1;
-    assert!(bob_key.verify(&message, &changed).is_err());
-}
-
-#[test]
-fn pairwise_self_mac_uses_the_same_direction_bound_hkdf_domain() {
-    let local = X25519Secret::from_bytes(decode(
-        "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
-    ));
-    let self_domain = PairwiseDomain {
-        genesis_hash: Hash32([1; 32]),
-        membership_hash: Hash32([2; 32]),
-        epoch: Epoch(3),
-        protocol_id: ProtocolId(4),
-        sender: NodeId(1),
-        recipient: NodeId(1),
-    };
-    let self_key =
-        derive_pairwise_hmac_key(&local, &local.public_key(), self_domain).expect("self MAC key");
-    let message = MessageId([9; 32]);
-    let tag = self_key.sign(&message);
-    self_key.verify(&message, &tag).expect("self MAC verifies");
-
-    let changed_domain = PairwiseDomain {
-        recipient: NodeId(2),
-        ..self_domain
-    };
-    let changed_key = derive_pairwise_hmac_key(&local, &local.public_key(), changed_domain)
-        .expect("direction-changed key");
-    assert!(changed_key.verify(&message, &tag).is_err());
 }
 
 #[test]
@@ -296,15 +251,6 @@ fn patricia_state_roots_have_frozen_golden_vectors() {
     assert_eq!(
         state_root(&accounts).unwrap(),
         state_root(&[accounts[2], accounts[0], accounts[1]]).unwrap()
-    );
-}
-
-#[test]
-fn domain_separation_changes_identical_payloads() {
-    let bytes = [42_u8; 8];
-    assert_ne!(
-        domain_hash("transaction/id", &bytes).unwrap(),
-        domain_hash("transaction/sign", &bytes).unwrap()
     );
 }
 
@@ -378,131 +324,6 @@ fn delivery_batch_hashes_match_materialized_bytes_and_preserve_validation() {
             )),
         ));
     }
-}
-
-#[test]
-fn full_block_projection_recomputes_signatures_transaction_ids_and_root() {
-    let key = Ed25519KeyPair::from_seed([0x21; 32]).unwrap();
-    let chain_id = ChainId([0x31; 32]);
-    let transaction = key
-        .sign_transfer(UnsignedTransfer {
-            chain_id,
-            sender_public_key: key.public_key(),
-            recipient: Address32([0x41; 32]),
-            amount: Amount(7),
-            nonce: Nonce(0),
-            valid_until_height: 10,
-            memo: b"projection".to_vec(),
-        })
-        .unwrap();
-    let body = BlockBody(vec![transaction.clone()]);
-    let transaction_id = transaction_id(&transaction).unwrap();
-    let mut block = FullBlock {
-        header: BlockHeader {
-            chain_id,
-            genesis_hash: Hash32([0x51; 32]),
-            epoch: 0,
-            height: 1,
-            parent_block_id: BlockId([0x61; 32]),
-            tx_count: 1,
-            tx_root: tx_root(&[transaction_id]).unwrap(),
-            state_root: Hash32([0x71; 32]),
-            body_bytes: u32::try_from(borsh::to_vec(&body).unwrap().len()).unwrap(),
-        },
-        body,
-    };
-    validate_full_block(&block).unwrap();
-
-    block.header.tx_root.0[0] ^= 1;
-    assert!(validate_full_block(&block).is_err());
-}
-
-#[test]
-fn one_validated_block_capability_checks_multiple_receipt_projections() {
-    let key = Ed25519KeyPair::from_seed([0x22; 32]).unwrap();
-    let chain_id = ChainId([0x32; 32]);
-    let transactions = [0_u64, 1]
-        .into_iter()
-        .map(|nonce| {
-            key.sign_transfer(UnsignedTransfer {
-                chain_id,
-                sender_public_key: key.public_key(),
-                recipient: Address32([0x42; 32]),
-                amount: Amount(7),
-                nonce: Nonce(nonce),
-                valid_until_height: 10,
-                memo: vec![u8::try_from(nonce).unwrap()],
-            })
-            .unwrap()
-        })
-        .collect::<Vec<_>>();
-    let transaction_ids = transactions
-        .iter()
-        .map(|transaction| transaction_id(transaction).unwrap())
-        .collect::<Vec<_>>();
-    let body = BlockBody(transactions);
-    let block = FullBlock {
-        header: BlockHeader {
-            chain_id,
-            genesis_hash: Hash32([0x52; 32]),
-            epoch: 0,
-            height: 1,
-            parent_block_id: BlockId([0x62; 32]),
-            tx_count: 2,
-            tx_root: tx_root(&transaction_ids).unwrap(),
-            state_root: Hash32([0x72; 32]),
-            body_bytes: u32::try_from(borsh::to_vec(&body).unwrap().len()).unwrap(),
-        },
-        body,
-    };
-    let results = transaction_ids
-        .iter()
-        .map(|tx_id| ExecutionResultCore {
-            tx_id: *tx_id,
-            result_code: EXECUTION_SUCCESS,
-            changed_accounts: Vec::new(),
-        })
-        .collect::<Vec<_>>();
-    let validated = ValidatedReceiptBlock::new(&block).expect("one whole-block validation");
-    let mut projection_checks = 0;
-    for (index, (tx_id, result)) in transaction_ids.iter().zip(&results).enumerate() {
-        let match_core = ReceiptMatchCore {
-            chain_id,
-            genesis_hash: block.header.genesis_hash,
-            membership_hash: Hash32([0x82; 32]),
-            tx_id: *tx_id,
-            block_id: validated.block_id(),
-            block_height: block.header.height,
-            tx_index: u32::try_from(index).unwrap(),
-            execution_result_code: result.result_code,
-            execution_result_digest: execution_result_digest(result).unwrap(),
-            state_root: block.header.state_root,
-            protocol_id: ProtocolId(1),
-            epoch: Epoch(0),
-        };
-        validated
-            .validate_transaction(&match_core, result)
-            .expect("receipt projection");
-        projection_checks += 1;
-    }
-    assert_eq!(projection_checks, 2);
-
-    let result = &results[0];
-    let mismatched = ReceiptMatchCore {
-        chain_id,
-        genesis_hash: block.header.genesis_hash,
-        membership_hash: Hash32([0x82; 32]),
-        tx_id: transaction_ids[1],
-        block_id: validated.block_id(),
-        block_height: block.header.height,
-        tx_index: 0,
-        execution_result_code: result.result_code,
-        execution_result_digest: execution_result_digest(result).unwrap(),
-        state_root: block.header.state_root,
-        protocol_id: ProtocolId(1),
-        epoch: Epoch(0),
-    };
-    assert!(validated.validate_transaction(&mismatched, result).is_err());
 }
 
 #[test]

@@ -23,9 +23,7 @@ fn validator_identity() -> &'static Path {
 }
 
 fn guppy_verifier_is_compiled() -> bool {
-    consensus_registry::compiled_verifier_protocol_ids()
-        .binary_search(&7)
-        .is_ok()
+    consensus_registry::require_verifier_compiled(7).is_ok()
 }
 
 fn assert_guppy_omission(output: &std::process::Output) {

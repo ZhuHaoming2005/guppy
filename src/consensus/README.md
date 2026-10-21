@@ -20,8 +20,9 @@ guides; scheduling and storage belong in the [runtime guide](../runtime/README.m
 Engines are deterministic, host-neutral event-to-action machines. They request
 `SEND`, `TIMER`, `SYNC`, `LOCAL_WORK` or `DELIVERY` and wait for the exact completion.
 `ConsensusEngine::on_event_with_admission` is transactional: errors and rejected
-admission leave the candidate unapplied; success publishes canonical attachments,
-action intents. Nonempty private restart transitions are rejected by the host.
+admission leave the candidate unapplied; success publishes canonical attachments
+and action intents. The host validates transitions before reserving capacity or
+allowing candidate commit, including rejecting private restart and snapshot work.
 
 Admission includes the candidate's complete active work authorizations. The host
 indexes them and pending SYNC actions, discounts revoked tickets for capacity,
@@ -51,7 +52,7 @@ inputs. Mutable eligibility and application validity remain outside these caches
 The ABI retains generic `ExportSnapshot` / `SnapshotExported` and
 `InstallSnapshot` / `SnapshotInstalled` discriminators. Both registered descriptors
 declare `execution_snapshots=false` and `state_retention=None`; the runtime rejects
-these optional features and provides no private restart codec implementation.
+these optional features and exposes no private restart codec interface.
 Human JSON/TOML configuration is behind `human-config`; other layers handle bounded
 opaque bytes. Adding snapshot or private restart support requires a complete runtime
 implementation and its validation, rather than enabling a descriptor flag.

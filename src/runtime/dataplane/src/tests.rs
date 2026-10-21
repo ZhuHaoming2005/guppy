@@ -247,16 +247,17 @@ fn execution_eviction_keeps_both_live_branches_and_their_ancestry() {
     };
     let selected =
         execution::build_block(execution_config(), &parent, [transaction], 1, 1_000_000).unwrap();
-    let sibling = execution::build_block_from_verified_allowing_empty(
+    let sibling = execution::build_block_from_verified_with_pool(
         execution_config(),
         &parent,
         [],
-        1,
-        1_000_000,
+        (1, 1_000_000),
+        true,
+        &execution::ExecutionPool::global(),
     )
     .unwrap();
     let child = |block: &execution::ExecutedBlock| {
-        execution::build_block_from_verified_allowing_empty(
+        execution::build_block_from_verified_with_pool(
             execution_config(),
             &execution::ParentState {
                 block_id: block.block_id(),
@@ -264,8 +265,9 @@ fn execution_eviction_keeps_both_live_branches_and_their_ancestry() {
                 state: block.post_state().clone(),
             },
             [],
-            1,
-            1_000_000,
+            (1, 1_000_000),
+            true,
+            &execution::ExecutionPool::global(),
         )
         .unwrap()
     };
@@ -1265,20 +1267,23 @@ fn ledger_worker_commits_once_and_serves_reads_on_the_owner_thread() {
     assert!(matches!(stale, Err(StoreError::HeadMismatch)));
     let store = worker.shutdown().expect("join ledger worker");
     assert_eq!(
-        store.load_head().expect("head after join"),
-        Some(committed.head)
-    );
-    assert_eq!(
         store.load_finalized_cursor().expect("cursor after join"),
         Some(no_op)
     );
-    assert_eq!(store.load_accounts().expect("accounts after join").len(), 4);
+    assert_eq!(
+        store
+            .load_account_page(None, 2048)
+            .expect("accounts after join")
+            .len(),
+        4
+    );
     for block in [&commit, &second_commit] {
-        assert!(
+        assert_eq!(
             store
-                .load_block(block.block_id())
+                .load_block_ancestry(block.block_id(), None, 1, usize::MAX)
                 .expect("block after join")
-                .is_some()
+                .len(),
+            1
         );
         assert!(
             store

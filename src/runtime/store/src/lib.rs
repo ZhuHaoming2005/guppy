@@ -251,8 +251,6 @@ pub struct StoredFinalizedTransaction {
 
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("application state read failed: {0}")]
-    StateRead(String),
     #[error("SQLite store operation failed: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("canonical Borsh encoding failed")]
@@ -738,8 +736,10 @@ fn validate_inline_finality_record(certificate: &[u8]) -> Result<(), &'static st
     }
 }
 
+#[cfg(test)]
 type RawBlock = (Vec<u8>, i64, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
+#[cfg(test)]
 fn raw_block_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawBlock> {
     Ok((
         row.get(0)?,
@@ -751,6 +751,7 @@ fn raw_block_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawBlock> {
     ))
 }
 
+#[cfg(test)]
 fn decode_block(raw: RawBlock) -> Result<StoredBlock, StoreError> {
     let (block_id, height, parent_block_id, state_root, block_bytes, certificate) = raw;
     Ok(StoredBlock {

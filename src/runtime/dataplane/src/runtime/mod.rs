@@ -670,7 +670,6 @@ impl ValidatorRuntime {
         let boot_id = crypto::generate_boot_id()?;
         ensure!(
             verifier.descriptor().state_retention == ProtocolStateRetention::None
-                && verifier.restart_state_codec().is_none()
                 && !verifier.descriptor().execution_snapshots,
             "private restart state and execution snapshots are unsupported"
         );
@@ -1774,7 +1773,6 @@ fn spawn_lane_workers(
     let (timer, timer_drain) = spool_lane(timer, spool_capacity, "timer-spool", failure.clone());
     let (delivery, delivery_drain) =
         spool_lane(delivery, spool_capacity, "delivery-spool", failure.clone());
-    let durable_commit_gate = Arc::new(tokio::sync::Mutex::new(()));
     let sync_context = SyncWorkerContext {
         host: host.clone(),
         coordinator: coordinator.clone(),
@@ -1849,7 +1847,6 @@ fn spawn_lane_workers(
                 delivery,
                 host.clone(),
                 coordinator.clone(),
-                Arc::clone(&durable_commit_gate),
                 transaction_wakeup.clone(),
             ),
         ),

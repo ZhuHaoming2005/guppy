@@ -10,7 +10,6 @@ use types::{
 
 use crate::{
     ConsensusEngine, EngineBootstrap, EngineRuntimeContext, ProtocolCodec, ProtocolDescriptor,
-    RestartStateCodec,
 };
 
 /// Hard ABI ceiling for one complete canonical safety-evidence envelope.
@@ -150,12 +149,6 @@ pub enum SafetyEvidenceVerificationError {
     TooLarge { actual: u64, maximum: u64 },
     #[error("protocol safety evidence domain/projection does not match")]
     ProjectionMismatch,
-    #[error("protocol safety evidence contains an invalid certificate: {0}")]
-    InvalidCertificate(String),
-    #[error("protocol safety evidence does not contain two conflicting values")]
-    NotConflicting,
-    #[error("protocol safety evidence digest could not be derived: {0}")]
-    Digest(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -172,18 +165,10 @@ pub enum FactoryError {
 pub enum ProofVerificationError {
     #[error("native proof is not canonical: {0}")]
     NonCanonical(String),
-    #[error("native proof contains a non-member signer")]
-    NonMemberSigner,
-    #[error("native proof contains a duplicate signer")]
-    DuplicateSigner,
-    #[error("native proof does not meet quorum")]
-    InsufficientQuorum,
     #[error("native proof signature is invalid")]
     InvalidSignature,
     #[error("native proof domain/decision projection does not match")]
     ProjectionMismatch,
-    #[error("native proof proves a conflicting decision")]
-    ConflictingDecision,
 }
 
 pub trait FinalityVerifier: Send + Sync {
@@ -236,12 +221,6 @@ pub trait ProtocolVerifierBundle: Send + Sync {
     fn descriptor(&self) -> &ProtocolDescriptor;
 
     fn codec(&self) -> &dyn ProtocolCodec;
-
-    /// Returns the optional engine restart-state codec. Isolated verifier-only
-    /// builds return `None` and link only the wire codec.
-    fn restart_state_codec(&self) -> Option<&dyn RestartStateCodec> {
-        None
-    }
 
     fn finality_verifier(&self) -> &dyn FinalityVerifier;
 

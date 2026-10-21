@@ -324,12 +324,6 @@ impl AuthenticatedFrameTransport {
         })
     }
 
-    /// Returns the connected TCP peer address.
-    #[must_use]
-    pub const fn peer_addr(&self) -> SocketAddr {
-        self.peer_addr
-    }
-
     /// Returns SHA-256 of the CA-verified remote leaf DER certificate.
     #[must_use]
     pub const fn remote_leaf_sha256(&self) -> Hash32 {

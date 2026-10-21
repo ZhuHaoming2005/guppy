@@ -4,6 +4,7 @@
 #[cfg(feature = "engine-support")]
 mod candidate;
 mod codec;
+#[cfg(feature = "engine-support")]
 mod console;
 mod descriptor;
 mod engine;
@@ -17,9 +18,8 @@ mod verifier;
 #[cfg(feature = "engine-support")]
 pub use candidate::*;
 pub use codec::*;
-pub use console::ConsoleDedup;
 #[cfg(feature = "engine-support")]
-pub use console::{ConsoleDirection, ConsoleMessage, console_enabled};
+pub use console::{ConsoleDedup, ConsoleDirection, ConsoleMessage, console_enabled};
 pub use descriptor::*;
 pub use engine::*;
 pub use genesis::*;

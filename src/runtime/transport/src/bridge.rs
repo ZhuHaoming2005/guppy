@@ -666,7 +666,7 @@ impl RemotePeerSender {
         tracker.try_enqueue(|| {
             permit.send(crate::session::QueuedBody {
                 body,
-                content: send.shared_frame_content(),
+                content: Some(send.shared_frame_content()),
                 delta: send.use_delta(),
             });
             Ok(())

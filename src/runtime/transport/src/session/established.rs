@@ -79,7 +79,7 @@ impl EstablishedSession {
     /// # Errors
     ///
     /// Returns an error for structural/allocation, session, sequence, strict
-    /// decoding, identity, direction, signature/MAC, or codec failure. SYNC
+    /// decoding, identity, direction, signature, or codec failure. SYNC
     /// chunk content-hash mismatch is reported later by bounded reassembly.
     /// Treat every error here as terminal for this session.
     /// Returns `None` while a bounded fragmented body is incomplete.

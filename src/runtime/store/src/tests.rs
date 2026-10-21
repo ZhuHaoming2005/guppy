@@ -2437,3 +2437,21 @@ fn unsupported_private_projection_is_rejected_without_mutating_the_ledger() {
         assert_eq!(rows, 1);
     }
 }
+
+impl Store {
+    fn load_head(&self) -> Result<Option<Head>, StoreError> {
+        query_head(&self.connection)
+    }
+
+    fn load_accounts(&self) -> Result<Vec<StoredAccount>, StoreError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT address, balance, next_nonce, updated_height FROM accounts ORDER BY address",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut accounts = Vec::new();
+        while let Some(row) = rows.next()? {
+            accounts.push(decode_account_row(row)?);
+        }
+        Ok(accounts)
+    }
+}

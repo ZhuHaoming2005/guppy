@@ -1,18 +1,16 @@
 use crate::{
-    CryptoError, PairwiseMacKey, ancestry_path_digest, block_id, decision_evidence_id,
-    decision_identity, delivery_id, execution_result_digest, handshake_step_digest,
-    membership_hash, native_proof_digest, p2p_session_id, protocol_manifest_hash,
-    receipt_match_digest, receipt_signature_digest, state_root, transaction_id, tx_root,
-    validate_x25519_public_key, verify_ed25519, verify_transaction_signature,
+    CryptoError, ancestry_path_digest, block_id, decision_evidence_id, decision_identity,
+    delivery_id, handshake_step_digest, membership_hash, native_proof_digest, p2p_session_id,
+    protocol_manifest_hash, receipt_match_digest, receipt_signature_digest, state_root,
+    validate_x25519_public_key, verify_ed25519,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use types::{
     AcceptHelloCore, AuthKind, BlockId, Committee, DecisionEvidence, DecisionEvidenceId,
     DecisionValue, DeliveryCore, DeliveryId, DialHelloCore, Ed25519PublicKey, Ed25519Signature,
-    ExecutionResultCore, FinalityEvidenceBundle, FinalityReferenceKind, FinishCore, FullBlock,
-    GenesisContext, HandshakeCore, Hash32, Member, MessageId, ReceiptMatchCore,
-    ReplicaFinalizedReceipt, ResolvedReceiptSet, SessionAckCore, SessionId, Validate,
-    VerifiedDecisionCore,
+    FinalityEvidenceBundle, FinalityReferenceKind, FinishCore, GenesisContext, HandshakeCore,
+    Hash32, Member, MessageId, ReplicaFinalizedReceipt, ResolvedReceiptSet, SessionAckCore,
+    SessionId, Validate, VerifiedDecisionCore,
 };
 
 pub fn validate_genesis_context(context: &GenesisContext) -> Result<Hash32, CryptoError> {
@@ -27,64 +25,6 @@ pub fn validate_genesis_context(context: &GenesisContext) -> Result<Hash32, Cryp
         return Err(CryptoError::ProjectionMismatch);
     }
     crate::genesis_hash(&context.genesis)
-}
-
-pub fn validate_full_block(block: &FullBlock) -> Result<BlockId, CryptoError> {
-    block.validate()?;
-    let mut transaction_ids = Vec::with_capacity(block.body.0.len());
-    let mut unique_ids = BTreeSet::new();
-    for transaction in &block.body.0 {
-        if transaction.unsigned.chain_id != block.header.chain_id {
-            return Err(CryptoError::ProjectionMismatch);
-        }
-        verify_transaction_signature(transaction)?;
-        let id = transaction_id(transaction)?;
-        if !unique_ids.insert(id) {
-            return Err(CryptoError::DuplicateTransaction);
-        }
-        transaction_ids.push(id);
-    }
-    if tx_root(&transaction_ids)? != block.header.tx_root {
-        return Err(CryptoError::ProjectionMismatch);
-    }
-    block_id(&block.header)
-}
-
-/// A full block which has passed structural, transaction-signature, root and
-/// block-ID validation and can be reused for multiple receipt projections.
-///
-/// The borrowed block cannot be mutated while this capability is alive, so a
-/// caller may validate every transaction projection without repeating the
-/// expensive whole-block checks.
-#[derive(Debug)]
-pub struct ValidatedReceiptBlock<'a> {
-    block: &'a FullBlock,
-    block_id: BlockId,
-}
-
-impl<'a> ValidatedReceiptBlock<'a> {
-    /// Validates a block once and returns a receipt-projection capability.
-    pub fn new(block: &'a FullBlock) -> Result<Self, CryptoError> {
-        Ok(Self {
-            block,
-            block_id: validate_full_block(block)?,
-        })
-    }
-
-    #[must_use]
-    pub const fn block_id(&self) -> BlockId {
-        self.block_id
-    }
-
-    /// Checks one transaction/result projection against the already validated
-    /// immutable block.
-    pub fn validate_transaction(
-        &self,
-        match_core: &ReceiptMatchCore,
-        result: &ExecutionResultCore,
-    ) -> Result<(), CryptoError> {
-        validate_receipt_transaction_projection(match_core, self.block, self.block_id, result)
-    }
 }
 
 pub fn validate_decision_evidence(
@@ -484,30 +424,6 @@ pub fn validate_resolved_receipt_set(
     Ok(())
 }
 
-fn validate_receipt_transaction_projection(
-    match_core: &ReceiptMatchCore,
-    block: &FullBlock,
-    computed_block_id: BlockId,
-    result: &ExecutionResultCore,
-) -> Result<(), CryptoError> {
-    let transaction = block
-        .body
-        .0
-        .get(match_core.tx_index as usize)
-        .ok_or(CryptoError::ProjectionMismatch)?;
-    if computed_block_id != match_core.block_id
-        || block.header.height != match_core.block_height
-        || block.header.state_root != match_core.state_root
-        || transaction_id(transaction)? != match_core.tx_id
-        || result.tx_id != match_core.tx_id
-        || result.result_code != match_core.execution_result_code
-        || execution_result_digest(result)? != match_core.execution_result_digest
-    {
-        return Err(CryptoError::ProjectionMismatch);
-    }
-    Ok(())
-}
-
 pub fn validate_handshake_transcript(
     dial: &DialHelloCore,
     accept: &AcceptHelloCore,
@@ -537,12 +453,6 @@ pub fn validate_handshake_transcript(
     Ok(session_id)
 }
 
-pub enum MessageAuthenticator<'a> {
-    Ed25519(&'a Ed25519PublicKey),
-    Pairwise(&'a PairwiseMacKey),
-    AuthenticatedChannel,
-}
-
 /// A successful transferable signature check, bound to the exact key, message
 /// ID and tag. Only the authentication verifier can construct this capability.
 #[derive(Clone, Debug)]
@@ -566,37 +476,27 @@ impl VerifiedProtocolSignature {
 /// declared payload hash before the receiver allocates or decodes the private
 /// protocol payload. Callers must still compare that declared hash with the
 /// received payload bytes and run the protocol codec afterwards. Only Ed25519
-/// returns a transferable capability; pairwise/session authentication returns None.
+/// returns a transferable signature capability.
 pub fn verify_protocol_authentication(
     auth_kind: AuthKind,
     computed_message_id: MessageId,
     auth_tag: &[u8],
-    authenticator: MessageAuthenticator<'_>,
-) -> Result<Option<VerifiedProtocolSignature>, CryptoError> {
-    match (auth_kind, authenticator) {
-        (AuthKind::Ed25519, MessageAuthenticator::Ed25519(public_key)) => {
-            let signature = Ed25519Signature(
-                auth_tag
-                    .try_into()
-                    .map_err(|_| CryptoError::ProjectionMismatch)?,
-            );
-            verify_ed25519(public_key, computed_message_id.as_bytes(), &signature)?;
-            Ok(Some(VerifiedProtocolSignature {
-                public_key: *public_key,
-                message_id: computed_message_id,
-                signature,
-            }))
-        }
-        (AuthKind::PairwiseHmacSha256, MessageAuthenticator::Pairwise(key)) => {
-            key.verify(&computed_message_id, auth_tag).map(|()| None)
-        }
-        (AuthKind::AuthenticatedChannel, MessageAuthenticator::AuthenticatedChannel)
-            if auth_tag.is_empty() =>
-        {
-            Ok(None)
-        }
-        _ => Err(CryptoError::ProjectionMismatch),
+    public_key: &Ed25519PublicKey,
+) -> Result<VerifiedProtocolSignature, CryptoError> {
+    if auth_kind != AuthKind::Ed25519 {
+        return Err(CryptoError::ProjectionMismatch);
     }
+    let signature = Ed25519Signature(
+        auth_tag
+            .try_into()
+            .map_err(|_| CryptoError::ProjectionMismatch)?,
+    );
+    verify_ed25519(public_key, computed_message_id.as_bytes(), &signature)?;
+    Ok(VerifiedProtocolSignature {
+        public_key: *public_key,
+        message_id: computed_message_id,
+        signature,
+    })
 }
 
 fn same_decision_domain(delivery: &DeliveryCore, decision: &VerifiedDecisionCore) -> bool {

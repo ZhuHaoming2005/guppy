@@ -419,86 +419,9 @@ where
         config,
         parent,
         verified_transactions,
-        requested_max_transactions,
-        requested_max_block_bytes,
-        &verifier.execution_pool(),
-    )
-}
-
-/// Builds a non-empty block from verified tokens using a caller-owned reusable
-/// execution pool for deterministic conflict waves.
-///
-/// # Errors
-/// Returns an execution, encoding, or configured-limit failure.
-pub fn build_block_from_verified_with_pool<I>(
-    config: ExecutionConfig,
-    parent: &ParentState,
-    candidates: I,
-    requested_max_transactions: u32,
-    requested_max_block_bytes: u32,
-    pool: &ExecutionPool,
-) -> Result<ExecutedBlock, ExecutionError>
-where
-    I: IntoIterator<Item = Arc<VerifiedTransaction>>,
-{
-    build_block_from_verified_with_empty_policy_and_pool(
-        config,
-        parent,
-        candidates,
         (requested_max_transactions, requested_max_block_bytes),
         false,
-        pool,
-    )
-}
-
-/// Builds a block from verified admission tokens and permits an empty body.
-///
-/// # Errors
-/// Returns a capability mismatch, execution, encoding, or configured-limit failure.
-pub fn build_block_from_verified_allowing_empty<I>(
-    config: ExecutionConfig,
-    parent: &ParentState,
-    candidates: I,
-    requested_max_transactions: u32,
-    requested_max_block_bytes: u32,
-) -> Result<ExecutedBlock, ExecutionError>
-where
-    I: IntoIterator<Item = Arc<VerifiedTransaction>>,
-{
-    let pool = ExecutionPool::global();
-    build_block_from_verified_with_empty_policy_and_pool(
-        config,
-        parent,
-        candidates,
-        (requested_max_transactions, requested_max_block_bytes),
-        true,
-        &pool,
-    )
-}
-
-/// Builds a block from verified tokens, permits an empty body and reuses a
-/// caller-owned execution pool.
-///
-/// # Errors
-/// Returns a capability mismatch, execution, encoding, or configured-limit failure.
-pub fn build_block_from_verified_allowing_empty_with_pool<I>(
-    config: ExecutionConfig,
-    parent: &ParentState,
-    candidates: I,
-    requested_max_transactions: u32,
-    requested_max_block_bytes: u32,
-    pool: &ExecutionPool,
-) -> Result<ExecutedBlock, ExecutionError>
-where
-    I: IntoIterator<Item = Arc<VerifiedTransaction>>,
-{
-    build_block_from_verified_with_empty_policy_and_pool(
-        config,
-        parent,
-        candidates,
-        (requested_max_transactions, requested_max_block_bytes),
-        true,
-        pool,
+        &verifier.execution_pool(),
     )
 }
 
@@ -520,7 +443,10 @@ pub fn build_block_from_indexed_verified_with_pool(
     execute_proposal_candidates(config, parent, candidates, limits, allow_empty, pool, index)
 }
 
-fn build_block_from_verified_with_empty_policy_and_pool<I>(
+/// Builds from verified candidates, using the requested empty-block policy and pool.
+/// # Errors
+/// Returns a capability mismatch, execution, encoding, or configured-limit failure.
+pub fn build_block_from_verified_with_pool<I>(
     config: ExecutionConfig,
     parent: &ParentState,
     candidates: I,

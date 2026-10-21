@@ -24,12 +24,12 @@ fn canonical_block_reuses_bytes_but_rechecks_content_parent_and_configuration() 
     let candidates = verifier
         .verify_typed_batch(config(), [transfer(&sender, address(&sender), 1, 0)])
         .unwrap();
-    let block = build_block_from_verified_allowing_empty_with_pool(
+    let block = build_block_from_verified_with_pool(
         config(),
         &parent,
         candidates.iter().cloned(),
-        1,
-        config().max_block_bytes,
+        (1, config().max_block_bytes),
+        true,
         &verifier.execution_pool(),
     )
     .unwrap();
@@ -161,12 +161,12 @@ fn admission_snapshots_preserve_retained_forks_conflicts_and_expiry() {
         for height in [0, 10] {
             fork.height = height;
             for window in [&candidates[..], &candidates[1..], &candidates[2..]] {
-                let regular = build_block_from_verified_allowing_empty_with_pool(
+                let regular = build_block_from_verified_with_pool(
                     config(),
                     &fork,
                     window.iter().cloned(),
-                    3,
-                    1_000_000,
+                    (3, 1_000_000),
+                    true,
                     &verifier.execution_pool(),
                 )
                 .unwrap();
@@ -653,8 +653,8 @@ fn multi_partition_blocks_match_serial_execution_across_retained_parents() {
             config,
             &parent,
             candidates.clone(),
-            512,
-            1_000_000,
+            (512, 1_000_000),
+            false,
             &pools[0],
         )
         .unwrap();
@@ -677,8 +677,8 @@ fn multi_partition_blocks_match_serial_execution_across_retained_parents() {
                 config,
                 &parent,
                 candidates.iter().rev().cloned(),
-                512,
-                1_000_000,
+                (512, 1_000_000),
+                false,
                 pool,
             )
             .unwrap();
@@ -706,7 +706,7 @@ fn multi_partition_blocks_match_serial_execution_across_retained_parents() {
     }
     assert_eq!(initial.account(address(&keys[0])).next_nonce, Nonce(0));
     assert_eq!(parent.state.account(address(&keys[0])).next_nonce, Nonce(2));
-    let updates = parent.state.ordered_accounts().into_iter().collect();
+    let updates = parent.state.iter_accounts().collect();
     let nested_pool = pools[1].clone();
     let expected = parent.state.clone();
     let completed = pools[1]
@@ -764,8 +764,8 @@ fn proposal_activates_nonce_chains_without_consuming_other_parent_candidates() {
             config(),
             parent,
             eligible,
-            6,
-            1_000_000,
+            (6, 1_000_000),
+            false,
             &ExecutionPool::new(1),
         )
         .unwrap();
@@ -773,8 +773,8 @@ fn proposal_activates_nonce_chains_without_consuming_other_parent_candidates() {
             config(),
             parent,
             candidates.iter().rev().cloned(),
-            6,
-            1_000_000,
+            (6, 1_000_000),
+            false,
             &pool,
         )
         .unwrap();
@@ -844,8 +844,8 @@ fn proposal_parent_accounts_yield_to_funding_and_nonce_updates() {
             config(),
             parent,
             candidates.iter().rev().cloned(),
-            4,
-            1_000_000,
+            (4, 1_000_000),
+            false,
             &verifier.execution_pool(),
         )
         .unwrap();
@@ -923,8 +923,8 @@ fn proposal_conflict_waves_are_deterministic_across_worker_counts() {
         config(),
         &parent,
         verified_candidates.clone(),
-        7,
-        1_000_000,
+        (7, 1_000_000),
+        false,
         &ExecutionPool::new(1),
     )
     .expect("serial proposal waves");
@@ -933,8 +933,8 @@ fn proposal_conflict_waves_are_deterministic_across_worker_counts() {
             config(),
             &parent,
             verified_candidates.iter().rev().cloned(),
-            7,
-            1_000_000,
+            (7, 1_000_000),
+            false,
             &ExecutionPool::new(workers),
         )
         .expect("parallel proposal waves");
@@ -1001,8 +1001,8 @@ fn hot_recipient_does_not_head_block_an_independent_candidate() {
         config(),
         &parent,
         verified_candidates,
-        2,
-        1_000_000,
+        (2, 1_000_000),
+        false,
         &batch_verifier.execution_pool(),
     )
     .expect("independent transaction fits beside one hot spend");
@@ -1041,12 +1041,12 @@ fn block_byte_limits_match_canonical_header_and_body_boundaries() {
 
     for candidates in [Vec::new(), candidates] {
         let build = |max_bytes| {
-            build_block_from_verified_allowing_empty_with_pool(
+            build_block_from_verified_with_pool(
                 config(),
                 &parent,
                 candidates.clone(),
-                1,
-                max_bytes,
+                (1, max_bytes),
+                true,
                 &pool,
             )
         };
@@ -1167,8 +1167,8 @@ fn oversized_candidate_does_not_head_block_a_later_fitting_candidate() {
         config(),
         &parent,
         [verified_candidates[1].clone()],
-        1,
-        1_000_000,
+        (1, 1_000_000),
+        false,
         &batch_verifier.execution_pool(),
     )
     .expect("fitting-only reference block");
@@ -1182,8 +1182,11 @@ fn oversized_candidate_does_not_head_block_a_later_fitting_candidate() {
         config(),
         &parent,
         verified_candidates,
-        2,
-        u32::try_from(exact_fitting_bytes).expect("small block byte limit"),
+        (
+            2,
+            u32::try_from(exact_fitting_bytes).expect("small block byte limit"),
+        ),
+        false,
         &batch_verifier.execution_pool(),
     )
     .expect("later fitting transaction remains selectable");
@@ -1249,8 +1252,8 @@ fn new_account_candidate_executes_with_an_existing_account_update() {
         config(),
         &parent,
         verified_candidates,
-        2,
-        1_000_000,
+        (2, 1_000_000),
+        false,
         &verifier.execution_pool(),
     )
     .expect("both independent account updates execute");
@@ -1325,8 +1328,8 @@ fn same_sender_conflicts_choose_the_lowest_transaction_id() {
         config(),
         &parent,
         verified_candidates,
-        1,
-        1_000_000,
+        (1, 1_000_000),
+        false,
         &verifier.execution_pool(),
     )
     .expect("lowest same-nonce alternative is selected");
@@ -1373,8 +1376,8 @@ fn same_nonce_account_expansions_choose_one_deterministically() {
         config(),
         &parent,
         verified_candidates,
-        3,
-        1_000_000,
+        (3, 1_000_000),
+        false,
         &verifier.execution_pool(),
     )
     .expect("one same-nonce expansion executes");
@@ -1441,8 +1444,8 @@ fn prior_wave_can_fund_a_new_sender_and_account() {
         config(),
         &parent,
         verified_candidates,
-        3,
-        1_000_000,
+        (3, 1_000_000),
+        false,
         &verifier.execution_pool(),
     )
     .expect("prior wave funds the lowest dependent alternative");
@@ -1494,8 +1497,8 @@ fn executed_block_reuses_canonical_bytes_and_compact_results_without_reverificat
         config(),
         &parent,
         verified_transactions,
-        2,
-        1_000_000,
+        (2, 1_000_000),
+        false,
         &verifier.execution_pool(),
     )
     .expect("executed block");
@@ -1715,7 +1718,14 @@ fn verified_and_prepared_capabilities_reject_cross_config_reuse() {
     let mut narrower = config();
     narrower.max_memo_bytes = 8;
     assert!(matches!(
-        build_block_from_verified_with_pool(narrower, &parent, tokens.clone(), 1, 1_000_000, &pool),
+        build_block_from_verified_with_pool(
+            narrower,
+            &parent,
+            tokens.clone(),
+            (1, 1_000_000),
+            false,
+            &pool
+        ),
         Err(ExecutionError::CapabilityConfigMismatch)
     ));
     assert!(matches!(
@@ -1723,8 +1733,15 @@ fn verified_and_prepared_capabilities_reject_cross_config_reuse() {
         Err(ExecutionError::TransactionValidation(_))
     ));
 
-    let built = build_block_from_verified_with_pool(config(), &parent, tokens, 1, 1_000_000, &pool)
-        .expect("same-policy proposal");
+    let built = build_block_from_verified_with_pool(
+        config(),
+        &parent,
+        tokens,
+        (1, 1_000_000),
+        false,
+        &pool,
+    )
+    .expect("same-policy proposal");
     let prepared = prepare_block(
         config(),
         &parent,
@@ -1764,15 +1781,9 @@ fn proposal_builder_skips_bad_candidates_without_order_dependence() {
     assert_eq!(bad_first.block().header.tx_count, 1);
 
     let pool = ExecutionPool::new(1);
-    let empty = build_block_from_verified_allowing_empty_with_pool(
-        config(),
-        &parent,
-        [],
-        1,
-        1_000_000,
-        &pool,
-    )
-    .expect("empty proposal");
+    let empty =
+        build_block_from_verified_with_pool(config(), &parent, [], (1, 1_000_000), true, &pool)
+            .expect("empty proposal");
     assert_eq!(empty.block().body.0, [] as [SignedTransfer; 0]);
 }
 
