@@ -954,28 +954,6 @@ impl ValidatorRuntime {
             .await
     }
 
-    pub(crate) async fn resolve_peer_request(
-        &self,
-        request: types::SyncRequestCore,
-    ) -> Result<Vec<AvailableObject>> {
-        let consensus = self
-            .consensus()
-            .context("validator consensus host is not running")?;
-        let selector = request.selector.clone();
-        let objects = self
-            .coordinator
-            .resolve_sync_request(consensus.lifecycle_generation, request)
-            .await?;
-        self.coordinator
-            .with_engine_protocol_object(
-                &consensus.host,
-                consensus.lifecycle_generation,
-                &selector,
-                objects,
-            )
-            .await
-    }
-
     pub(crate) async fn resolve_peer_sync(
         &self,
         selector: SyncObjectSelector,

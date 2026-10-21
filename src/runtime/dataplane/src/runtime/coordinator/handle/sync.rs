@@ -82,37 +82,15 @@ impl CoordinatorHandle {
     ) -> Result<Vec<AvailableObject>> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            this.resolve_sync_blocking(lifecycle_generation, selector, || {})
+            this.resolve_sync_blocking(lifecycle_generation, selector)
         })
         .await?
     }
 
-    pub(in crate::runtime) async fn resolve_sync_request(
-        &self,
-        generation: u64,
-        request: types::SyncRequestCore,
-    ) -> Result<Vec<AvailableObject>> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            this.resolve_sync_request_blocking(generation, request.selector.clone(), || {})
-        })
-        .await?
-    }
-
-    pub(in crate::runtime) fn resolve_sync_blocking(
-        &self,
-        generation: u64,
-        selector: SyncObjectSelector,
-        before_materialize: impl FnOnce(),
-    ) -> Result<Vec<AvailableObject>> {
-        self.resolve_sync_request_blocking(generation, selector, before_materialize)
-    }
-
-    fn resolve_sync_request_blocking(
+    fn resolve_sync_blocking(
         &self,
         lifecycle_generation: u64,
         selector: SyncObjectSelector,
-        before_materialize: impl FnOnce(),
     ) -> Result<Vec<AvailableObject>> {
         selector.validate()?;
         let plan = self.call(false, |reply| CoordinatorCommand::CaptureSync {
@@ -120,7 +98,6 @@ impl CoordinatorHandle {
             selector,
             reply,
         })?;
-        before_materialize();
         match plan {
             SyncResolvePlan::Immediate(objects) => Ok(objects),
             SyncResolvePlan::Blocks(plan) => self.materialize_block_sync(plan),

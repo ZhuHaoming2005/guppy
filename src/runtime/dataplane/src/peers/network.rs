@@ -629,12 +629,6 @@ pub(super) trait NodeRuntimeIngress: Send + Sync {
         &self,
         selector: SyncObjectSelector,
     ) -> Result<Vec<consensus_api::AvailableObject>>;
-    async fn resolve_peer_request(
-        &self,
-        request: types::SyncRequestCore,
-    ) -> Result<Vec<consensus_api::AvailableObject>> {
-        self.resolve_peer_sync(request.selector).await
-    }
 }
 
 pub(super) struct ValidatorRuntimeIngress {
@@ -684,16 +678,6 @@ impl NodeRuntimeIngress for ValidatorRuntimeIngress {
             .upgrade()
             .context("validator runtime stopped")?
             .resolve_peer_sync(selector)
-            .await
-    }
-    async fn resolve_peer_request(
-        &self,
-        request: types::SyncRequestCore,
-    ) -> Result<Vec<consensus_api::AvailableObject>> {
-        self.runtime
-            .upgrade()
-            .context("validator runtime stopped")?
-            .resolve_peer_request(request)
             .await
     }
 }
@@ -800,7 +784,7 @@ impl PeerIngress for NodePeerIngress {
                     let _permit = permit;
                     let resolved = tokio::time::timeout(
                         SYNC_VALIDATION_TIMEOUT,
-                        runtime.resolve_peer_request(request.clone()),
+                        runtime.resolve_peer_sync(request.selector.clone()),
                     )
                     .await;
                     let response = match resolved {

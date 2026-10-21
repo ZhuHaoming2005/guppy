@@ -64,9 +64,8 @@ query uses one read transaction. Debug/Performance use one process-local connect
 with fair priority/read scheduling. Async callers use oneshots and large responses
 keep their byte reservation until dropped.
 
-Finalization commits verified public protocol objects and the contiguous ledger
-batch atomically. Records retain decision evidence/finality bundles; earlier public
-attachments are stored separately. Receipts reuse validated block evidence but
+Finalization commits the contiguous ledger batch atomically. Records retain
+decision evidence/finality bundles. Receipts reuse validated block evidence but
 still read the current ledger projection and sign each response.
 
 Four bounded sidecar jobs share identical bytes by generation/block ID; different
@@ -202,6 +201,10 @@ data to force progress and never prunes the durable ledger.
 Historical public blocks use verified single-block SYNC and replay. SYNC has no
 execution-snapshot, ancestry or content-object selectors; existing ledger rows are
 never rewritten to synthesize state.
+
+SYNC resolves one selector through a shared local/peer path. Each action owns its
+retry, authorization and completion. Block import and transport reassembly hold
+one object; historical parent replay remains an ordered sequence of blocks.
 
 ## Diagnostics and component benchmarks
 

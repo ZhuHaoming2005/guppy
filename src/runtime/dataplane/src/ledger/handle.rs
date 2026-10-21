@@ -92,13 +92,11 @@ impl LedgerHandle {
         self.try_enqueue_read(ReadCommand::Account { address, reply }, receiver)
     }
 
-    /// Enqueues one bounded finalized ancestry lookup on the read lane.
+    /// Enqueues one bounded finalized block lookup on the read lane.
     ///
-    /// The response is newest-first, excludes `stop_block_id_exclusive`, and
-    /// ends early when the store does not retain the next parent or the next
-    /// canonical block would cross `max_response_bytes`. Its byte reservation
-    /// remains held by the returned response wrapper while the caller consumes
-    /// the decoded blocks.
+    /// A missing block or one exceeding `max_response_bytes` returns no object.
+    /// The response wrapper holds its byte reservation while the caller consumes
+    /// the decoded block.
     ///
     /// # Errors
     /// Returns a bounded-queue error.
