@@ -1,7 +1,7 @@
 //! Bounded synchronization response construction and reassembly.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -127,7 +127,7 @@ struct PreparedObject {
 pub struct SyncResponsePlan {
     manifest: SyncManifestCore,
     manifest_id: Hash32,
-    objects: Vec<PreparedObject>,
+    object: PreparedObject,
     total_bytes: u64,
 }
 
@@ -136,55 +136,34 @@ impl SyncResponsePlan {
     /// Rejects invalid bounds, inconsistent object projections or exhausted capacity.
     pub fn new(
         request: &SyncRequestCore,
-        objects: Vec<AvailableObject>,
+        mut objects: Vec<AvailableObject>,
         limits: &ConsensusCriticalLimits,
     ) -> Result<Self> {
         request.validate()?;
         validate_projection(request, &objects)?;
         ensure!(limits.max_sync_chunk_bytes > 0, "zero sync chunk limit");
-        let mut seen = BTreeSet::new();
-        let mut entries = Vec::with_capacity(objects.len());
-        let mut prepared = Vec::with_capacity(objects.len());
-        let mut session_bytes = 0_u64;
-        for (ordinal, object) in objects.into_iter().enumerate() {
-            ensure!(
-                seen.insert(object.object_ref.object_id),
-                "duplicate sync object ID"
-            );
-            let object_kind = manifest_kind(object.object_ref.object_kind);
-            let total_bytes = u64::try_from(object.canonical_bytes.len())?;
-            ensure!(total_bytes > 0, "empty sync object");
-            session_bytes = session_bytes
-                .checked_add(total_bytes)
-                .context("sync response byte count overflow")?;
-            let chunk_size =
-                u32::try_from(total_bytes.min(u64::from(limits.max_sync_chunk_bytes)))?;
-            let chunk_count = u32::try_from(
-                total_bytes
-                    .checked_add(u64::from(chunk_size) - 1)
-                    .and_then(|value| value.checked_div(u64::from(chunk_size)))
-                    .context("sync chunk count overflow")?,
-            )?;
-            entries.push(SyncObjectManifestEntry {
-                ordinal: u32::try_from(ordinal)?,
-                object_kind,
+        let object = objects.pop().context("SYNC response is empty")?;
+        let total_bytes = u64::try_from(object.canonical_bytes.len())?;
+        ensure!(total_bytes > 0, "empty sync object");
+        let chunk_size = u32::try_from(total_bytes.min(u64::from(limits.max_sync_chunk_bytes)))?;
+        let chunk_count = u32::try_from(
+            total_bytes
+                .checked_add(u64::from(chunk_size) - 1)
+                .and_then(|value| value.checked_div(u64::from(chunk_size)))
+                .context("sync chunk count overflow")?,
+        )?;
+        let manifest = SyncManifestCore {
+            scope: request.scope.clone(),
+            selector: request.selector.clone(),
+            entries: vec![SyncObjectManifestEntry {
+                ordinal: 0,
+                object_kind: manifest_kind(object.object_ref.object_kind),
                 object_id: object.object_ref.object_id,
                 total_bytes,
                 chunk_size,
                 chunk_count,
                 full_hash: sync_object_hash(&object.canonical_bytes)?,
-            });
-            prepared.push(PreparedObject {
-                object_id: object.object_ref.object_id,
-                canonical_bytes: object.canonical_bytes,
-                chunk_size,
-                chunk_count,
-            });
-        }
-        let manifest = SyncManifestCore {
-            scope: request.scope.clone(),
-            selector: request.selector.clone(),
-            entries,
+            }],
         };
         manifest.validate_budgets(
             limits.max_recovery_manifest_entries,
@@ -196,8 +175,13 @@ impl SyncResponsePlan {
         Ok(Self {
             manifest,
             manifest_id,
-            objects: prepared,
-            total_bytes: session_bytes,
+            object: PreparedObject {
+                object_id: object.object_ref.object_id,
+                canonical_bytes: object.canonical_bytes,
+                chunk_size,
+                chunk_count,
+            },
+            total_bytes,
         })
     }
 
@@ -220,14 +204,13 @@ impl SyncResponsePlan {
     #[cfg(test)]
     #[must_use]
     fn object_ids(&self) -> Vec<Hash32> {
-        self.objects.iter().map(|object| object.object_id).collect()
+        vec![self.object.object_id]
     }
 
     #[must_use]
     pub fn iter_chunks(&self) -> SyncChunkIter<'_> {
         SyncChunkIter {
             plan: self,
-            object_index: 0,
             chunk_index: 0,
             failed: false,
         }
@@ -243,7 +226,6 @@ impl SyncResponsePlan {
 /// response-sized vector while the session writer is backpressured.
 pub struct SyncChunkIter<'a> {
     plan: &'a SyncResponsePlan,
-    object_index: usize,
     chunk_index: u32,
     failed: bool,
 }
@@ -252,24 +234,16 @@ impl Iterator for SyncChunkIter<'_> {
     type Item = Result<SyncChunk>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.failed {
+        if self.failed || self.chunk_index >= self.plan.object.chunk_count {
             return None;
         }
-        loop {
-            let object = self.plan.objects.get(self.object_index)?;
-            if self.chunk_index >= object.chunk_count {
-                self.object_index = self.object_index.saturating_add(1);
-                self.chunk_index = 0;
-                continue;
-            }
-            let chunk_index = self.chunk_index;
-            self.chunk_index = self.chunk_index.saturating_add(1);
-            let chunk = prepare_chunk(self.plan, object, chunk_index);
-            if chunk.is_err() {
-                self.failed = true;
-            }
-            return Some(chunk);
+        let chunk_index = self.chunk_index;
+        self.chunk_index = self.chunk_index.saturating_add(1);
+        let chunk = prepare_chunk(self.plan, &self.plan.object, chunk_index);
+        if chunk.is_err() {
+            self.failed = true;
         }
+        Some(chunk)
     }
 }
 
@@ -312,10 +286,8 @@ struct ReassemblyObject {
 pub struct SyncReassembler {
     manifest: SyncManifestCore,
     manifest_id: Hash32,
-    objects: Vec<ReassemblyObject>,
-    object_indices: BTreeMap<Hash32, usize>,
+    object: ReassemblyObject,
     max_session_bytes: u64,
-    total_received_bytes: u64,
     byte_lease: SyncByteLease,
 }
 
@@ -335,62 +307,44 @@ impl SyncReassembler {
             limits.max_sync_chunk_bytes,
         )?;
         validate_manifest_shape(&manifest)?;
-        let mut object_indices = BTreeMap::new();
-        let mut declared_bytes = 0_u64;
-        for (index, entry) in manifest.entries.iter().enumerate() {
-            ensure!(
-                object_indices.insert(entry.object_id, index).is_none(),
-                "duplicate manifest object ID"
-            );
-            declared_bytes = declared_bytes
-                .checked_add(entry.total_bytes)
-                .context("sync manifest byte count overflow")?;
-            ensure!(
-                entry.chunk_size
-                    == u32::try_from(
-                        entry
-                            .total_bytes
-                            .min(u64::from(limits.max_sync_chunk_bytes)),
-                    )?,
-                "sync manifest uses a non-canonical chunk size"
-            );
-        }
-        let Some(byte_lease) = byte_budget.try_reserve(peer, declared_bytes) else {
+        let entry = &manifest.entries[0];
+        ensure!(
+            entry.chunk_size
+                == u32::try_from(
+                    entry
+                        .total_bytes
+                        .min(u64::from(limits.max_sync_chunk_bytes))
+                )?,
+            "sync manifest uses a non-canonical chunk size"
+        );
+        let Some(byte_lease) = byte_budget.try_reserve(peer, entry.total_bytes) else {
             return Ok(None);
         };
-        let objects = manifest
-            .entries
-            .iter()
-            .map(|entry| {
-                let object_bytes = usize::try_from(entry.total_bytes)?;
-                let chunk_count = usize::try_from(entry.chunk_count)?;
-                let mut canonical_bytes = Vec::new();
-                canonical_bytes
-                    .try_reserve_exact(object_bytes)
-                    .context("sync object allocation failed")?;
-                canonical_bytes.resize(object_bytes, 0);
-                let mut received_chunks = Vec::new();
-                received_chunks
-                    .try_reserve_exact(chunk_count)
-                    .context("sync chunk bitmap allocation failed")?;
-                received_chunks.resize(chunk_count, false);
-                Ok(ReassemblyObject {
-                    entry: entry.clone(),
-                    canonical_bytes,
-                    received_chunks,
-                    received_chunk_count: 0,
-                    received_bytes: 0,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let object_bytes = usize::try_from(entry.total_bytes)?;
+        let chunk_count = usize::try_from(entry.chunk_count)?;
+        let mut canonical_bytes = Vec::new();
+        canonical_bytes
+            .try_reserve_exact(object_bytes)
+            .context("sync object allocation failed")?;
+        canonical_bytes.resize(object_bytes, 0);
+        let mut received_chunks = Vec::new();
+        received_chunks
+            .try_reserve_exact(chunk_count)
+            .context("sync chunk bitmap allocation failed")?;
+        received_chunks.resize(chunk_count, false);
+        let object = ReassemblyObject {
+            entry: entry.clone(),
+            canonical_bytes,
+            received_chunks,
+            received_chunk_count: 0,
+            received_bytes: 0,
+        };
         let manifest_id = sync_manifest_id(&manifest)?;
         Ok(Some(Self {
             manifest,
             manifest_id,
-            objects,
-            object_indices,
+            object,
             max_session_bytes: limits.max_sync_session_bytes,
-            total_received_bytes: 0,
             byte_lease,
         }))
     }
@@ -403,14 +357,11 @@ impl SyncReassembler {
             chunk.scope == self.manifest.scope && chunk.manifest_id == self.manifest_id,
             "sync chunk scope/manifest mismatch"
         );
-        let object_index = *self
-            .object_indices
-            .get(&chunk.object_id)
-            .context("unknown sync chunk object")?;
-        let object = self
-            .objects
-            .get_mut(object_index)
-            .context("sync object index is outside manifest")?;
+        let object = &mut self.object;
+        ensure!(
+            chunk.object_id == object.entry.object_id,
+            "unknown sync chunk object"
+        );
         let chunk_index = usize::try_from(chunk.chunk_index)?;
         ensure!(
             chunk_index < object.received_chunks.len(),
@@ -443,24 +394,19 @@ impl SyncReassembler {
             return Ok(false);
         }
         let received = u64::try_from(chunk.chunk_bytes.len())?;
-        let total_received_bytes = self
-            .total_received_bytes
-            .checked_add(received)
-            .context("sync receive byte counter overflow")?;
-        ensure!(
-            total_received_bytes <= self.max_session_bytes,
-            "sync receive session byte limit exceeded"
-        );
         let object_received_bytes = object
             .received_bytes
             .checked_add(received)
             .context("sync object byte counter overflow")?;
+        ensure!(
+            object_received_bytes <= self.max_session_bytes,
+            "sync receive session byte limit exceeded"
+        );
         let received_chunk_count = object
             .received_chunk_count
             .checked_add(1)
             .context("sync received chunk count overflow")?;
         target.copy_from_slice(&chunk.chunk_bytes);
-        self.total_received_bytes = total_received_bytes;
         object.received_bytes = object_received_bytes;
         object.received_chunks[chunk_index] = true;
         object.received_chunk_count = received_chunk_count;
@@ -469,10 +415,8 @@ impl SyncReassembler {
 
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.objects.iter().all(|object| {
-            object.received_bytes == object.entry.total_bytes
-                && object.received_chunk_count == object.entry.chunk_count
-        })
+        self.object.received_bytes == self.object.entry.total_bytes
+            && self.object.received_chunk_count == self.object.entry.chunk_count
     }
 
     #[must_use]
@@ -490,11 +434,7 @@ impl SyncReassembler {
         );
         ensure!(self.is_complete(), "sync manifest is incomplete");
         let byte_lease = self.byte_lease;
-        let objects = self
-            .objects
-            .into_iter()
-            .map(|object| reassemble_object(&self.manifest.selector, object))
-            .collect::<Result<Vec<_>>>()?;
+        let objects = vec![reassemble_object(&self.manifest.selector, self.object)?];
         validate_projection(request, &objects)?;
         Ok(ReassembledSync {
             scope: self.manifest.scope,
@@ -767,6 +707,44 @@ mod tests {
         assert_eq!(response.manifest_id, plan.manifest_id());
         assert_eq!(response.objects, vec![object]);
         assert_eq!(plan.object_ids(), vec![Hash32(block_id.0)]);
+    }
+
+    #[test]
+    fn single_object_sync_rejects_extra_entries_and_unknown_chunk_ids() {
+        let limits = limits();
+        let (block_id, object) = block(GENESIS_BLOCK_ID, 1, 0x24);
+        let request = request(SyncObjectSelector::Block { block_id });
+        let plan = SyncResponsePlan::new(&request, vec![object.clone()], &limits).unwrap();
+        assert!(SyncResponsePlan::new(&request, vec![], &limits).is_err());
+        assert!(SyncResponsePlan::new(&request, vec![object.clone(), object], &limits).is_err());
+        let budget = Arc::new(SyncByteBudget::new(limits.max_sync_session_bytes).unwrap());
+        for count in [0, 2] {
+            let mut manifest = plan.manifest().clone();
+            manifest.entries.resize(count, manifest.entries[0].clone());
+            if count == 2 {
+                manifest.entries[1].ordinal = 1;
+            }
+            assert!(SyncReassembler::try_new(manifest, &limits, &budget, NodeId(2)).is_err());
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+        let mut reassembler =
+            SyncReassembler::try_new(plan.manifest().clone(), &limits, &budget, NodeId(2))
+                .unwrap()
+                .unwrap();
+        let mut foreign = plan.iter_chunks().next().unwrap().unwrap();
+        foreign.object_id = Hash32([0x99; 32]);
+        foreign.chunk_hash =
+            sync_chunk_hash(foreign.object_id, foreign.chunk_index, &foreign.chunk_bytes).unwrap();
+        assert!(reassembler.accept_chunk(&foreign).is_err());
+        assert!(!reassembler.is_complete());
+        let mut chunks = plan.iter_chunks();
+        for chunk in chunks.by_ref() {
+            assert!(reassembler.accept_chunk(&chunk.unwrap()).unwrap());
+        }
+        assert!(chunks.next().is_none());
+        assert!(reassembler.is_complete());
+        assert_eq!(reassembler.finish(&request).unwrap().objects.len(), 1);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     #[test]
