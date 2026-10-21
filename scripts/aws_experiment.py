@@ -42,7 +42,7 @@ BENCHMARK_DEFAULTS = {
 
 
 def parse_args(arguments=None) -> tuple[argparse.Namespace, list[str]]:
-    """集中定义管理命令参数，测量选项交给共享 benchmark 解析器。"""
+    """Define management arguments and delegate measurement options to the shared benchmark parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     compiler = commands.add_parser("build", help="Build locked/offline release binaries on x86_64 Linux")
@@ -90,11 +90,11 @@ def parse_args(arguments=None) -> tuple[argparse.Namespace, list[str]]:
 def parse_remote_benchmark(
     arguments: list[str], count: int,
 ) -> tuple[argparse.Namespace, list[str], list[int]]:
-    """复用本地 benchmark 参数校验，再施加远端实验的固定拓扑和新目录约束。"""
+    """Reuse benchmark validation, then require the recorded topology and a fresh results directory."""
     benchmark = perf.parse_args(arguments, defaults={
         **BENCHMARK_DEFAULTS, "committee_size": count,
     })
-    # append 参数在解析后补默认协议，避免显式 --protocol guppy 仍附带 all。
+    # Set the append option's default after parsing so explicit --protocol guppy does not include all.
     if benchmark.protocol is None:
         benchmark.protocol = ["all"]
     protocols, sizes = perf.validate_args(benchmark, remote=True)
@@ -103,13 +103,13 @@ def parse_remote_benchmark(
     return benchmark, protocols, sizes
 
 
-# 同一采样器用于控制器和验证机；CPU 使用本机单调时间，UTC 仅供归档对齐。
+# Share the sampler across controller and validators; use monotonic time for CPU and UTC for archive alignment.
 RESOURCE_SCRIPT = r'''
 import csv, os, subprocess, sys, time
 from pathlib import Path
 pid = int(sys.argv[1])
 writer = csv.writer(sys.stdout)
-# ENA 整形计数为累计值；缺少 ethtool 或非 ENA 网卡时留空，不影响 CPU/网络采样。
+# ENA shaping counters are cumulative; leave unavailable values blank without interrupting CPU/network sampling.
 ENA_COUNTERS = ("bw_in_allowance_exceeded", "bw_out_allowance_exceeded", "pps_allowance_exceeded",
                 "conntrack_allowance_exceeded", "linklocal_allowance_exceeded")
 writer.writerow(["unix_ns", "process_cpu_seconds", "process_cpu_percent", "rss_bytes", "host_cpu_percent",
@@ -137,11 +137,11 @@ def ena_counters(names):
 previous = None
 while Path(f"/proc/{pid}/stat").exists():
     try:
-        # comm 字段可能包含空格；先去掉整个括号字段，再按 stat 的固定字段索引读取。
+        # Strip the parenthesized comm field, which may contain spaces, before indexing stat fields.
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
         rss = int(fields[21]) * os.sysconf("SC_PAGE_SIZE")
         cpu = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-        # guest/guest_nice 已计入 user/nice，截取前八项避免重复计算 CPU 总量。
+        # Use the first eight counters: guest/guest_nice are already included in user/nice.
         ticks = list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
         interfaces = Path("/proc/net/dev").read_text().splitlines()[2:]
         names = [line.split(":", 1)[0].strip() for line in interfaces]
@@ -153,7 +153,7 @@ while Path(f"/proc/{pid}/stat").exists():
         shaping = ena_counters([name for name in names if name != "lo"])
         now, monotonic_ns = time.time_ns(), time.monotonic_ns()
         busy, total = sum(ticks) - ticks[3] - ticks[4], sum(ticks)
-        # 墙钟只用于归档，CPU 使用率由本机单调时间差计算，不受 NTP 校时影响。
+        # Use wall time only for archives; monotonic elapsed time keeps CPU usage unaffected by NTP adjustments.
         elapsed_seconds = (monotonic_ns - previous[0]) / 1e9 if previous else 0
         process_percent = 100 * (cpu - previous[1]) / elapsed_seconds if elapsed_seconds > 0 else ""
         host_percent = (
@@ -174,7 +174,7 @@ CLOCK_SCRIPT = """chronyc tracking
 chronyc sources -v
 """
 
-# 在一次 SSH 调用内逐项尝试收尾；单个命令失败也继续停止服务、取回其他产物。
+# Attempt each cleanup step in one SSH call; continue stopping services and collecting artifacts after failures.
 NODE_STOP_SCRIPT = r'''
 import json, subprocess, sys
 unit, root = sys.argv[1:]
@@ -212,9 +212,9 @@ def command(arguments: list[str], *, stdin=None, timeout: float | None = 120) ->
 
 
 def parallel(action, values):
-    """等待所有并发操作结束，再报告失败，让调用方能够回收部分启动的服务。"""
+    """Wait for all operations before reporting failures so callers can clean up partially started services."""
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(values))) as pool:
-        # 先提交所有机器的操作；后续逐一等待，避免首个异常留下仍在启动的任务。
+        # Submit all machines first, then await each result so an early exception cannot leave startup tasks running.
         futures = [pool.submit(action, value) for value in values]
         errors = []
         for future in futures:
@@ -236,12 +236,12 @@ def aws(region: str, profile: str | None, *arguments: str, timeout=120) -> dict:
 
 
 def load_hosts(path: Path) -> dict:
-    """读取实验拓扑，仅检查节点编号和控制器角色隔离。"""
+    """Read the experiment topology, checking only node IDs and controller isolation."""
     hosts = read_json(path)
     nodes = hosts["nodes"]
     if len(nodes) < 2 or [node["node_id"] for node in nodes] != list(range(1, len(nodes) + 1)):
         raise ValueError("validator IDs must be 1..n, with n >= 2")
-    # 控制器参与机器去重，但委员会仅由 nodes 构成，不能共用实例或地址。
+    # Include the controller in machine deduplication; only nodes form the committee, with no shared instances or addresses.
     machines = [hosts["controller"], *nodes]
     for field in ("instance_id", "private_ip"):
         if len({host[field] for host in machines}) != len(machines):
@@ -250,7 +250,7 @@ def load_hosts(path: Path) -> dict:
 
 
 class SSH:
-    """操作者用公网部署，控制器用私网运行；两条路径共用相同的引用规则。"""
+    """Use public addresses for deployment and private addresses on the controller, with shared quoting rules."""
 
     def __init__(self, key: Path, *, private: bool = False):
         self.key = key.resolve()
@@ -263,7 +263,7 @@ class SSH:
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
         ]
         if private and platform.system() == "Linux":
-            # 用户/端口固定，按私网 IP 区分连接；短名称为 OpenSSH 的临时后缀留空间。
+            # User/port are fixed, so distinguish connections by private IP; keep names short for OpenSSH's temporary suffix.
             sockets = self.key.parent / "ssh-control"
             sockets.mkdir(mode=0o700, exist_ok=True)
             self.options += ["-o", "ControlMaster=auto", "-o", "ControlPersist=60",
@@ -271,14 +271,14 @@ class SSH:
 
     def run(self, host: dict, arguments: list[str], *, stdin=None, timeout=120) -> str:
         address = host["private_ip" if self.private else "public_ip"]
-        # 本地传 argv；远端 ssh 会经 shell 解释命令，因此只在远端边界做 shlex 引用。
+        # Pass argv locally; apply shlex quoting only at the remote shell boundary.
         return command([
             "ssh", *self.options,
             f"ubuntu@{address}", shlex.join(arguments),
         ], stdin=stdin, timeout=timeout)
 
     def script(self, host: dict, script: str, *, timeout=120) -> str:
-        # 经标准输入发送脚本；bash -e 在首个失败命令处退出，阻止继续执行依赖步骤。
+        # Send the script via stdin; bash -e stops at the first failure before dependent steps run.
         return self.run(host, ["bash", "-se"], stdin=script.encode(), timeout=timeout)
 
     def wait_ready(self, host: dict) -> None:
@@ -297,7 +297,7 @@ class SSH:
 
 
 def create(args) -> None:
-    """保存幂等请求，启动 n+1 台实例，并在等待就绪前持久化精确实例 ID。"""
+    """Save an idempotent request, launch n+1 instances, and persist their exact IDs before awaiting readiness."""
     if args.nodes < 2:
         raise ValueError("at least two validators are required")
     root = args.output.resolve()
@@ -308,7 +308,7 @@ def create(args) -> None:
     image = aws(AWS_SETTINGS["region"], args.profile, "ec2", "describe-images", "--image-ids", args.ami_id)["Images"][0]
     request_path = root / "launch-request.json"
     old = read_json(request_path) if request_path.exists() else None
-    # 创建响应丢失时复用已落盘的 token 和完整请求，避免重试启动第二批收费实例。
+    # Reuse the saved token and full request after a lost response to avoid launching another billable batch on retry.
     experiment = old["ClientToken"] if old else "guppy-" + uuid.uuid4().hex[:16]
     tags = [{"Key": "Experiment", "Value": experiment}]
     request = {
@@ -325,7 +325,7 @@ def create(args) -> None:
     }
     if old is not None and old != request:
         raise ValueError("saved launch request differs; preserve it and use a new output directory")
-    # 先保存完整幂等请求；网络失败后的重试继续使用同一个 ClientToken。
+    # Save the full idempotent request first; retries after network failures reuse the same ClientToken.
     write_json(request_path, request)
     result = aws(AWS_SETTINGS["region"], args.profile, "ec2", "run-instances", "--cli-input-json", "file://" + str(request_path))
     write_json(root / "launch-response.json", result)
@@ -343,14 +343,14 @@ def create(args) -> None:
         "nodes": [{"node_id": index, "instance_id": value} for index, value in enumerate(ids[1:], 1)],
     }
     write_json(root / "hosts.json", hosts)
-    # 实例 ID 已落盘后再等待健康检查；等待超时仍可按记录回收。
+    # Persist instance IDs before health checks so recorded instances can still be terminated after a timeout.
     aws(AWS_SETTINGS["region"], args.profile, "ec2", "wait", "instance-status-ok", "--instance-ids", *ids, timeout=900)
     refresh(args.output / "hosts.json", args.profile)
     print(root / "hosts.json")
 
 
 def refresh(path: Path, profile: str | None) -> None:
-    """仅刷新已记录实例的地址；实例角色和委员会编号保持不变。"""
+    """Refresh recorded instance addresses while preserving roles and committee IDs."""
     hosts = read_json(path)
     machines = [hosts["controller"], *hosts["nodes"]]
     ids = [host["instance_id"] for host in machines]
@@ -363,7 +363,7 @@ def refresh(path: Path, profile: str | None) -> None:
 
 
 def terminate(args) -> None:
-    # 创建阶段可能还没有 IP：回收依赖记录的实例 ID 和逐实例标签校验，不扫描地域。
+    # IPs may be absent during creation; terminate by recorded IDs and per-instance tag checks without scanning the region.
     hosts = read_json(args.hosts)
     ids = [host["instance_id"] for host in [hosts["controller"], *hosts["nodes"]]]
     response = aws(hosts["region"], args.profile, "ec2", "describe-instances", "--instance-ids", *ids)
@@ -386,7 +386,7 @@ def archive_files(path: Path, files: list[tuple[Path, str]]) -> None:
 
 
 def build(args) -> None:
-    """在 Linux 构建并复制 AWS 优化节点二进制，编译输出写入日志。"""
+    """Build and copy the AWS-optimized node binary on Linux, logging compiler output."""
     if platform.system() != "Linux" or platform.machine() not in {"x86_64", "amd64"}:
         raise ValueError("build requires x86_64 Linux")
     output = args.output.resolve()
@@ -406,10 +406,10 @@ def build(args) -> None:
 
 
 def package_deployment(args) -> tuple[Path, Path]:
-    """分别打包控制器工具和验证节点二进制。"""
+    """Package controller tools and validator binaries separately."""
     binary = args.node_binary.resolve()
     bundle = args.hosts.parent / "controller.tar.gz"
-    # 控制器用 node 生成 genesis、Python 签名负载；验证机仅需 node。
+    # The controller uses the node binary for genesis and Python for signing load; validators need only the node binary.
     sources = list((perf.ROOT / "scripts/common").glob("*.py")) + [Path(__file__).resolve()]
     sources += [perf.ROOT / "src/consensus/registry/Cargo.toml"]
     for name in perf.PROTOCOLS:
@@ -419,19 +419,19 @@ def package_deployment(args) -> tuple[Path, Path]:
         (args.hosts.resolve(), "hosts.json"),
     ])
     node_bundle = args.hosts.parent / "validator.tar.gz"
-    # 验证机归档仅携带节点二进制；各 case 的身份与配置在运行时单独上传。
+    # Validator archives contain only the node binary; upload each case's identity and configuration at runtime.
     archive_files(node_bundle, [(binary, "bin/guppy-node")])
     return bundle, node_bundle
 
 
 def install_machine(host: dict, ssh: SSH, root: str, archive: Path, *, resume: bool = False) -> None:
-    """安装依赖、同步时钟并上传该角色的文件。"""
+    """Install dependencies, synchronize clocks, and upload files for this role."""
     ssh.wait_ready(host)
     directory = shlex.quote(root)
     marker = shlex.quote(root + "/.deployment-started")
     prepare = f"mkdir {directory}\ntouch {marker}"
     if resume:
-        # 只允许继续本脚本标记的安装目录；不接管其他已有目录。
+        # Reuse only installation directories marked by this script; reject other existing directories.
         prepare = f"if [ -e {directory} ]; then test -f {marker}; else {prepare}; fi"
     ssh.script(host, f"""sudo cloud-init status --wait
 {prepare}
@@ -448,7 +448,7 @@ chronyc waitsync 60 0.005
 
 
 def configure_controller(hosts: dict, ssh: SSH) -> None:
-    """准备负载生成环境和独立 SSH 身份，再向验证机分发控制器公钥。"""
+    """Prepare load generation and a separate SSH identity, then distribute the controller's public key to validators."""
     controller = hosts["controller"]
     root = hosts["remote_root"]
     ssh.script(controller, f"""cd {shlex.quote(root)}
@@ -463,7 +463,7 @@ else
 fi
 """, timeout=300)
     public = ssh.run(controller, ["cat", root + "/controller-key.pub"]).strip()
-    # 分发控制器现场生成的公钥，操作者的 EC2 私钥不进入服务器归档。
+    # Distribute the public key generated on the controller; keep the operator's EC2 private key out of server archives.
     authorize_controller = (
         "mkdir -p ~/.ssh\nchmod 700 ~/.ssh\n"
         f"grep -qxF -- {shlex.quote(public)} ~/.ssh/authorized_keys || "
@@ -474,7 +474,7 @@ fi
 
 
 def deploy(args) -> None:
-    """按打包、逐机安装、控制器配置三阶段部署；保留每台机器的失败现场。"""
+    """Deploy in three stages: packaging, per-machine installation, and controller setup; preserve failure evidence."""
     hosts = load_hosts(args.hosts)
     ssh = SSH(args.ssh_key)
     root = hosts["remote_root"]
@@ -516,7 +516,7 @@ def deploy(args) -> None:
             raise
 
     machines = [hosts["controller"], *hosts["nodes"]]
-    # 等待所有机器完成部署，任何机器失败都会阻止进入控制器配置阶段。
+    # Wait for every deployment; any machine failure prevents controller setup.
     parallel(install, machines)
     configure_controller(hosts, ssh)
     controller = hosts["controller"]
@@ -524,7 +524,7 @@ def deploy(args) -> None:
 
 
 class RemoteCluster:
-    """管理一个 case 的文件、服务和采样器；EC2 创建与回收由独立命令负责。"""
+    """Manage one case's files, services, and samplers; separate commands create and terminate EC2 instances."""
 
     def __init__(self, layout: perf.Layout, hosts: dict, ssh: SSH, *, mode: str = "performance"):
         self.layout = layout
@@ -551,19 +551,19 @@ class RemoteCluster:
             detail = "remote cleanup failed: " + "; ".join(errors)
             if exc is None:
                 raise perf.BenchmarkError(detail)
-            # 落盘失败时仍保留原始异常及清理诊断，不能让记录错误覆盖实验失败原因。
+            # Preserve the original exception and cleanup diagnostics if writing fails, without masking the experiment failure.
             exc.add_note(detail)
 
     def start(self, timeout: float) -> None:
-        """先上传并检查节点配置，再启动服务，最后等待全节点与全部对等连接就绪。"""
+        """Upload and check node configurations, start services, then await all nodes and peer connections."""
         parallel(self._upload_node, self.hosts["nodes"])
         self.controller_log = (self.layout.root / "resources-controller.csv").open("wb")
-        # 独立采样控制器进程资源，用于观察负载发送器是否成为实验瓶颈。
+        # Sample controller process resources separately to detect load-generator bottlenecks.
         self.controller_monitor = subprocess.Popen(
             [sys.executable, "-u", "-c", RESOURCE_SCRIPT, str(os.getpid())],
             stdout=self.controller_log,
         )
-        # 在并发启动之前记录所有专属 unit；部分启动成功时退出路径也能尝试逐个停止。
+        # Record all dedicated units before concurrent startup so cleanup can stop each after partial success.
         self.units = [(host, f"{self.unit}-n{host['node_id']}") for host in self.hosts["nodes"]]
         write_json(self.layout.root / "remote-services.json", {str(host["node_id"]): unit for host, unit in self.units})
 
@@ -571,7 +571,7 @@ class RemoteCluster:
         self._wait_ready(timeout)
 
     def _upload_node(self, host: dict) -> None:
-        """上传该节点的私有身份和共同 genesis，由节点检查配置并记录预检信息。"""
+        """Upload the node's private identity and shared genesis, then check configuration and record preflight output."""
         node = host["node_id"]
         source = self.layout.root / f"node-{node}"
         archive = self.layout.root / f"upload-node-{node}.tar.gz"
@@ -582,7 +582,7 @@ class RemoteCluster:
         ]
         archive_files(archive, files)
         parent = shlex.quote(self.hosts["remote_root"] + "/experiments")
-        # 创建权限受限的新 case 目录；同名目录已存在时失败，避免覆盖实验现场。
+        # Create a fresh case directory with restricted permissions; fail if it exists to preserve experiment evidence.
         self.ssh.script(host, f"umask 077\nmkdir -p {parent}\nmkdir {shlex.quote(self.remote)}\n")
         self.ssh.upload(host, archive, self.remote)
         archive.unlink()
@@ -594,7 +594,7 @@ class RemoteCluster:
         write_json(self.layout.root / f"preflight-node-{node}.json", {"host": host, "output": evidence})
 
     def _launch_node(self, item: tuple[dict, str]) -> None:
-        """使用 start 已记录的专属 unit 名，启动验证节点及其独立资源采样服务。"""
+        """Start the validator and its resource sampler using the dedicated unit names recorded by start."""
         host, unit = item
         root = self.remote + f"/node-{host['node_id']}"
         launch = [
@@ -609,7 +609,7 @@ class RemoteCluster:
             "--property=StandardOutput=append:" + root + "/resources.csv",
             "python3", "-u", "-c", RESOURCE_SCRIPT,
         ]
-        # 节点启动、获取 PID、启动采样器在同一连接完成；失败由 case 退出路径清理。
+        # Start the node, obtain its PID, and start the sampler in one connection; case cleanup handles failures.
         self.ssh.script(host, (
             shlex.join(launch) + "\n"
             f"pid=$(systemctl show {shlex.quote(unit)} --property=MainPID --value)\n"
@@ -618,10 +618,10 @@ class RemoteCluster:
         ))
 
     def _wait_ready(self, timeout: float) -> None:
-        """就绪要求全节点建立全部对等连接，不能只检查 HTTP 接口可访问。"""
+        """Require all nodes and peer connections to be ready, beyond HTTP reachability."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            # 先检查节点及采样器存活，避免把进程退出误判为单纯的就绪延迟。
+            # Check node and sampler liveness first so process exits are not mistaken for readiness delays.
             self.ensure_alive()
             try:
                 snapshots = perf.snapshots_at(self.layout.endpoints, 5)
@@ -646,19 +646,19 @@ class RemoteCluster:
         def check(item):
             host, unit = item
             states = self.ssh.run(host, ["systemctl", "is-active", unit, unit + "-resources"]).splitlines()
-            # is-active 的成功退出码只保证至少一个 unit 活跃，不能代替逐项状态检查。
+            # is-active succeeds if any unit is active; check each unit's state individually.
             if states != ["active", "active"]:
                 raise perf.BenchmarkError(f"{unit} validator/resource state: {states}")
         parallel(check, self.units)
         self.last_check = time.monotonic()
 
     def stop(self) -> list[str]:
-        """先导出进程内样本，再尽力停止每个服务；诊断错误只累积、不短路清理。"""
+        """Export in-process samples, then attempt to stop every service; accumulate diagnostic errors without aborting cleanup."""
         errors = []
         self._export_samples(errors)
         self._stop_controller_sampler(errors)
         if self.units:
-            # 全节点样本导出结束后并行收尾；每台机器内部仍先记录状态再停止。
+            # Clean up in parallel after all sample exports finish; record each machine's state before stopping it.
             parallel(lambda item: self._stop_node(*item, errors), self.units)
         self._aggregate_resources(errors)
         return errors
@@ -674,18 +674,18 @@ class RemoteCluster:
                 write_json(self.layout.root / f"raw-node-{index}.json", {"final": final, "samples": samples})
             except Exception as error:
                 errors.append(f"raw-node-{index}: {error}")
-                # 诊断写入也可能失败；只累积错误，继续回收采样器和每个节点的服务。
+                # Accumulate diagnostic write failures and continue cleaning up samplers and every node's services.
                 try:
                     write_json(self.layout.root / f"raw-node-{index}-error.json", {"error": str(error)})
                 except Exception as diagnostic_error:
                     errors.append(f"raw-node-{index}-error.json: {diagnostic_error}")
 
-        # 并行导出，但全部导出尝试完成前不能停止任何验证节点。
+        # Export in parallel, but do not stop any validator until every export attempt finishes.
         if self.layout.endpoints:
             parallel(export, list(enumerate(self.layout.endpoints, 1)))
 
     def _stop_controller_sampler(self, errors: list[str]) -> None:
-        """超时后强制停止采样器；停止或关闭日志失败也不阻断远端服务回收。"""
+        """Force-stop the sampler after timeout; stop or log-close failures must not block remote service cleanup."""
         if self.controller_monitor is not None:
             try:
                 try:
@@ -703,7 +703,7 @@ class RemoteCluster:
                 errors.append(f"controller resource log: {error}")
 
     def _stop_node(self, host: dict, unit: str, errors: list[str]) -> None:
-        """一次连接完成该节点的全部收尾，逐文件写入失败不影响其他产物。"""
+        """Clean up the node in one connection; individual file write failures do not block other artifacts."""
         node = host["node_id"]
         try:
             result = json.loads(self.ssh.run(host, [
@@ -711,7 +711,7 @@ class RemoteCluster:
             ], timeout=300))
         except Exception as error:
             errors.append(f"{unit} cleanup: {error}")
-            # 批量响应丢失时不能假定服务已停；分别尝试两个 stop，仍互不短路。
+            # A lost batch response does not confirm shutdown; attempt both stops independently.
             for name in (unit + "-resources", unit):
                 try:
                     self.ssh.run(host, ["sudo", "systemctl", "stop", name])
@@ -730,7 +730,7 @@ class RemoteCluster:
                 errors.append(f"{file}: {error}")
 
     def _aggregate_resources(self, errors: list[str]) -> None:
-        """汇总各机 CSV；将读取或写入失败交还清理错误列表，供退出路径统一报告。"""
+        """Merge machine CSVs and return read/write failures as cleanup errors for reporting on exit."""
         try:
             rows = []
             for path in sorted(self.layout.root.glob("resources-*.csv")):
@@ -741,7 +741,7 @@ class RemoteCluster:
 
 
 def timing_reports(protocol: str, count: int) -> dict:
-    """按协议预设自动生成逐节点声明；这些值是实验假设，不是实测结果。"""
+    """Generate per-node declarations from protocol presets; these are experiment assumptions, not measurements."""
     return {
         node: perf.setup.protocol_timing_report(perf.PROTOCOLS[protocol])
         for node in range(1, count + 1)
@@ -752,7 +752,7 @@ def execute_schedule(
     args: argparse.Namespace, benchmark: argparse.Namespace, hosts: dict,
     binary: Path, ssh: SSH, schedule: list[tuple[int, int, str]],
 ) -> None:
-    """逐项执行已保存的实验顺序，每项成功才更新 CSV；失败即停止，不隐式重试。"""
+    """Run the saved experiment order, updating CSV after each success; stop on failure without implicit retries."""
     output = args.results.resolve()
     summaries, blocks, timeline = [], [], []
     factory = lambda layout, _: RemoteCluster(layout, hosts, ssh, mode=benchmark.mode)
@@ -762,7 +762,7 @@ def execute_schedule(
         print(f"running {name}", flush=True)
         try:
             reports = timing_reports(protocol, len(hosts["nodes"]))
-            # 每台验证机使用独立预算；等待全部节点，不能套用单机进程数的 CPU 分配。
+            # Give each validator machine its own budget and await all nodes; local process CPU allocation does not apply.
             summary, case_blocks, case_timeline = perf.run_case(
                 benchmark, binary, protocol, benchmark.sleep_bound, size, repeat, name, root, 1,
                 cluster_factory=factory, require_all_nodes=True,
@@ -783,7 +783,7 @@ def execute_schedule(
 
 
 def run(args, arguments: list[str]) -> None:
-    """读取拓扑，冻结实验顺序，执行矩阵并记录整个系列的状态。"""
+    """Read the topology, freeze the experiment order, run the matrix, and record series status."""
     hosts = load_hosts(args.hosts)
     if platform.system() != "Linux":
         raise ValueError("run must execute on the Linux controller")
@@ -819,7 +819,7 @@ def run(args, arguments: list[str]) -> None:
 
 
 def job_status(job: dict, ssh: SSH) -> dict:
-    """退出码文件代表实验及清理已完成；缺失时查询 systemd，识别启动失败。"""
+    """The exit-code file marks experiment and cleanup completion; query systemd if absent to detect startup failure."""
     exit_file = shlex.quote(job["remote"] + "/exit-code")
     output = ssh.script(job["controller"], (
         f"if [ -f {exit_file} ]; then\n"
@@ -842,7 +842,7 @@ def job_status(job: dict, ssh: SSH) -> dict:
 
 
 def collect(args, *, wait: bool = False) -> None:
-    """只收集已结束任务；先远端打包，再下载、受限解包并发布本地目录。"""
+    """Collect completed jobs only: archive remotely, download, extract with restrictions, and publish the local directory."""
     job = read_json(args.job)
     ssh = SSH(args.ssh_key)
     output = (args.results or Path(job["results"])).resolve()
@@ -857,7 +857,7 @@ def collect(args, *, wait: bool = False) -> None:
     remote = job["remote"]
     archive = remote + ".tar.gz"
     partial = archive + "." + uuid.uuid4().hex + ".part"
-    # 归档位于任务目录之外，避免归档包含自身；打包失败不替换此前完整归档。
+    # Archive outside the job directory to avoid including itself; preserve the previous complete archive on failure.
     try:
         ssh.script(job["controller"], (
             shlex.join(["tar", "-czf", partial, "-C", remote, "."]) + "\n"
@@ -867,7 +867,7 @@ def collect(args, *, wait: bool = False) -> None:
         with tempfile.TemporaryDirectory(prefix="guppy-collect-", dir=output.parent) as temporary:
             staging = Path(temporary)
             downloaded = staging / "results.tar.gz"
-            # 下载和解包均在临时目录进行；中断后可用同一 job 重新收集。
+            # Download and extract in temporary directories so collection can resume with the same job after interruption.
             ssh.download(job["controller"], archive, downloaded)
             with tarfile.open(downloaded, "r:gz") as bundle:
                 bundle.extractall(staging / "contents", filter="data")
@@ -882,9 +882,9 @@ def collect(args, *, wait: bool = False) -> None:
 
 
 def run_remote(args, arguments: list[str]) -> None:
-    """提交后台控制器任务；默认等待并收集，断线后用本地 job 记录重新连接。"""
+    """Submit a background controller job, waiting and collecting by default; reconnect using the local job record."""
     hosts = load_hosts(args.hosts)
-    # 提交前复用 benchmark 参数检查，不让错误参数变成后台失败任务。
+    # Validate benchmark arguments before submission to catch invalid options before starting a background job.
     parse_remote_benchmark(arguments, len(hosts["nodes"]))
     ssh = SSH(args.ssh_key)
     output = args.results.resolve()
@@ -899,14 +899,14 @@ def run_remote(args, arguments: list[str]) -> None:
     job = {"controller": hosts["controller"], "remote": remote,
            "unit": "guppy-experiment-" + identifier, "results": str(output)}
     job_path.parent.mkdir(parents=True, exist_ok=True)
-    # 在远端动作之前独占保存任务位置；未知提交结果时只查询，不重新启动实验。
+    # Exclusively save the job location before remote actions; query unknown submission outcomes without restarting.
     with job_path.open("x", encoding="utf-8") as target:
         json.dump(job, target, indent=2)
     invocation = [
         root + "/.venv/bin/python", "-u", root + "/scripts/aws_experiment.py", "run",
         "--hosts", root + "/hosts.json", "--results", remote + "/results", *arguments,
     ]
-    # bash 等待 Python 完成所有退出清理，再原子发布退出码，成功和失败均保留日志。
+    # Bash waits for Python cleanup before atomically publishing the exit code; retain logs on success and failure.
     runner = (
         shlex.join(invocation) + " > " + shlex.quote(remote + "/controller.log") + " 2>&1\n"
         "code=$?\n"
@@ -929,12 +929,12 @@ def run_remote(args, arguments: list[str]) -> None:
     ))
     if args.detach:
         return
-    # 实验失败也先打包收集诊断；连接失败则保留 job，稍后独立查询/收集。
+    # Collect diagnostics even after experiment failure; retain the job on connection failure for later status/collection.
     collect(argparse.Namespace(job=job_path, ssh_key=args.ssh_key, results=output), wait=True)
 
 
 def experiment(args, arguments: list[str]) -> None:
-    """构建、创建、部署、运行；同步成功收集后回收实例，失败或分离运行保留现场。"""
+    """Build, create, deploy, and run; terminate after successful synchronous collection, retaining failed or detached runs."""
     benchmark, _, _ = parse_remote_benchmark(arguments, args.nodes)
     root = args.output.resolve()
     hosts_path = root / "fleet/hosts.json"
@@ -967,7 +967,7 @@ def experiment(args, arguments: list[str]) -> None:
     build_dir = args.build_dir.resolve() if args.build_dir else root / "build"
     if args.build_dir is None and not (build_dir / "guppy-node").exists():
         build(argparse.Namespace(output=build_dir, mode=benchmark.mode, resume=True))
-    # 提供已构建目录时也先确认产物可读，避免创建后才发现本地文件缺失。
+    # Check artifacts in supplied build directories before creating instances to catch missing local files early.
     with (build_dir / "guppy-node").open("rb"):
         pass
     if hosts_path.exists():
@@ -992,7 +992,7 @@ def experiment(args, arguments: list[str]) -> None:
 def main(arguments=None):
     args, remaining = parse_args(arguments)
     if args.action == "run":
-        # 指定 SSH 密钥时自动操作控制器；控制器内部执行不再传密钥，避免递归提交。
+        # With an SSH key, operate the controller remotely; omit the key inside the controller to avoid recursive submission.
         if args.ssh_key:
             run_remote(args, remaining)
         else:

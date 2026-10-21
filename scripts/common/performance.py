@@ -485,7 +485,7 @@ def prepare_case(
             write_json(node_root / "timing.json", timing_reports[node_id])
         config = node_root / "node.toml"
         write_text(config, "\n".join(lines))
-        # 远端配置在上传后由目标节点检查；本地实验在此检查，避免远端重复执行。
+        # Target nodes check remote configurations after upload; check local runs here to avoid duplicate remote checks.
         if node_addresses is None:
             run_checked([str(binary), "--config", str(config), "--check-config"], node_root)
     return Layout(case_root, endpoints, pending_capacity, funded)
@@ -1421,7 +1421,7 @@ def validate_args(args: argparse.Namespace, *, remote: bool = False) -> tuple[li
     committee_sizes = [case_committee_size(args, name) for name in protocols]
     largest = max(committee_sizes)
     ranges = [
-        # 远端每台机器使用实际端口；本地多进程才按节点编号偏移。
+        # Remote machines use actual ports; offset by node ID only for multiple local processes.
         {base} if remote else set(range(base + 1, base + largest + 1))
         for base in (args.base_public_port, args.base_p2p_port)
     ]

@@ -40,7 +40,7 @@ STOP_SCRIPT_LOCK = threading.Lock()
 
 
 def stop_reply(arguments, execute):
-    """运行实际远端收尾脚本，仅替换需要 sudo/systemd 的系统命令。"""
+    """Run the actual remote cleanup script, replacing only system commands that require sudo/systemd."""
     output = io.StringIO()
     def command(argv, **kwargs):
         try:
@@ -419,7 +419,7 @@ class AWSExperimentTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "requires Linux bash/tar")
     def test_detached_job_shell_and_packed_collection_on_linux(self):
-        # 执行实际提交脚本、后台 bash、退出码发布、tar 和解包，仅模拟 systemd/SSH。
+        # Run actual submission, background Bash, exit-code publication, tar, and extraction; mock only systemd/SSH.
         class LocalSSH:
             def script(self, host, script, **kwargs):
                 prefix = """sudo() {
@@ -749,7 +749,7 @@ systemctl() { printf 'ActiveState=active\\nSubState=running\\n'; }
             ssh = aws.SSH(root / "controller-key", private=True)
             option = next(value for value in ssh.options if value.startswith("ControlPath="))
             path = option.removeprefix("ControlPath=").replace("%h", "10.255.255.255").replace("%C", "c" * 40)
-            # OpenSSH 创建监听 socket 时先附加点号和 16 字符后缀，再发布最终名称。
+            # OpenSSH appends a dot and a 16-character suffix when creating the listening socket, then publishes the final name.
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
                 listener.bind(path + "." + "b" * 16)
 
