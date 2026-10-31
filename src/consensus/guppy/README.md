@@ -129,7 +129,7 @@ most 5 ms. [The preset](experiment.json) declares 100 ms network/local bounds,
 5 ms clock error and 1 ms resolution. Its committee formula is `n=2f+s+1`; larger
 committees provision Q from actual n. These are experiment assumptions.
 
-Use the [local experiment commands](../../../README.md#local-experiments) with
+Use the [local experiment commands](../../../docs/experiments/local.md) with
 `--protocol guppy`. Benchmark latency runs from nominal proposal slot start to the
 proposing node's authoritative ledger commit, including entry, build and publication
 waits. Missing slot timestamps invalidate coverage; slots starting before the

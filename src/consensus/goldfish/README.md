@@ -145,7 +145,7 @@ Example for `n=5, f=1, s=1` (fast threshold 4, key setup threshold 2):
 
 [The preset](experiment.json) uses eight-second slots, `n=3f+s+1`, `min_awake=n-s`
 and full participation in both lotteries. Use the
-[local experiment commands](../../../README.md#local-experiments) with `--protocol goldfish`.
+[local experiment commands](../../../docs/experiments/local.md) with `--protocol goldfish`.
 
 ## Evidence
 

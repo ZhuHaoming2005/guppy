@@ -1,5 +1,8 @@
 # AWS performance experiment
 
+For local demos and benchmarks, see [local experiments](local.md).
+Run the [verification matrix](../../AGENTS.md#verification) before packaging.
+
 Five validators and one separate controller share a subnet/AZ and the
 `guppy-cluster` Cluster Placement Group in `us-west-2`.
 Use On-Demand `m5.xlarge`, an official Ubuntu 24.04 x86_64 AMI, and 30 GiB gp3
@@ -43,7 +46,6 @@ python3 -m venv out/aws-tools
 source out/aws-tools/bin/activate
 pip install cryptography
 cargo fetch --locked
-# Run the verification matrix in AGENTS.md before packaging.
 ```
 
 ## Pilot, then formal run

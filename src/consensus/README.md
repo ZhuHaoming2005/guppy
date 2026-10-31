@@ -101,7 +101,7 @@ cargo test -p consensus-registry --all-features --locked --offline
    declare timing bounds. Key setup evaluates `threshold_quorum` against the
    actual committee, including ceiling division.
 7. Add protocol, codec, evidence, simulation and composition regressions; run the
-   applicable [verification checks](../../README.md#verification).
+   applicable [verification checks](../../AGENTS.md#verification).
 
 Do not add application match arms, runtime payload decoders, generic configuration
 parsers or per-protocol node/client features. The host supports a fixed committee
