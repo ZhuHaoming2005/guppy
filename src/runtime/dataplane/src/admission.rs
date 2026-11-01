@@ -71,7 +71,6 @@ pub struct AdmissionItemOutcome {
 pub struct AdmissionBatchOutcome {
     pub items: Vec<AdmissionItemOutcome>,
     pub accepted_items: usize,
-    pub accepted_bytes: usize,
 }
 
 #[derive(Debug, Error)]
@@ -284,7 +283,6 @@ impl AdmissionPool {
         Ok(AdmissionBatchOutcome {
             items: outcomes,
             accepted_items,
-            accepted_bytes: addition_bytes,
         })
     }
 

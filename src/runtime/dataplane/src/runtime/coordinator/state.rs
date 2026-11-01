@@ -152,11 +152,6 @@ impl CoordinatorState {
                     .collect(),
             )
             .map_err(|error| AdmissionFailure::from_pool(&error))?;
-        let accepted_ids = admission
-            .items
-            .iter()
-            .filter_map(|item| (item.status == AdmissionStatus::Accepted).then_some(item.tx_id))
-            .collect::<Vec<_>>();
         let resident_ids = admission
             .items
             .iter()
@@ -168,6 +163,13 @@ impl CoordinatorState {
                 .get_prepared(&tx_id)
                 .expect("successful admission keeps every candidate resident");
             if let Err(error) = self.consensus_verifier.promote_verified(resident) {
+                let accepted_ids = admission
+                    .items
+                    .iter()
+                    .filter_map(|item| {
+                        (item.status == AdmissionStatus::Accepted).then_some(item.tx_id)
+                    })
+                    .collect::<Vec<_>>();
                 self.pool.remove_ids(&accepted_ids);
                 return Err(AdmissionFailure::Internal(format!(
                     "accepted transaction could not enter the consensus verification cache: {error}"
@@ -233,7 +235,7 @@ impl CoordinatorState {
             }
         }
         debug_assert!(admitted_items.next().is_none());
-        if !accepted_ids.is_empty() {
+        if admission.accepted_items > 0 {
             self.accepted_admission_epoch = self.accepted_admission_epoch.saturating_add(1);
         }
         // TransactionAvailable is an idempotent wakeup, not ownership of one
