@@ -1097,6 +1097,22 @@ impl Protocol {
         }
         Ok(())
     }
+    fn forward_block_chain(
+        &mut self,
+        mut id: Hash32,
+        out: &mut Vec<Effect>,
+    ) -> Result<(), EngineError> {
+        let mut suffix = Vec::new();
+        while !self.has_validation_block(id) {
+            suffix.push(id);
+            id = self.blocks[&id].parent;
+        }
+        for id in suffix.into_iter().rev() {
+            self.buffered_blocks.insert(id);
+            self.forward(Payload::Block(self.blocks[&id].clone()), out)?;
+        }
+        Ok(())
+    }
     fn resume(&mut self, out: &mut Vec<Effect>) -> Result<(), EngineError> {
         loop {
             let mut progressed = false;
@@ -1169,57 +1185,47 @@ impl Protocol {
                             .as_ref()
                             .expect("prepared proposal")
                             .is_empty();
-                        if ready {
-                            if p.view.iter().any(|piece| matches!(piece, Piece::Vote(v) if self.block_slot(v.target).is_none_or(|s| s > v.slot))) {
-                                progressed = true;
-                                continue;
-                            }
-                            let mut required = vec![p.block.parent];
-                            required.extend(p.view.iter().map(|piece| match piece {
-                                Piece::Block(b) => b.parent,
-                                Piece::Vote(v) => v.target,
-                            }));
-                            for mut ancestor in required {
-                                while ancestor != self.genesis
-                                    && !self.buffered_blocks.contains(&ancestor)
-                                {
-                                    let block = self
-                                        .blocks
-                                        .get(&ancestor)
-                                        .expect("validated proposal ancestry")
-                                        .clone();
-                                    ancestor = block.parent;
-                                    self.buffer_piece(Piece::Block(block.clone()))?;
-                                    self.forward(Payload::Block(block), out)?;
-                                }
-                            }
-                            if p.block.slot == self.slot
-                                && !self.processed.contains(&(self.slot, Phase::Vote))
-                            {
-                                self.proposals.insert_discard(id, p.clone());
-                            }
-                            for piece in p
-                                .view
-                                .iter()
-                                .cloned()
-                                .chain(std::iter::once(Piece::Block(p.block.clone())))
-                            {
-                                if let Piece::Vote(v) = &piece
-                                    && !self.vote_admissible(v)
-                                {
-                                    continue;
-                                }
-                                if self.buffer_piece(piece.clone())? {
-                                    self.forward(piece.into(), out)?;
-                                }
-                            }
+                        if ready && p.view.iter().any(|piece| matches!(piece, Piece::Vote(v) if self.block_slot(v.target).is_none_or(|s| s > v.slot))) {
+                            progressed = true;
+                            continue;
                         }
                         ready
                     }
                 };
                 if complete {
                     progressed = true;
-                    self.forward(Arc::unwrap_or_clone(message.payload), out)?;
+                    match Arc::unwrap_or_clone(message.payload) {
+                        Payload::Propose(p) => {
+                            self.forward(Payload::Propose(p.clone()), out)?;
+                            self.forward_block_chain(
+                                Authentication::block_id(&p.block).map_err(input)?,
+                                out,
+                            )?;
+                            for piece in p.view.iter() {
+                                let root = match piece {
+                                    Piece::Block(b) => {
+                                        Authentication::block_id(b).map_err(input)?
+                                    }
+                                    Piece::Vote(v) => v.target,
+                                };
+                                self.forward_block_chain(root, out)?;
+                            }
+                            for piece in p.view.iter() {
+                                if let Piece::Vote(v) = piece
+                                    && self.vote_admissible(v)
+                                    && self.buffer_piece(piece.clone())?
+                                {
+                                    self.forward(Payload::Vote(v.clone()), out)?;
+                                }
+                            }
+                            if p.block.slot == self.slot
+                                && !self.processed.contains(&(self.slot, Phase::Vote))
+                            {
+                                self.proposals.insert_discard(id, p);
+                            }
+                        }
+                        payload => self.forward(payload, out)?,
+                    }
                 } else {
                     self.messages.insert_discard(id, message);
                 }

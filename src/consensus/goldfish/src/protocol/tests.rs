@@ -1621,6 +1621,57 @@ fn confirmation_walks_history_linearly_and_emits_only_the_new_suffix() {
     }
 }
 #[test]
+fn proposal_relays_validated_ancestry_before_votes() {
+    let (mut p, auth, keys) = fixture();
+    p.apply(900, Event::Wake).unwrap();
+    let first = child(&auth, &keys[1], p.genesis, &p.genesis_value, 1);
+    let first_id = Authentication::block_id(&first).unwrap();
+    let second = child(&auth, &keys[1], first_id, &first.value, 2);
+    let second_id = Authentication::block_id(&second).unwrap();
+    let tip = child(&auth, &keys[1], second_id, &second.value, 3);
+    let tip_id = Authentication::block_id(&tip).unwrap();
+    let vote = auth.sign_vote(&keys[0], NodeId(1), 2, second_id).unwrap();
+    let proposal = auth
+        .sign_proposal(
+            &keys[1],
+            tip,
+            vec![Piece::Block(first), Piece::Block(second), Piece::Vote(vote)],
+        )
+        .unwrap();
+    let received = Event::Receive {
+        payload: Payload::Propose(proposal),
+        arrival_ms: 1800,
+    };
+    let mut effects = p.apply(1800, received.clone()).unwrap();
+    for block in [first_id, second_id, tip_id] {
+        assert!(matches!(effects.as_slice(), [Effect::ValidateBlock { id, .. }] if *id == block));
+        effects = p
+            .apply(1800, Event::Validated { block, valid: true })
+            .unwrap();
+    }
+    let relayed: Vec<_> = effects
+        .iter()
+        .map(|effect| match effect {
+            Effect::Broadcast(Payload::Propose(p)) => ("proposal", p.block.slot),
+            Effect::Broadcast(Payload::Block(b)) => ("block", b.slot),
+            Effect::Broadcast(Payload::Vote(v)) => ("vote", v.slot),
+            _ => panic!("unexpected effect after validation"),
+        })
+        .collect();
+    assert_eq!(
+        relayed,
+        [
+            ("proposal", 3),
+            ("block", 1),
+            ("block", 2),
+            ("block", 3),
+            ("vote", 2)
+        ]
+    );
+    assert!(p.apply(1800, received).unwrap().is_empty());
+}
+
+#[test]
 fn cached_unbuffered_dependencies_are_fetched_for_votes_and_validated_children() {
     for use_vote in [true, false] {
         let (mut p, auth, keys) = fixture();
