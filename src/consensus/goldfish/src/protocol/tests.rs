@@ -1066,6 +1066,31 @@ fn quarantine_keeps_valid_history_untruncated_and_outside_buffer() {
 }
 
 #[test]
+fn subtree_support_sums_sibling_counts_and_excludes_equivocators() {
+    let (mut p, auth, keys) = fixture();
+    let mut votes = Vec::new();
+    let mut expected = BTreeMap::from([(p.genesis, 2)]);
+    for sender in [1, 2] {
+        let block = child(
+            &auth,
+            &keys[1],
+            p.genesis,
+            &p.genesis_value,
+            u64::from(sender),
+        );
+        let id = Authentication::block_id(&block).unwrap();
+        p.blocks.insert_discard(id, block);
+        expected.insert(id, 1);
+        votes.push(
+            auth.sign_vote(&keys[(sender - 1) as usize], NodeId(sender), 3, id)
+                .unwrap(),
+        );
+        votes.push(auth.sign_vote(&keys[2], NodeId(3), 3, id).unwrap());
+    }
+    assert_eq!(p.support_for(votes.iter()), expected);
+}
+
+#[test]
 fn ghost_matches_eager_canonical_order_for_weighted_and_zero_weight_forks() {
     let (mut p, auth, keys) = fixture();
     let mut parent = p.genesis;

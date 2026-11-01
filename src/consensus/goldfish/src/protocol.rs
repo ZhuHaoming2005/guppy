@@ -1631,28 +1631,24 @@ impl Protocol {
         for vote in votes {
             targets.entry(vote.sender).or_default().insert(vote.target);
         }
-        let mut pending = BTreeMap::<(u64, Hash32), BTreeSet<NodeId>>::new();
-        for (sender, targets) in targets {
+        let mut pending = BTreeMap::<(u64, Hash32), usize>::new();
+        for targets in targets.into_values() {
             if targets.len() != 1 {
                 continue;
             }
             let target = *targets.first().expect("one target");
             let height = self.value(target).map_or(0, |value| value.height);
-            pending.entry((height, target)).or_default().insert(sender);
+            *pending.entry((height, target)).or_default() += 1;
         }
         let mut support = BTreeMap::new();
-        // Validated ancestry strictly decreases in height. Merge descendants
-        // before their parent so each shared edge is visited only once.
-        while let Some(((_, id), voters)) = pending.pop_last() {
-            support.insert(id, voters.len());
+        // Every remaining voter has one target, so sibling counts are disjoint.
+        while let Some(((_, id), count)) = pending.pop_last() {
+            support.insert(id, count);
             if let Some(block) = self.blocks.get(&id) {
                 #[cfg(test)]
                 self.ancestor_steps.set(self.ancestor_steps.get() + 1);
                 let height = self.value(block.parent).map_or(0, |value| value.height);
-                pending
-                    .entry((height, block.parent))
-                    .and_modify(|parent| parent.extend(voters.iter().copied()))
-                    .or_insert(voters);
+                *pending.entry((height, block.parent)).or_default() += count;
             }
         }
         support
