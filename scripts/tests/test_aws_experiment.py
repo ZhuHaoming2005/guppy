@@ -82,6 +82,13 @@ class AWSExperimentTests(unittest.TestCase):
         self.assertEqual(benchmark.repeats, 2)
         self.assertEqual(benchmark.pending_blocks, 6)
 
+    def test_remote_run_rejects_node_binary_before_submission(self):
+        with patch.object(aws, "load_hosts", return_value=hosts()), patch.object(
+            aws, "SSH", side_effect=AssertionError("unexpected SSH setup")
+        ), self.assertRaisesRegex(ValueError, "--node-binary"):
+            aws.main(["run", "--hosts", "hosts.json", "--results", "results", "--ssh-key", "key",
+                      "--node-binary", "/tmp/other-guppy-node"])
+
     def test_management_run_collects_results_and_preserves_remote_failures(self):
         for run_failed, download_failed in ((False, False), (True, False), (False, True), (True, True)):
             with self.subTest(run_failed=run_failed, download_failed=download_failed), tempfile.TemporaryDirectory() as temporary:

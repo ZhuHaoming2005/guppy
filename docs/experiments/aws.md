@@ -76,6 +76,8 @@ Outputs under `out/aws-study` are `build/`, `fleet/`, `job.json`, `results.tar.g
 and `results/`. To compile separately and reuse the build, run
 `build --output out/aws-build`, then supply `--build-dir out/aws-build` to
 `experiment`. The latter works from Windows too; without it, use Linux.
+For a manual deployment, select the executable with `deploy --node-binary`.
+Remote `run` uses the binary deployed to the controller and all validators.
 Builds use locked/offline `aws-performance` commands and keep compiler logs.
 This profile inherits release optimization, enables fat LTO, and uses one codegen
 unit in both Performance and Debug builds. Use an x86_64 Linux build host whose

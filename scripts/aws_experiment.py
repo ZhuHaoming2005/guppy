@@ -37,7 +37,7 @@ AWS_SETTINGS = {
 # Only AWS overrides; other defaults come from common.performance.
 BENCHMARK_DEFAULTS = {
     "startup_timeout": 120.0,
-    "skip_build": True, "node_binary": perf.ROOT / "bin/guppy-node", "case_retries": 0,
+    "skip_build": True, "case_retries": 0,
 }
 
 
@@ -94,6 +94,9 @@ def parse_remote_benchmark(
     benchmark = perf.parse_args(arguments, defaults={
         **BENCHMARK_DEFAULTS, "committee_size": count,
     })
+    if benchmark.node_binary is not None:
+        raise ValueError("remote runs use the deployed binary; select it with deploy --node-binary or experiment --build-dir")
+    benchmark.node_binary = perf.ROOT / "bin/guppy-node"
     # Set the append option's default after parsing so explicit --protocol guppy does not include all.
     if benchmark.protocol is None:
         benchmark.protocol = ["all"]
