@@ -450,12 +450,7 @@ impl Protocol {
         {
             return;
         }
-        let mut votes_by_target = BTreeMap::<Hash32, usize>::new();
-        for ((_, _, target), _) in self.votes.range(
-            (self.slot, NodeId(0), Hash32::ZERO)..=(self.slot, NodeId(u32::MAX), Hash32([255; 32])),
-        ) {
-            *votes_by_target.entry(*target).or_default() += 1;
-        }
+        let votes_by_target = self.votes_by_target();
         tracing::debug!(target: "debug_diagnostics", event, node = self.local.0,
             slot = self.slot, now_ms = self.now, awake = self.awake,
             eligible_proposals = self.eligible.get(&self.slot).map_or(0, CandidateMap::len),
@@ -995,16 +990,34 @@ impl Protocol {
             }
         }
         if self.slot.is_multiple_of(2) {
-            let certified = self
+            let mut blocks = self
                 .slot_blocks
                 .range(Self::slot_range(self.slot))
-                .filter_map(|((_, _, id), ())| self.certified(self.slot, *id).then_some(*id))
+                .peekable();
+            if blocks.peek().is_none() {
+                return Ok(());
+            }
+            let counts = self.votes_by_target();
+            let certified = blocks
+                .filter_map(|((_, _, id), ())| {
+                    (counts.get(id).copied().unwrap_or(0) >= self.quorum).then_some(*id)
+                })
                 .collect::<Vec<_>>();
             for id in certified {
                 self.finalize(id, FinalizationRule::EvenCertificate, out)?;
             }
         }
         Ok(())
+    }
+
+    fn votes_by_target(&self) -> BTreeMap<Hash32, usize> {
+        let mut counts = BTreeMap::new();
+        for ((_, _, target), _) in self.votes.range(
+            (self.slot, NodeId(0), Hash32::ZERO)..=(self.slot, NodeId(u32::MAX), Hash32([255; 32])),
+        ) {
+            *counts.entry(*target).or_default() += 1;
+        }
+        counts
     }
 
     #[must_use]

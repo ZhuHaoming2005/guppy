@@ -459,6 +459,7 @@ fn equal_vrf_equivocation_removes_unique_winner_and_duplicate_votes_do_not_count
         .sign_block(key, original.proposer, 2, original.parent, value)
         .unwrap();
     assert_eq!(original.rho, equivocation.rho);
+    let other = Authentication::block_id(&equivocation).unwrap();
     let effects = net.replicas[0]
         .apply(
             net.now,
@@ -486,6 +487,23 @@ fn equal_vrf_equivocation_removes_unique_winner_and_duplicate_votes_do_not_count
             .unwrap();
     }
     assert!(!net.replicas[0].certified(2, winner));
+    for (sender, target) in [(2, other), (3, other), (2, winner), (4, winner)] {
+        let vote = net
+            .auth
+            .sign_vote(&net.keys[(sender - 1) as usize], NodeId(sender), 2, target)
+            .unwrap();
+        net.replicas[0]
+            .apply(
+                net.now,
+                Event::Receive {
+                    payload: Payload::Vote(vote),
+                    arrival_ms: net.now,
+                },
+            )
+            .unwrap();
+        assert_eq!(net.replicas[0].is_finalized(winner), sender == 4);
+        assert!(!net.replicas[0].is_finalized(other));
+    }
 }
 
 #[test]
